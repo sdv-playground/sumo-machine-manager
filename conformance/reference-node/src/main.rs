@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use component_factory::{build_component, ComponentSpec, FactoryDeps};
+use component_mgr::sovd::identity::EcuId;
 use component_mgr::suit_provider::SuitProvider;
 use hsm::{HsmCryptoProvider, HsmProvider, KeyRole};
 use machine_mgr::node_update::NodeCoordinator;
@@ -173,6 +174,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         node_coordinator: Some(coordinator.clone()),
         post_provision_reload: None,
         wall_clock_floor: None,
+        ecu_id: EcuId::Thumbprint,
     };
 
     let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
