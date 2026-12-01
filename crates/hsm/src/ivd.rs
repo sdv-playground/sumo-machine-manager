@@ -1133,6 +1133,7 @@ fn hash_block_size() -> usize {
 /// `SUMO_IVD_HASH_PIPELINE=0` selects the one-thread read-then-hash loop, for an
 /// A/B on the rig. Both produce the same digest over the same bytes; this only
 /// changes how long the (blocking) verify takes.
+#[cfg(feature = "crypto")]
 fn hash_pipelined() -> bool {
     std::env::var("SUMO_IVD_HASH_PIPELINE").map_or(true, |v| v != "0")
 }
