@@ -44,10 +44,14 @@ doesn't have to guess.
 | `app-mgr` | `container` | off | `docker_image::ContainerImageComponent` — detached `#container-image` payload validation + import into Docker / Podman / containerd |
 | `component-mgr` | `container` | off | forwards `app-mgr/container`; the container-image route in `app_install_router` |
 | `component-mgr` | `sovd-docs-hook` | **on** | vendor OpenAPI paths/schemas into SOVDd's §7.5 capability description |
+| `component-mgr` | `legacy-tree` | **on** | the legacy `/vehicle/v1` tree: `sovd-api/legacy-tree` plus the legacy-only vendor routes (`update_state_router`, the bare `hsm/data/keys`) |
 | `component-mgr` | `dev-recovery-anchor` | off | `sovd::hsm_authorizer::dev_recovery_anchor` — the SPKI of the well-known factory key, a deployment's dev `extra_anchor` for the factory-reset issuer |
 | `component-factory` | `container` | off | forwards `component-mgr/container` + `app-mgr/container` (nothing in the factory itself is gated) |
+| `component-factory` | `legacy-tree` | **on** | forwards `component-mgr/legacy-tree` |
+| `node-shell` | `legacy-tree` | **on** | `sovd-api/legacy-tree` and the legacy restart-status stub; forwards `component-factory/legacy-tree` + `component-mgr/legacy-tree` |
 | `vm-sovd` | `container` | off | forwards `component-factory/container` |
 | `vm-sovd` | `sovd-docs-hook` | **on** | forwards `component-mgr/sovd-docs-hook` |
+| `vm-sovd` | `legacy-tree` | **on** | forwards `sovd-api/legacy-tree`, `component-mgr/legacy-tree`, `component-factory/legacy-tree` |
 | `hsm` | `suit` | **on** | `dep:sumo-onboard` — IVD/SUIT manifest verification |
 | `hsm` | `crypto` | off | `dep:p256`, `dep:ecdsa`, `dep:sha2`, `dep:rand` — the `HsmCryptoProvider` surface |
 | `hsm-sim-backend` | `crypto`, `suit` | **on** | the RustCrypto `SimHsm` and its SUIT verification deps |

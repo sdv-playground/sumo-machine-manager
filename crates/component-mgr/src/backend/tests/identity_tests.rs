@@ -791,6 +791,7 @@ async fn sw_version_through_the_node_form_is_the_flat_read() {
     cleanup(&images_dir, &keystore);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn the_frozen_tree_answers_the_same_with_and_without_a_release_version() {
     let (with, with_images, with_keystore) = sealed_backend("swverlegacywith", Some(LONG_LABEL));

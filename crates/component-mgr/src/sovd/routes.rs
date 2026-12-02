@@ -60,6 +60,7 @@ fn both_trees<const N: usize>(routes: [(&str, MethodRouter); N]) -> Router {
 /// takes no NV store: nothing it reports is read from NV. A deliberate
 /// signature change; hosts that merge this router drop the argument when they
 /// bump the pin.
+#[cfg(feature = "legacy-tree")]
 pub fn update_state_router(coord: Arc<NodeCoordinator>, machine: Arc<dyn Machine>) -> Router {
     let alias_coord = coord.clone();
     let alias_machine = machine.clone();
@@ -272,15 +273,9 @@ impl From<BankContents> for BankContentsResponse {
 }
 
 /// `GET /vehicle/v1/data/x-ota-update-state` — the handler behind
-/// [`update_state_router`].
-#[utoipa::path(
-    get,
-    path = "/vehicle/v1/data/x-ota-update-state",
-    tag = "x-extensions",
-    responses(
-        (status = 200, description = "The node's update-transaction phase, the components it covers, the components owing the node reboot (`reboot_owed`), and whether the node has rebooted since arming (`rebooted_since_arming`, null = unknown).", body = UpdateStateResponse),
-    ),
-)]
+/// [`update_state_router`]. Documented by the path carrier
+/// `openapi::doc::update_state`, in every build.
+#[cfg(feature = "legacy-tree")]
 pub(crate) async fn update_state(
     coord: Arc<NodeCoordinator>,
     machine: Arc<dyn Machine>,
@@ -289,15 +284,9 @@ pub(crate) async fn update_state(
 }
 
 /// `GET /vehicle/v1/data/x-update-state` — alias of
-/// [`update_state`] with the identical body.
-#[utoipa::path(
-    get,
-    path = "/vehicle/v1/data/x-update-state",
-    tag = "x-extensions",
-    responses(
-        (status = 200, description = "Alias of `x-ota-update-state`: the node's update-transaction phase, the components it covers, `reboot_owed`, `rebooted_since_arming` (null = unknown) and the node's current `node_boot_id` (null = unknown).", body = UpdateStateResponse),
-    ),
-)]
+/// [`update_state`] with the identical body. Documented by the path carrier
+/// `openapi::doc::x_update_state`, in every build.
+#[cfg(feature = "legacy-tree")]
 pub(crate) async fn x_update_state(
     coord: Arc<NodeCoordinator>,
     machine: Arc<dyn Machine>,
@@ -333,7 +322,11 @@ fn update_state_body(
         node_boot_id: coord.node_boot_id().map(str::to_string),
         banks: component_banks(machine),
         trial_boots,
-        trial_boot_limit: (tree == Tree::Legacy).then_some(None),
+        trial_boot_limit: match tree {
+            Tree::V1 => None,
+            #[cfg(feature = "legacy-tree")]
+            Tree::Legacy => Some(None),
+        },
         resolution,
     })
 }
@@ -392,20 +385,22 @@ fn component_banks(machine: &dyn Machine) -> Vec<ComponentBanksResponse> {
 /// old `vm-mgr` name).
 pub fn hsm_router(machine: Arc<dyn Machine>) -> Router {
     let csr = machine.clone();
-    both_trees([(
+    let router = both_trees([(
         "/components/hsm/operations/x-csr/executions",
         post(move |Json(req): Json<CsrRequest>| {
             let machine = csr.clone();
             async move { hsm_csr_execute(machine, req).await }
         }),
-    )])
-    .route(
+    )]);
+    #[cfg(feature = "legacy-tree")]
+    let router = router.route(
         &format!("{}/components/hsm/data/keys", Tree::Legacy.base()),
         get(move || {
             let machine = machine.clone();
             async move { hsm_keys_list(machine).await }
         }),
-    )
+    );
+    router
 }
 
 /// One HSM key-slot entry in the [`HsmKeysResponse`] inventory — public
@@ -502,16 +497,9 @@ pub fn hsm_keys_v1_router(machine: Arc<dyn Machine>) -> Router {
 }
 
 /// `GET /vehicle/v1/components/hsm/data/keys` — the key-slot inventory
-/// (public metadata only), served bare on the legacy tree.
-#[utoipa::path(
-    get,
-    path = "/vehicle/v1/components/hsm/data/keys",
-    tag = "x-extensions",
-    responses(
-        (status = 200, description = "The HSM key-slot inventory (public metadata only; never key material).", body = HsmKeysResponse),
-        (status = 503, description = "No HSM component, or the HSM keys are unavailable.", body = String),
-    ),
-)]
+/// (public metadata only), served bare on the legacy tree. Documented by the
+/// path carrier `openapi::doc::hsm_keys_list`, in every build.
+#[cfg(feature = "legacy-tree")]
 pub(crate) async fn hsm_keys_list(machine: Arc<dyn Machine>) -> axum::response::Response {
     let Some(comp) = machine.component("hsm") else {
         return (
@@ -556,7 +544,7 @@ pub(crate) struct CsrResult {
 /// requested slot and return it (DER, base64) in an operation execution.
 #[utoipa::path(
     post,
-    path = "/vehicle/v1/components/hsm/operations/x-csr/executions",
+    path = "/components/hsm/operations/x-csr/executions",
     tag = "x-extensions",
     request_body = CsrRequest,
     responses(
@@ -647,7 +635,7 @@ pub fn device_id_router(machine: Arc<dyn Machine>) -> Router {
 /// [`device_id_router`].
 #[utoipa::path(
     get,
-    path = "/vehicle/v1/components/hsm/x-ecu-id",
+    path = "/components/hsm/x-ecu-id",
     tag = "x-extensions",
     responses(
         (status = 200, description = "The ECU's id — its HSM device-key thumbprint (lowercase hex), the token `aud`. Served whether or not the device is provisioned.", content_type = "text/plain", body = String),
@@ -938,7 +926,7 @@ async fn handle_verdict(
 /// commit verdict; see [`node_verdict_router`] for the wire contract.
 #[utoipa::path(
     post,
-    path = "/vehicle/v1/operations/x-ota-commit-trials/executions",
+    path = "/operations/x-ota-commit-trials/executions",
     tag = "x-extensions",
     request_body(content = VerdictRequest, description = "Optional replay nonce; an absent or non-JSON body means no nonce (old-client shape)."),
     responses(
@@ -966,7 +954,7 @@ pub(crate) async fn commit_trials(
 /// rollback verdict; see [`node_verdict_router`] for the wire contract.
 #[utoipa::path(
     post,
-    path = "/vehicle/v1/operations/x-ota-rollback-trials/executions",
+    path = "/operations/x-ota-rollback-trials/executions",
     tag = "x-extensions",
     request_body(content = VerdictRequest, description = "Optional replay nonce; an absent or non-JSON body means no nonce (old-client shape)."),
     responses(
@@ -997,7 +985,7 @@ pub(crate) async fn rollback_trials(
 /// [`node_verdict_router`].
 #[utoipa::path(
     post,
-    path = "/vehicle/v1/operations/x-update-verdict/executions",
+    path = "/operations/x-update-verdict/executions",
     tag = "x-extensions",
     request_body(content = NodeVerdictRequest, description = "Required JSON body: `verdict` (`commit` | `rollback`) plus an optional replay `nonce`. A missing or unknown `verdict` word is rejected with 422 (400 for malformed JSON, 415 without `Content-Type: application/json`)."),
     responses(
@@ -1029,7 +1017,7 @@ pub(crate) async fn x_update_verdict(
 /// verdict; see [`node_verdict_router`] for the wire contract.
 #[utoipa::path(
     post,
-    path = "/vehicle/v1/operations/x-update-commit/executions",
+    path = "/operations/x-update-commit/executions",
     tag = "x-extensions",
     request_body(content = VerdictRequest, description = "Optional JSON body: a replay `nonce` echoed in the execution."),
     responses(
@@ -1057,7 +1045,7 @@ pub(crate) async fn x_update_commit(
 /// rollback verdict; see [`node_verdict_router`] for the wire contract.
 #[utoipa::path(
     post,
-    path = "/vehicle/v1/operations/x-update-rollback/executions",
+    path = "/operations/x-update-rollback/executions",
     tag = "x-extensions",
     request_body(content = VerdictRequest, description = "Optional JSON body: a replay `nonce` echoed in the execution."),
     responses(
@@ -1154,7 +1142,9 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    #[cfg(feature = "legacy-tree")]
     const COMMIT_URI: &str = "/vehicle/v1/operations/x-ota-commit-trials/executions";
+    #[cfg(feature = "legacy-tree")]
     const ROLLBACK_URI: &str = "/vehicle/v1/operations/x-ota-rollback-trials/executions";
 
     /// Minimal `Component` whose `activation_state` is fixed at construction
@@ -1215,18 +1205,21 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "legacy-tree")]
         fn refusing_commit(id: &'static str) -> Self {
             let mut stub = Self::new(id, true, Some(FlashState::Activated));
             stub.refuse_preflight = true;
             stub
         }
 
+        #[cfg(feature = "legacy-tree")]
         fn failing_commit_preflight(id: &'static str) -> Self {
             let mut stub = Self::new(id, true, Some(FlashState::Activated));
             stub.fail_preflight_internal = true;
             stub
         }
 
+        #[cfg(feature = "legacy-tree")]
         fn refusing_rollback(id: &'static str) -> Self {
             let mut stub = Self::new(id, true, Some(FlashState::Activated));
             stub.refuse_rollback = true;
@@ -1241,6 +1234,7 @@ mod tests {
             stub
         }
 
+        #[cfg(feature = "legacy-tree")]
         fn slow(id: &'static str) -> Self {
             let mut stub = Self::new(id, true, Some(FlashState::Activated));
             stub.verdict_delay_ms = 25;
@@ -1357,6 +1351,7 @@ mod tests {
 
     /// A `POST` to `uri`, with a JSON `{"nonce": …}` body when `nonce` is set
     /// and no body at all otherwise (the old-client shape).
+    #[cfg(feature = "legacy-tree")]
     fn post(uri: &str, nonce: Option<&str>) -> Request<Body> {
         let builder = Request::builder().method("POST").uri(uri);
         match nonce {
@@ -1376,6 +1371,7 @@ mod tests {
     }
 
     /// The `execution_id` from one commit POST against an idle node.
+    #[cfg(feature = "legacy-tree")]
     async fn commit_execution_id() -> String {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
         let router = node_verdict_router(machine_with(&[stub]));
@@ -1449,6 +1445,7 @@ mod tests {
         assert_eq!(component.rollbacks.load(Ordering::SeqCst), 0);
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn commit_proceeds_in_valid_trial() {
         // An in-trial component is committed (there is no node-level gate;
@@ -1463,6 +1460,7 @@ mod tests {
         assert_eq!(body_json(resp).await["result"]["committed"][0], "vm1");
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn commit_preflights_all_candidates_before_mutating_any() {
         let first = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
@@ -1482,6 +1480,7 @@ mod tests {
             .contains("boot witness missing"));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn mixed_preflight_failures_return_500_not_409() {
         let busy = Arc::new(VerdictStub::refusing_commit("vm1"));
@@ -1495,6 +1494,7 @@ mod tests {
         assert_eq!(internal.commits.load(Ordering::SeqCst), 0);
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn rollback_busy_failure_returns_documented_409() {
         let refusing = Arc::new(VerdictStub::refusing_rollback("vm1"));
@@ -1510,6 +1510,7 @@ mod tests {
             .contains("rollback temporarily blocked"));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn node_verdict_router_serializes_commit_and_rollback() {
         let component = Arc::new(VerdictStub::slow("vm1"));
@@ -1525,6 +1526,7 @@ mod tests {
         assert_eq!(component.max_verdicts_in_flight.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn commit_proceeds_when_idle() {
         // An idle node (nothing in trial) commits as a no-op success — there is
@@ -1535,6 +1537,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn echoes_client_nonce_and_omits_when_absent() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
@@ -1554,6 +1557,7 @@ mod tests {
         assert!(body_json(resp).await.get("nonce").is_none());
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn mints_unique_execution_ids_per_post() {
         let id1 = commit_execution_id().await;
@@ -1563,9 +1567,11 @@ mod tests {
         assert_ne!(id1, Verdict::Commit.op_id());
     }
 
+    #[cfg(feature = "legacy-tree")]
     const VERDICT_URI: &str = "/vehicle/v1/operations/x-update-verdict/executions";
 
     /// A JSON `POST` to `uri` with an arbitrary body.
+    #[cfg(feature = "legacy-tree")]
     fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
         Request::builder()
             .method("POST")
@@ -1575,6 +1581,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verdict_commit_matches_commit_trials() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
@@ -1597,6 +1604,7 @@ mod tests {
         assert_eq!(body["result"]["skipped"], serde_json::json!([]));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verdict_rollback_reports_rolled_back_key() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
@@ -1618,6 +1626,7 @@ mod tests {
         assert!(body["result"].get("committed").is_none());
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verdict_rejects_missing_or_unknown_word() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
@@ -1638,6 +1647,7 @@ mod tests {
         assert_eq!(stub.rollbacks.load(Ordering::SeqCst), 0);
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verdict_busy_failure_returns_409() {
         let refusing = Arc::new(VerdictStub::refusing_rollback("vm1"));
@@ -1659,6 +1669,7 @@ mod tests {
             .contains("rollback temporarily blocked"));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verdict_echoes_nonce_and_mints_unique_execution_ids() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
@@ -1692,6 +1703,7 @@ mod tests {
         assert_ne!(without["execution_id"], "x-update-verdict");
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verdict_shares_the_lock_with_x_ota_trials() {
         let component = Arc::new(VerdictStub::slow("vm1"));
@@ -1710,9 +1722,12 @@ mod tests {
         assert_eq!(component.max_verdicts_in_flight.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(feature = "legacy-tree")]
     const X_UPDATE_COMMIT_URI: &str = "/vehicle/v1/operations/x-update-commit/executions";
+    #[cfg(feature = "legacy-tree")]
     const X_UPDATE_ROLLBACK_URI: &str = "/vehicle/v1/operations/x-update-rollback/executions";
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_commit_matches_commit_trials() {
         let ota_stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
@@ -1740,6 +1755,7 @@ mod tests {
         assert_eq!(body["result"]["committed"], serde_json::json!(["vm1"]));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_rollback_reports_rolled_back_key() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
@@ -1759,6 +1775,7 @@ mod tests {
         assert!(body["result"].get("committed").is_none());
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_commit_and_rollback_accept_no_body_and_echo_a_nonce() {
         for (uri, op) in [
@@ -1787,6 +1804,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_commit_busy_failure_returns_409() {
         let refusing = Arc::new(VerdictStub::refusing_commit("vm1"));
@@ -1805,6 +1823,7 @@ mod tests {
             .contains("boot witness missing"));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verb_operations_share_the_lock_with_the_alias_and_x_ota_trials() {
         let component = Arc::new(VerdictStub::slow("vm1"));
@@ -1825,6 +1844,7 @@ mod tests {
         assert_eq!(component.max_verdicts_in_flight.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_verdict_alias_still_served() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
@@ -1842,6 +1862,7 @@ mod tests {
         assert_eq!(body_json(resp).await["operation_id"], "x-update-verdict");
     }
 
+    #[cfg(feature = "legacy-tree")]
     async fn get_json(router: &Router, uri: &str) -> serde_json::Value {
         let resp = router
             .clone()
@@ -1852,6 +1873,7 @@ mod tests {
         body_json(resp).await
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_state_alias_matches_x_ota_update_state() {
         // vm1 booted into its trial: rebooted since arming.
@@ -1882,8 +1904,10 @@ mod tests {
 
     /// The legacy update-state body for the fixture below, byte for byte as
     /// v0.1.32 served it (its `trial_boot_limit` then null = disabled).
+    #[cfg(feature = "legacy-tree")]
     const LEGACY_UPDATE_STATE: &str = r#"{"phase":"Trial","components":["vm1"],"reboot_owed":[],"rebooted_since_arming":true,"node_boot_id":"boot-b","banks":[],"trial_boots":null,"trial_boot_limit":null,"resolution":null}"#;
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn on_v1_the_update_state_is_node_level_data_and_the_legacy_tree_keeps_its_body() {
         let coord = coord_with(Some((true, false)), Some(true), Some("boot-b"));
@@ -1943,6 +1967,7 @@ mod tests {
 
     /// `update_state_router` serves the legacy tree only: without the node-level
     /// data the `/v1` read is not served.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn without_the_node_level_data_v1_serves_no_update_state() {
         let coord = coord_with(Some((true, false)), Some(true), Some("boot-b"));
@@ -1975,6 +2000,7 @@ mod tests {
     /// The legacy capability description keeps the update-state schemas as
     /// v0.1.32 served them; `/v1` lists the same schema set (SOVDd merges the
     /// contributed schemas into both trees' documents).
+    #[cfg(feature = "legacy-tree")]
     #[cfg(feature = "sovd-docs-hook")]
     #[tokio::test]
     async fn legacy_docs_keep_the_update_state_schemas() {
@@ -1996,6 +2022,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn x_update_commit_and_rollback_are_served_on_the_v1_tree() {
         for (suffix, op, acted) in [
@@ -2096,10 +2123,12 @@ mod tests {
     }
 
     /// An `hsm` component that lists no keys (`list_keys` not supported).
+    #[cfg(feature = "legacy-tree")]
     struct KeylessHsm {
         capabilities: Capabilities,
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[async_trait]
     impl Component for KeylessHsm {
         fn id(&self) -> &str {
@@ -2166,6 +2195,7 @@ mod tests {
 
     /// The legacy keys body of [`ProvisionedHsm`], byte for byte as v0.1.35
     /// served it.
+    #[cfg(feature = "legacy-tree")]
     const LEGACY_KEYS: &str = r#"{"provisioned":true,"items":[{"id":"tls-identity","kind":"EC-P256","has_certificate":true,"allowed_ops":null,"public_key_der_base64":null}]}"#;
 
     /// The standard error body SOVDd answers `err` with.
@@ -2175,6 +2205,7 @@ mod tests {
         (status, body_json(resp).await)
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn on_v1_the_keys_view_is_a_data_item_and_the_legacy_tree_keeps_the_bare_inventory() {
         let hsm = provisioned_hsm();
@@ -2233,6 +2264,7 @@ mod tests {
     /// The legacy tree answers as it did before the item: the hsm data
     /// listing equals the one of a backend without it, and the keys read is
     /// `hsm_router`'s.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn the_legacy_tree_is_unchanged_by_the_keys_item() {
         let hsm = provisioned_hsm();
@@ -2269,6 +2301,7 @@ mod tests {
     /// Without [`hsm_router`], the legacy tree reaches the backend through
     /// SOVDd's generic routes and answers as without the item: `keys` is the
     /// backend's unknown parameter.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn without_the_hsm_router_the_legacy_tree_is_unchanged_by_the_keys_item() {
         let hsm = provisioned_hsm();
@@ -2376,6 +2409,7 @@ mod tests {
     }
 
     /// The route adds no component: the component listing is the one without it.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn the_v1_keys_route_adds_no_component() {
         let machine = machine_with_hsm(provisioned_hsm());
@@ -2396,6 +2430,7 @@ mod tests {
     /// An inventory that cannot be read is an error on `/v1` (SOVDd's standard
     /// error body), never an empty inventory; the item stays listed. The
     /// legacy tree keeps its plain-text 500.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn an_unreadable_keys_inventory_is_an_error() {
         let hsm: Arc<dyn Component> = Arc::new(BrokenHsm {
@@ -2436,6 +2471,7 @@ mod tests {
 
     /// A component that lists no keys has no `keys` item on `/v1`: neither
     /// listed nor read. The legacy tree keeps its plain-text 503.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn keys_a_component_does_not_list_are_not_an_item() {
         let hsm: Arc<dyn Component> = Arc::new(KeylessHsm {
@@ -2461,6 +2497,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn hsm_and_device_id_routes_are_served_on_the_v1_tree() {
         // No hsm component: the handlers answer 503, never the router's 404.
@@ -2497,6 +2534,7 @@ mod tests {
 
     /// `router` behind SOVDd's node topology, as an embedder serves it: with
     /// `node`, configured as node `hpc`; without, node-less.
+    #[cfg(feature = "legacy-tree")]
     fn served(router: Router, node: bool) -> Router {
         let state = sovd_api::AppState::new(std::collections::HashMap::new());
         let state = if node {
@@ -2536,6 +2574,7 @@ mod tests {
     // node server serves the body a node-less server serves at the root/flat
     // form, and the legacy tree is untouched on both. On a node server the
     // root/flat form answers 404, naming the node form.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn vendor_routes_serve_the_node_form_with_the_same_body() {
         let mut bodies = Vec::new();

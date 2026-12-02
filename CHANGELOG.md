@@ -8,6 +8,27 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **The legacy tree is a build feature; contributions are tree-relative (SOVDd v0.1.17).** Every
+  SOVDd crate is pinned to v0.1.17. `component-mgr`, `component-factory`, `node-shell` and
+  `vm-sovd` gain the Cargo feature `legacy-tree`, on by default, forwarded down to
+  `sovd-api/legacy-tree`; each takes `sovd-api` and the sumo crates below it with
+  `default-features = false`, so one top-level choice decides the build. Without the feature
+  nothing is mounted under `/vehicle/v1` (such a request is an unknown path): not
+  `update_state_router`, not the bare `hsm/data/keys` of `hsm_router`, not the restart-status
+  stub; `/v1` answers as with it. The vendor paths are contributed tree-relative
+  (`CapabilityExtensions::from_tree_openapi`), the update descriptor's
+  `updated_components`/`affected_components` and the backends' entity, data, fault and operation
+  `href`s are spelled `/components/{id}...`; SOVDd renders them under each served tree, so every
+  response on both trees is unchanged. `docs/openapi-extensions.json` carries the tree-relative
+  path keys. `scripts/feature-matrix.sh` lints and tests the build without `legacy-tree`.
+
+  Host-facing: a host that depends on these crates with default features keeps both trees and
+  changes nothing. A host that must not serve the legacy tree depends on them, and on
+  `sovd-api`, with `default-features = false` (keeping the other defaults it wants); a single
+  dependent with default features turns the legacy tree back on for the whole binary.
+  `update_state_router` exists only with `legacy-tree`. A host whose own contributions or
+  descriptors are spelled under `/vehicle/v1` moves them to the tree-relative form before it
+  drops the feature.
 - **Components state their update transfer mode on `/v1`.** With SOVDd v0.1.15 a component's
   `GET /v1/components/{id}` carries `capabilities.x-update.transfer` and the `/v1` root document
   carries `x-update.transfer`, one entry per update target. Every sumo component answers `["push"]`:

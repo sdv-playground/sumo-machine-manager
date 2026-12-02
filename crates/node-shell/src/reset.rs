@@ -720,6 +720,7 @@ pub fn route(fr_state: Arc<FactoryResetState>) -> impl Fn(&str) -> axum::routing
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "legacy-tree")]
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
@@ -728,10 +729,13 @@ mod tests {
     use axum::http::StatusCode;
     use sovd_api::ClientContext;
 
+    #[cfg(feature = "legacy-tree")]
     const FR_PATH: &str = "/vehicle/v1/operations/factory-reset/executions";
 
     // Test authorizers — the handler only cares Ok/Err, so these ignore the token.
+    #[cfg(feature = "legacy-tree")]
     struct AllowAuth;
+    #[cfg(feature = "legacy-tree")]
     #[async_trait]
     impl Authorizer for AllowAuth {
         async fn authorize(
@@ -747,7 +751,9 @@ mod tests {
             true
         }
     }
+    #[cfg(feature = "legacy-tree")]
     struct DenyAuth;
+    #[cfg(feature = "legacy-tree")]
     #[async_trait]
     impl Authorizer for DenyAuth {
         async fn authorize(
@@ -1001,6 +1007,7 @@ mod tests {
         (Arc::new(state), scheduled)
     }
 
+    #[cfg(feature = "legacy-tree")]
     fn make_state(layout: Layout) -> (Arc<FactoryResetState>, Arc<Mutex<Vec<ShutdownKind>>>) {
         state_with(
             layout,
@@ -1015,6 +1022,7 @@ mod tests {
         String::from_utf8_lossy(&bytes).to_string()
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn rejects_when_token_denied() {
         // The authorizer is the gate now (replacing UDS session + security level).
@@ -1057,6 +1065,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn clears_orphan_flash_session_then_proceeds() {
         // A failed flash that left RAM-only flash_session populated
@@ -1083,6 +1092,7 @@ mod tests {
         assert!(!scheduled.lock().unwrap().is_empty());
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn happy_path_wipes_targets_preserves_app_install() {
         let (tmp, layout) = make_layout();
@@ -1141,6 +1151,7 @@ mod tests {
         assert!(root.join("mmgr").join("current").symlink_metadata().is_ok());
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn rejects_storage_path_outside_root() {
         let (_tmp, mut layout) = make_layout();
@@ -1196,6 +1207,7 @@ mod tests {
         assert!(!targets.vm_dirs.contains(&tmp.path().join("preserved-app")));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn a_refused_precheck_answers_its_status_before_the_token() {
         struct Gated(Arc<AtomicBool>);
@@ -1228,6 +1240,7 @@ mod tests {
         assert!(!resolved.load(Ordering::SeqCst));
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn before_wipe_errors_and_reboot_reach_the_response_and_the_shutdown() {
         struct Failing(TestHooks);

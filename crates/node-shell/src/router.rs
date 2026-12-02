@@ -21,17 +21,22 @@ pub fn restart_response(
     axum::http::HeaderMap,
     Option<serde_json::Value>,
 ) {
-    let (location, body) = if tree == sovd_api::Tree::V1 {
-        (format!("{}/status", sovd_api::Tree::V1.server()), None)
-    } else {
-        let href = format!("{}/status/restart/{exec_id}", tree.base());
-        let body = serde_json::json!({
-            "status": "running",
-            "exec_id": exec_id,
-            "message": message,
-            "href": href,
-        });
-        (href, Some(body))
+    // The `/v1` 202 carries neither: only the legacy body names them.
+    #[cfg(not(feature = "legacy-tree"))]
+    let _ = (exec_id, message);
+    let (location, body) = match tree {
+        sovd_api::Tree::V1 => (format!("{}/status", sovd_api::Tree::V1.server()), None),
+        #[cfg(feature = "legacy-tree")]
+        sovd_api::Tree::Legacy => {
+            let href = format!("{}/status/restart/{exec_id}", tree.base());
+            let body = serde_json::json!({
+                "status": "running",
+                "exec_id": exec_id,
+                "message": message,
+                "href": href,
+            });
+            (href, Some(body))
+        }
     };
     let mut headers = axum::http::HeaderMap::new();
     if let Ok(v) = axum::http::HeaderValue::from_str(&location) {
@@ -43,6 +48,7 @@ pub fn restart_response(
 /// Mount the `GET {base}/status/restart/{exec_id}` stub the legacy body's
 /// `href` names — on the legacy tree only: it is not an ISO resource, a `/v1`
 /// client reads `GET /v1/status`.
+#[cfg(feature = "legacy-tree")]
 fn mount_restart_status_stub(router: axum::Router, tree: sovd_api::Tree) -> axum::Router {
     if tree != sovd_api::Tree::Legacy {
         return router;
@@ -148,7 +154,10 @@ pub fn sovd_router(
             },
         ));
         router = router.route(&format!("{}/status/restart", tree.base()), restart);
-        router = mount_restart_status_stub(router, tree);
+        #[cfg(feature = "legacy-tree")]
+        {
+            router = mount_restart_status_stub(router, tree);
+        }
     }
     router = router.route(
         &format!("{}/status", sovd_api::Tree::V1.base()),
@@ -257,7 +266,9 @@ pub fn restart_route(
 
 #[cfg(test)]
 mod restart_tests {
-    use super::{mount_restart_status_stub, restart_response};
+    #[cfg(feature = "legacy-tree")]
+    use super::mount_restart_status_stub;
+    use super::restart_response;
     use axum::http::{header, StatusCode};
     use sovd_api::Tree;
 
@@ -270,6 +281,7 @@ mod restart_tests {
         assert!(body.is_none());
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[test]
     fn legacy_restart_is_202_running() {
         let (status, headers, body) = restart_response(Tree::Legacy, "e1", "m");
@@ -287,6 +299,7 @@ mod restart_tests {
         );
     }
 
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn status_stub_on_legacy_only() {
         use axum::body::Body;

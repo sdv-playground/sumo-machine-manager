@@ -6,27 +6,36 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "legacy-tree")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+#[cfg(feature = "legacy-tree")]
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use machine_mgr::bank_provider::BankProvider;
+#[cfg(feature = "legacy-tree")]
 use machine_mgr::node_update::NodeCoordinator;
 use machine_mgr::system_bank_state::{boot_id_digest, SelectorStore};
+#[cfg(feature = "legacy-tree")]
+use machine_mgr::ImageEntry;
+#[cfg(feature = "legacy-tree")]
+use machine_mgr::{DeactivateError, DeactivateOutcome, Deactivator};
 use machine_mgr::{
-    DeactivateError, DeactivateOutcome, Deactivator, EntityInfo, FileSelectorStore, ImageEntry,
-    InMemorySelectorStore, MachineRegistry, SharedSystemBankState, SystemBankManager, TestSigner,
+    EntityInfo, FileSelectorStore, InMemorySelectorStore, MachineRegistry, SharedSystemBankState,
+    SystemBankManager, TestSigner,
 };
 use nv_store::block::MemBlockDevice;
 use nv_store::slots;
 use nv_store::store::{NvStore, MIN_NV_DEVICE_SIZE};
 use nv_store::types::*;
 
-use sovd_core::{DiagnosticBackend, FlashState};
+use sovd_core::DiagnosticBackend;
+#[cfg(feature = "legacy-tree")]
+use sovd_core::FlashState;
 
 use component_mgr::backend::{ComponentBackend, ComponentConfig};
 use component_mgr::bank_provider::IvdBankProvider;
@@ -42,6 +51,7 @@ use sumo_offboard::ImageManifestBuilder;
 
 /// A fresh client update id. SOVDd refuses a registration without one, and
 /// the id is the catalog key, so two registrations in one router never share it.
+#[cfg(feature = "legacy-tree")]
 fn next_update_id() -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     format!("upd-{}", NEXT.fetch_add(1, Ordering::Relaxed))
@@ -78,6 +88,7 @@ fn make_test_suit_envelope(keys: &TestKeys, component: &str, seq: u64, image: &[
 /// Like `make_test_suit_envelope`, but sets the SUIT text fields
 /// (model name, version, description) so the `/updates` catalog detail
 /// (`describe_update_package`) has something to enrich from.
+#[cfg(feature = "legacy-tree")]
 fn make_test_suit_envelope_with_text(
     keys: &TestKeys,
     component: &str,
@@ -156,6 +167,7 @@ fn make_router() -> (axum::Router, Arc<Mutex<NvStore<MemBlockDevice>>>, TestKeys
     (router, nv, keys)
 }
 
+#[cfg(feature = "legacy-tree")]
 async fn get(router: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
     let resp = router
         .clone()
@@ -168,6 +180,7 @@ async fn get(router: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value
     (status, json)
 }
 
+#[cfg(feature = "legacy-tree")]
 async fn put_json(
     router: &axum::Router,
     uri: &str,
@@ -189,6 +202,7 @@ async fn put_json(
     (status, json)
 }
 
+#[cfg(feature = "legacy-tree")]
 async fn post_json(
     router: &axum::Router,
     uri: &str,
@@ -210,6 +224,7 @@ async fn post_json(
     (status, json)
 }
 
+#[cfg(feature = "legacy-tree")]
 async fn delete(router: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
     let resp = router
         .clone()
@@ -222,6 +237,7 @@ async fn delete(router: &axum::Router, uri: &str) -> (StatusCode, serde_json::Va
     (status, json)
 }
 
+#[cfg(feature = "legacy-tree")]
 async fn put_bytes(
     router: &axum::Router,
     uri: &str,
@@ -243,6 +259,7 @@ async fn put_bytes(
     (status, json)
 }
 
+#[cfg(feature = "legacy-tree")]
 async fn put_empty(router: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap) {
     let resp = router
         .clone()
@@ -259,6 +276,7 @@ async fn put_empty(router: &axum::Router, uri: &str) -> (StatusCode, axum::http:
 /// terminal state for the in-process spec wire (PUT prepare / execute /
 /// commit return 202; the actual backend work runs in a tokio task).
 /// Returns the final body.
+#[cfg(feature = "legacy-tree")]
 async fn poll_status_until_terminal(
     router: &axum::Router,
     component: &str,
@@ -280,6 +298,7 @@ async fn poll_status_until_terminal(
 }
 
 /// Poll until the orchestrated execute task pauses at substate=awaiting-verdict.
+#[cfg(feature = "legacy-tree")]
 async fn poll_status_until_awaiting_verdict(
     router: &axum::Router,
     component: &str,
@@ -317,6 +336,7 @@ async fn health_check() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn list_components() {
     let (router, _, _) = make_router();
@@ -326,6 +346,7 @@ async fn list_components() {
     assert_eq!(items.len(), 4);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn get_component_vm1() {
     let (router, _, _) = make_router();
@@ -339,6 +360,7 @@ async fn get_component_vm1() {
     assert!(json["capabilities"]["software_update"].as_bool().unwrap());
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn os_component_wire_id_is_host() {
     // Regression guard for the host-os split-brain (field 2026-08-17): the OS
@@ -369,6 +391,7 @@ async fn os_component_wire_id_is_host() {
 // Data / Parameters
 // ============================================================
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn list_parameters() {
     let (router, _, _) = make_router();
@@ -382,6 +405,7 @@ async fn list_parameters() {
     assert!(items.len() >= 12, "got {} params", items.len());
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn read_active_bank() {
     let (router, _, _) = make_router();
@@ -390,6 +414,7 @@ async fn read_active_bank() {
     assert_eq!(json["value"], "A");
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn read_committed() {
     let (router, _, _) = make_router();
@@ -402,6 +427,7 @@ async fn read_committed() {
 // Session / Security — retired surface
 // ============================================================
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn session_security_modes_retired() {
     // Native SOVD server: privileged /updates writes are authorized by the
@@ -437,6 +463,7 @@ async fn session_security_modes_retired() {
 // Flash full flow
 // ============================================================
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn flash_full_suit_flow() {
     // Spec-wire round trip — register the update, upload the SUIT
@@ -527,6 +554,7 @@ async fn flash_full_suit_flow() {
 // Update catalog detail (ISO 17978-3 §7.18.3 Table 261)
 // ============================================================
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn get_update_detail_enriched_from_suit_manifest() {
     // Phase 4: GET /updates/{id} is enriched from the uploaded SUIT
@@ -599,6 +627,7 @@ async fn get_update_detail_enriched_from_suit_manifest() {
 // Faults
 // ============================================================
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn faults_empty_initially() {
     let (router, _, _) = make_router();
@@ -607,6 +636,7 @@ async fn faults_empty_initially() {
     assert_eq!(json["total_count"], 0);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn faults_and_clear() {
     let (router, nv, _) = make_router();
@@ -643,6 +673,7 @@ async fn faults_and_clear() {
 /// the component paused at `awaiting-verdict`: its bank is ARMED (uncommitted,
 /// next-boot pointer flipped) and the activation reboot has NOT happened yet.
 /// Returns the update id, for the verdict verb that follows.
+#[cfg(feature = "legacy-tree")]
 async fn flash_to_awaiting_verdict(
     router: &axum::Router,
     component: &str,
@@ -690,6 +721,7 @@ async fn flash_to_awaiting_verdict(
 /// Drive a full prepare+execute+verdict cycle and return the
 /// post-verdict `UpdateStatusBody`.  `verdict_verb` is one of
 /// `x-ota-commit` / `x-ota-rollback`.
+#[cfg(feature = "legacy-tree")]
 async fn run_spec_cycle(
     router: &axum::Router,
     component: &str,
@@ -713,6 +745,7 @@ async fn run_spec_cycle(
     poll_status_until_terminal(router, component, &update_id).await
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn ota_commit_via_sovd() {
     let (router, _, keys) = make_router();
@@ -723,6 +756,7 @@ async fn ota_commit_via_sovd() {
     assert!(final_body.get("error").is_none());
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn ota_rollback_via_sovd() {
     let (router, _, keys) = make_router();
@@ -830,8 +864,10 @@ async fn update_shape_reports_banked_for_ab_components() {
 
 /// Recording deactivator — an equipped `Deactivator` is what makes a component
 /// disableable, and its call count is the "did the enact actually run?" probe.
+#[cfg(feature = "legacy-tree")]
 struct CountingDeactivator(AtomicUsize);
 
+#[cfg(feature = "legacy-tree")]
 impl Deactivator for CountingDeactivator {
     fn deactivate(&self) -> Result<DeactivateOutcome, DeactivateError> {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -844,6 +880,7 @@ impl Deactivator for CountingDeactivator {
 /// Provision the IVD-signing slot in a fresh keystore dir. Reproduces
 /// `partition_bank.rs`'s `provisioned_keystore` (an integration test can't
 /// reach another test crate's helpers).
+#[cfg(feature = "legacy-tree")]
 fn provisioned_keystore(tmp: &Path) -> PathBuf {
     use hsm::payload::*;
     let ks_dir = tmp.join("keystore");
@@ -872,6 +909,7 @@ fn provisioned_keystore(tmp: &Path) -> PathBuf {
 /// serving the keys of its `ComponentAdapter` over a provisioned SimHsm
 /// keystore — read on `/v1` through SOVDd and on the legacy tree through
 /// `hsm_router`: the `/v1` data item `keys` holds the legacy body.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn the_hsm_keys_item_holds_the_legacy_inventory() {
     let tmp = tempfile::tempdir().unwrap();
@@ -920,6 +958,7 @@ async fn the_hsm_keys_item_holds_the_legacy_inventory() {
 
 /// Where a disable lands: the provider (to read the record back) and the
 /// tempdir holding its `images_dir` + keystore, kept alive for the test.
+#[cfg(feature = "legacy-tree")]
 type SigningBank = (Arc<IvdBankProvider<MemBlockDevice>>, tempfile::TempDir);
 
 /// A single-component router wired for administrative disable: a `Deactivator`
@@ -931,6 +970,7 @@ type SigningBank = (Arc<IvdBankProvider<MemBlockDevice>>, tempfile::TempDir);
 /// shape — banked (vm1) vs singleshot (rt, the field shape). Also hands back
 /// the backend, so a test can read the flash transfer state the /updates wire
 /// polls.
+#[cfg(feature = "legacy-tree")]
 fn make_disable_router(
     id: &str,
     set: BankSet,
@@ -1004,6 +1044,7 @@ fn make_disable_router(
 /// A REAL signed administrative-disable manifest: one component, no payload
 /// digest, `suit-directive-disable` in the shared sequence — the shape the
 /// campaign minter emits (151 bytes on the wire).
+#[cfg(feature = "legacy-tree")]
 fn make_disable_envelope(keys: &TestKeys, component: &str, seq: u64) -> Vec<u8> {
     ImageManifestBuilder::new()
         .signing_time(1_700_000_000)
@@ -1015,6 +1056,7 @@ fn make_disable_envelope(keys: &TestKeys, component: &str, seq: u64) -> Vec<u8> 
 
 /// A detached firmware manifest: declares one payload part (digest + uri) but
 /// carries no integrated payload, so the upload must park awaiting that part.
+#[cfg(feature = "legacy-tree")]
 fn make_detached_firmware_envelope(keys: &TestKeys, component: &str, seq: u64) -> Vec<u8> {
     let image = vec![0xAA; 1024];
     let digest = RustCryptoBackend::new().sha256(&image);
@@ -1029,6 +1071,7 @@ fn make_detached_firmware_envelope(keys: &TestKeys, component: &str, seq: u64) -
 }
 
 /// Register an update and upload `envelope` as the `manifest` part.
+#[cfg(feature = "legacy-tree")]
 async fn register_and_upload_manifest(
     router: &axum::Router,
     component: &str,
@@ -1053,6 +1096,7 @@ async fn register_and_upload_manifest(
     update_id
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn disable_manifest_settles_prepare_and_enacts_at_execute() {
     // Field failure (S32G3 bench): the 151-byte signed disable manifest uploaded
@@ -1131,6 +1175,7 @@ async fn disable_manifest_settles_prepare_and_enacts_at_execute() {
     );
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn firmware_manifest_still_awaits_its_payload() {
     // Counter-assertion to the settle above: a manifest that DOES declare a
@@ -1154,6 +1199,7 @@ async fn firmware_manifest_still_awaits_its_payload() {
     );
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn singleshot_disable_settles_prepare_and_enacts_at_execute() {
     // The FIELD shape: `rt` is single-bank, so `update_shape` is "singleshot"
@@ -1232,11 +1278,13 @@ async fn singleshot_disable_settles_prepare_and_enacts_at_execute() {
 /// `ComponentAdapter`, the `Machine` the node verdict fans out over. Hands back
 /// the NV store so a test can read the armed / live-trial facts the gate
 /// decides on.
+#[cfg(feature = "legacy-tree")]
 fn make_node_router() -> (axum::Router, Arc<Mutex<NvStore<MemBlockDevice>>>, TestKeys) {
     make_node_router_with(Arc::new(NodeCoordinator::new()))
 }
 
 /// [`make_node_router`] over `coord`.
+#[cfg(feature = "legacy-tree")]
 fn make_node_router_with(
     coord: Arc<NodeCoordinator>,
 ) -> (axum::Router, Arc<Mutex<NvStore<MemBlockDevice>>>, TestKeys) {
@@ -1281,6 +1329,7 @@ fn make_node_router_with(
 }
 
 /// The bank-set boot state in NV (active bank, committed, boot_count).
+#[cfg(feature = "legacy-tree")]
 fn bank_state(nv: &Arc<Mutex<NvStore<MemBlockDevice>>>, set: BankSet) -> BankBootState {
     nv.lock().unwrap().read_boot_state().unwrap().banks[set.as_index()].clone()
 }
@@ -1288,6 +1337,7 @@ fn bank_state(nv: &Arc<Mutex<NvStore<MemBlockDevice>>>, set: BankSet) -> BankBoo
 /// The coalesced activation reboot for one component, over the real §7.19
 /// restart route — the orchestrator's reset step. Switches the running bank to
 /// the armed bank.
+#[cfg(feature = "legacy-tree")]
 async fn activation_reset(router: &axum::Router, component: &str) {
     let (status, body) = put_json(
         router,
@@ -1298,6 +1348,7 @@ async fn activation_reset(router: &axum::Router, component: &str) {
     assert_eq!(status, StatusCode::ACCEPTED, "restart {component}: {body}");
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn armed_pre_reboot_component_does_not_block_a_sibling_open() {
     // FIELD REPRO (S32G3, one banked campaign step ["vm1","vm2"]): vm1 staged and
@@ -1337,6 +1388,7 @@ async fn armed_pre_reboot_component_does_not_block_a_sibling_open() {
     );
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn live_trial_still_refuses_a_new_flash() {
     // The gate's genuine case, unchanged: once the activation reboot HAS happened
@@ -1381,6 +1433,7 @@ async fn live_trial_still_refuses_a_new_flash() {
     );
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn commit_trials_resolves_both_components_after_one_coalesced_reboot() {
     // The whole banked step end to end: flash BOTH components (the sibling open
@@ -1425,6 +1478,7 @@ async fn commit_trials_resolves_both_components_after_one_coalesced_reboot() {
     }
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn x_update_verdict_resolves_both_components_after_one_coalesced_reboot() {
     // The whole banked step end to end: flash BOTH components (the sibling open
@@ -1469,6 +1523,7 @@ async fn x_update_verdict_resolves_both_components_after_one_coalesced_reboot() 
     }
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn x_update_commit_resolves_both_components_after_one_coalesced_reboot() {
     // Same banked step as the alias test above, driven through the verb
@@ -1513,6 +1568,7 @@ async fn x_update_commit_resolves_both_components_after_one_coalesced_reboot() {
     }
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn node_verdict_ops_are_served_on_the_v1_tree_beside_sovdd() {
     // Merged over SOVDd's own two-tree router (the vm-sovd composition): the
@@ -1541,6 +1597,7 @@ async fn node_verdict_ops_are_served_on_the_v1_tree_beside_sovdd() {
 
 /// Write `files` (name, bytes) into `images/<id>/<bank_x>` and sign an IVD
 /// manifest over them with the test keystore's IVD key.
+#[cfg(feature = "legacy-tree")]
 fn seal_test_bank(
     crypto: &dyn hsm::HsmCryptoProvider,
     images: &Path,
@@ -1584,6 +1641,7 @@ impl machine_mgr::BankActivator for NodeResetActivator {
 /// bank A sealed in "boot-a", bank B sealed with no boot id. `selector` is
 /// attached to both providers when given. Hands back the tempdir to keep it
 /// alive.
+#[cfg(feature = "legacy-tree")]
 fn make_banks_router(selector: Option<SharedSystemBankState>) -> (axum::Router, tempfile::TempDir) {
     let keys = generate_test_keys();
     let suit_provider = SuitProvider::new(keys.trust_anchor.clone());
@@ -1667,11 +1725,13 @@ fn make_banks_router(selector: Option<SharedSystemBankState>) -> (axum::Router, 
     (router, tmp)
 }
 
+#[cfg(feature = "legacy-tree")]
 fn is_sha256_hex(v: &serde_json::Value) -> bool {
     v.as_str()
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn update_state_reports_bank_contents_per_component() {
     let (router, _tmp) = make_banks_router(None);
@@ -1715,6 +1775,7 @@ async fn update_state_reports_bank_contents_per_component() {
     assert_eq!(ota, body);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn update_state_in_trial_follows_boot_vector() {
     // Boot vector in a file store: committed floor has vm1 + vm2 on A; the
@@ -1776,7 +1837,9 @@ async fn update_state_in_trial_follows_boot_vector() {
 /// in trial while the boot vector does not (a component the vector says is not
 /// a member).
 struct TrialNode {
+    #[cfg(feature = "legacy-tree")]
     machine: Arc<MachineRegistry>,
+    #[cfg(feature = "legacy-tree")]
     nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
     store_dir: PathBuf,
     _tmp: tempfile::TempDir,
@@ -1871,7 +1934,9 @@ impl TrialNode {
         }
 
         Self {
+            #[cfg(feature = "legacy-tree")]
             machine: Arc::new(machine.build().unwrap()),
+            #[cfg(feature = "legacy-tree")]
             nv,
             store_dir,
             _tmp: tmp,
@@ -1881,6 +1946,7 @@ impl TrialNode {
     /// The update-state (node-level data on `/v1`, `update_state_router` on
     /// the legacy tree) and node verdict routes over this node, reporting
     /// through `coord`.
+    #[cfg(feature = "legacy-tree")]
     fn router(&self, coord: Arc<NodeCoordinator>) -> axum::Router {
         let state = sovd_api::AppState::new(HashMap::new()).with_node_data(Arc::new(
             component_mgr::sovd::routes::UpdateStateData::new(coord.clone(), self.machine.clone()),
@@ -1900,6 +1966,7 @@ impl TrialNode {
     }
 }
 
+#[cfg(feature = "legacy-tree")]
 fn coord_at(boot_id: &str) -> Arc<NodeCoordinator> {
     Arc::new(NodeCoordinator::new().with_node_boot_id(boot_id))
 }
@@ -1928,6 +1995,7 @@ async fn activate_arms_the_primary_transaction_header() {
 
 /// A trial has no boot limit: every boot is counted and reported, and
 /// however many there are, the node stays in trial until a verdict.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn trial_boots_are_counted_and_never_roll_the_node_back() {
     let node = TrialNode::new(false);
@@ -1969,6 +2037,7 @@ async fn trial_boots_are_counted_and_never_roll_the_node_back() {
     );
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn verdict_skips_a_component_the_boot_vector_says_is_not_in_trial() {
     // NV holds vm2 in trial, the boot vector does not: vm2 is not a member.
@@ -1994,6 +2063,7 @@ async fn verdict_skips_a_component_the_boot_vector_says_is_not_in_trial() {
 
 /// vm1 (local reset) + vm2 (node reset, `NodeResetActivator`) served through
 /// the SOVDd router on both trees.
+#[cfg(feature = "legacy-tree")]
 fn make_verdict_scope_router() -> (axum::Router, TestKeys) {
     let keys = generate_test_keys();
     let suit_provider = SuitProvider::new(keys.trust_anchor.clone());
@@ -2024,6 +2094,7 @@ fn make_verdict_scope_router() -> (axum::Router, TestKeys) {
 }
 
 /// `PUT uri` with no body; the status and the raw body text.
+#[cfg(feature = "legacy-tree")]
 async fn put_empty_text(router: &axum::Router, uri: &str) -> (StatusCode, String) {
     let resp = router
         .clone()
@@ -2036,6 +2107,7 @@ async fn put_empty_text(router: &axum::Router, uri: &str) -> (StatusCode, String
 }
 
 /// Register an update on `component` (no payload); its id.
+#[cfg(feature = "legacy-tree")]
 async fn register_update(router: &axum::Router, component: &str) -> String {
     let (status, body) = post_json(
         router,
@@ -2047,6 +2119,7 @@ async fn register_update(router: &axum::Router, component: &str) -> String {
     body["update_id"].as_str().unwrap().to_string()
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_refuses_per_update_verdict_on_node_reset_member() {
     let (router, keys) = make_verdict_scope_router();
@@ -2080,6 +2153,7 @@ async fn v1_refuses_per_update_verdict_on_node_reset_member() {
     assert_eq!(status["x-ota-substate"], "awaiting-verdict", "{status}");
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn vehicle_v1_per_update_verdict_on_node_reset_member_is_unchanged() {
     let (router, keys) = make_verdict_scope_router();
@@ -2108,6 +2182,7 @@ async fn vehicle_v1_per_update_verdict_on_node_reset_member_is_unchanged() {
 /// A vm-service stand-in on an ephemeral loopback port: `GET` (the health
 /// probe) reports a stopped guest, anything else (the start/restart notify)
 /// gets an empty `200 OK`.
+#[cfg(feature = "legacy-tree")]
 async fn stub_vm_service() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -2133,6 +2208,7 @@ async fn stub_vm_service() -> String {
     addr
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn host_restart_is_not_supported_while_a_vm_service_guest_restarts() {
     // Both node-reset banked components; only the guest has a vm-service to
@@ -2174,6 +2250,7 @@ async fn host_restart_is_not_supported_while_a_vm_service_guest_restarts() {
     activation_reset(&router, "vm1").await;
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_update_status_reports_verdict_scope() {
     let (router, _keys) = make_verdict_scope_router();
@@ -2200,6 +2277,7 @@ async fn v1_update_status_reports_verdict_scope() {
     }
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_component_capabilities_report_verdict_scope() {
     let (router, _keys) = make_verdict_scope_router();
@@ -2227,6 +2305,7 @@ async fn v1_component_capabilities_report_verdict_scope() {
 
 /// Every component takes pushed parts only (pull is not implemented): `/v1`
 /// says so per component and per update target; the legacy tree says nothing.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_reports_push_only_transfer() {
     let (router, _keys) = make_verdict_scope_router();
@@ -2334,6 +2413,7 @@ fn verdict_scope_is_node_for_a_component_on_the_shared_boot_vector() {
 
 /// vm1 (local reset) attached to the shared boot vector, served through the
 /// SOVDd router on both trees.
+#[cfg(feature = "legacy-tree")]
 fn make_vector_scope_router() -> (axum::Router, TestKeys) {
     let keys = generate_test_keys();
     let suit_provider = SuitProvider::new(keys.trust_anchor.clone());
@@ -2348,6 +2428,7 @@ fn make_vector_scope_router() -> (axum::Router, TestKeys) {
     )
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_refuses_per_update_verdict_on_a_local_reset_vector_member() {
     let (router, keys) = make_vector_scope_router();
@@ -2385,6 +2466,7 @@ async fn v1_refuses_per_update_verdict_on_a_local_reset_vector_member() {
     assert_eq!(status["x-ota-substate"], "awaiting-verdict", "{status}");
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn vehicle_v1_per_update_verdict_on_a_local_reset_vector_member_is_unchanged() {
     let (router, keys) = make_vector_scope_router();

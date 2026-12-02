@@ -163,7 +163,7 @@ impl IdentDataBackend {
             name: spec.name.clone().unwrap_or_else(|| spec.entity.clone()),
             entity_type: "ecu-software".into(),
             description: Some(format!("identification read from {}", spec.file.display())),
-            href: format!("/vehicle/v1/components/{}", spec.entity),
+            href: format!("/components/{}", spec.entity),
             status: None,
         };
         let caps = Capabilities {
@@ -289,6 +289,7 @@ impl DiagnosticBackend for IdentDataBackend {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[cfg(feature = "legacy-tree")]
     use std::sync::Arc;
 
     const PLATFORM: &str = "component=host-platform\n\
@@ -397,10 +398,7 @@ mod tests {
         assert!(params
             .iter()
             .all(|p| p.category == Some(DataCategory::IdentData) && p.read_only));
-        assert_eq!(
-            params[1].href,
-            "/vehicle/v1/components/platform/data/platform-version"
-        );
+        assert_eq!(params[1].href, "/components/platform/data/platform-version");
     }
 
     #[tokio::test]
@@ -463,6 +461,7 @@ mod tests {
 
     /// Through SOVDd's real router: listed in /components, `GET /data` with
     /// the identData filter, a read, a 404, and an empty `/updates`.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn served_through_the_sovd_router() {
         use axum::body::Body;

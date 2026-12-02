@@ -1060,11 +1060,16 @@ async fn campaign_rejects_non_content_addressed_dep() {
 // Onboard PULL update route (x-ota-pull-update) — authorize → resolve → install
 // =============================================================================
 
+#[cfg(feature = "legacy-tree")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "legacy-tree")]
 use async_trait::async_trait;
+#[cfg(feature = "legacy-tree")]
 use component_mgr::sovd::authz::{Tier, TieredAuthorizer, TrustedIssuer};
+#[cfg(feature = "legacy-tree")]
 use component_mgr::sovd::pull_update::{pull_update_router, TrustAnchorSource};
+#[cfg(feature = "legacy-tree")]
 use machine_mgr::{
     Capabilities, Component, EntityInfo, EnvelopeStream, FlashCaps, FlashId, FlashSession,
     LifecycleCaps, Machine, MachineRegistry, MachineResult, ResetKind,
@@ -1072,6 +1077,7 @@ use machine_mgr::{
 
 /// A `Component` stub that records how many envelopes were uploaded + finalized,
 /// so the test can assert the pull handler drove the install lifecycle.
+#[cfg(feature = "legacy-tree")]
 struct PullStub {
     id: &'static str,
     bank_set: Option<BankSet>,
@@ -1082,7 +1088,9 @@ struct PullStub {
     caps: Capabilities,
 }
 
+#[cfg(feature = "legacy-tree")]
 impl PullStub {
+    #[cfg(feature = "legacy-tree")]
     fn new(id: &'static str) -> Self {
         Self {
             id,
@@ -1112,6 +1120,7 @@ impl PullStub {
     }
 }
 
+#[cfg(feature = "legacy-tree")]
 impl PullStub {
     fn with_bank_set(mut self, set: BankSet) -> Self {
         self.bank_set = Some(set);
@@ -1123,6 +1132,7 @@ impl PullStub {
     }
 }
 
+#[cfg(feature = "legacy-tree")]
 #[async_trait]
 impl Component for PullStub {
     fn id(&self) -> &str {
@@ -1172,6 +1182,7 @@ impl Component for PullStub {
 }
 
 /// A deterministic ES256 issuer keypair (no RNG) for the authz token.
+#[cfg(feature = "legacy-tree")]
 fn issuer_keys() -> (jsonwebtoken::EncodingKey, jsonwebtoken::DecodingKey) {
     use p256::ecdsa::SigningKey;
     use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
@@ -1190,6 +1201,7 @@ fn issuer_keys() -> (jsonwebtoken::EncodingKey, jsonwebtoken::DecodingKey) {
 }
 
 /// Mint an ES256 token for issuer `iss`, audience `aud`, carrying `scope`.
+#[cfg(feature = "legacy-tree")]
 fn mint_token(enc: &jsonwebtoken::EncodingKey, iss: &str, aud: &str, scope: &str) -> String {
     use jsonwebtoken::{encode, Algorithm, Header};
     let mut header = Header::new(Algorithm::ES256);
@@ -1204,6 +1216,7 @@ fn mint_token(enc: &jsonwebtoken::EncodingKey, iss: &str, aud: &str, scope: &str
 /// An L1 campaign with one integrated + one remote (content-addressed)
 /// dependency, served from a mock CAS. Returns (l1_bytes, cas_base_url,
 /// trust_anchor).
+#[cfg(feature = "legacy-tree")]
 async fn campaign_fixture() -> (Vec<u8>, String, Vec<u8>) {
     let (signing_key, _) = test_keys();
     let crypto = RustCryptoBackend::new();
@@ -1221,6 +1234,7 @@ async fn campaign_fixture() -> (Vec<u8>, String, Vec<u8>) {
     (l1, base, signing_key.public_key_bytes())
 }
 
+#[cfg(feature = "legacy-tree")]
 fn operational_authorizer(dec: jsonwebtoken::DecodingKey) -> TieredAuthorizer {
     TieredAuthorizer::new(vec![TrustedIssuer {
         id: "onboard".into(),
@@ -1231,6 +1245,7 @@ fn operational_authorizer(dec: jsonwebtoken::DecodingKey) -> TieredAuthorizer {
 }
 
 /// Register `stubs` in a MachineRegistry rooted at a vehicle entity.
+#[cfg(feature = "legacy-tree")]
 fn pull_machine(stubs: Vec<Arc<dyn Component>>) -> Arc<dyn Machine> {
     let mut b = MachineRegistry::builder(EntityInfo {
         id: "vehicle".into(),
@@ -1247,6 +1262,7 @@ fn pull_machine(stubs: Vec<Arc<dyn Component>>) -> Arc<dyn Machine> {
 }
 
 /// The composed pull-update router over `stubs` + a Tiered authorizer.
+#[cfg(feature = "legacy-tree")]
 fn pull_router(
     stubs: Vec<Arc<dyn Component>>,
     authz: TieredAuthorizer,
@@ -1256,6 +1272,7 @@ fn pull_router(
     pull_update_router(pull_machine(stubs), Arc::new(authz), anchor)
 }
 
+#[cfg(feature = "legacy-tree")]
 fn pull_body(component: Option<&str>, l1: &[u8], cas_base_url: &str) -> String {
     use base64::Engine;
     serde_json::to_string(&serde_json::json!({
@@ -1266,9 +1283,11 @@ fn pull_body(component: Option<&str>, l1: &[u8], cas_base_url: &str) -> String {
     .unwrap()
 }
 
+#[cfg(feature = "legacy-tree")]
 const PULL_PATH: &str = "/vehicle/v1/operations/x-ota-pull-update/executions";
 
 /// POST the pull op; returns (status, Location header, body bytes).
+#[cfg(feature = "legacy-tree")]
 async fn post_pull(
     router: &axum::Router,
     bearer: Option<&str>,
@@ -1300,6 +1319,7 @@ async fn post_pull(
 }
 
 /// Poll the execution status URL until it leaves Running.
+#[cfg(feature = "legacy-tree")]
 async fn poll_execution(router: &axum::Router, location: &str) -> sovd_core::OperationExecution {
     use tower::ServiceExt;
     for _ in 0..500 {
@@ -1327,6 +1347,7 @@ async fn poll_execution(router: &axum::Router, location: &str) -> sovd_core::Ope
     panic!("execution never left Running");
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_installs_campaign_under_operational_token() {
     let (l1, base, trust_anchor) = campaign_fixture().await;
@@ -1363,6 +1384,7 @@ async fn pull_update_installs_campaign_under_operational_token() {
     assert_eq!(stub.finalized.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_location_follows_the_request_tree() {
     let (signing, _) = test_keys();
@@ -1421,6 +1443,7 @@ async fn pull_update_location_follows_the_request_tree() {
     assert!(matches!(exec.status, sovd_core::OperationStatus::Completed));
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_rejects_without_token() {
     let (l1, base, trust_anchor) = campaign_fixture().await;
@@ -1442,6 +1465,7 @@ async fn pull_update_rejects_without_token() {
     );
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_rejects_token_without_update_scope() {
     let (l1, base, trust_anchor) = campaign_fixture().await;
@@ -1467,6 +1491,7 @@ async fn pull_update_rejects_token_without_update_scope() {
 
 /// An L1 campaign whose deps are ALL integrated (no CAS traffic), one
 /// integrated L2 per target component id.
+#[cfg(feature = "legacy-tree")]
 fn campaign_integrated(signing: &CoseKey, targets: &[&str]) -> Vec<u8> {
     let mut b = CampaignBuilder::new()
         .signing_time(1_700_000_000)
@@ -1479,8 +1504,10 @@ fn campaign_integrated(signing: &CoseKey, targets: &[&str]) -> Vec<u8> {
 }
 
 /// No CAS is contacted for integrated-only campaigns — a dead base URL proves it.
+#[cfg(feature = "legacy-tree")]
 const DEAD_CAS: &str = "http://127.0.0.1:9/";
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_dispatches_each_dep_to_its_component() {
     let (signing, _) = test_keys();
@@ -1521,6 +1548,7 @@ async fn pull_update_dispatches_each_dep_to_its_component() {
     assert_eq!(vm2.finalized.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_rejects_bad_l1_signature() {
     let (signing, _) = test_keys();
@@ -1551,6 +1579,7 @@ async fn pull_update_rejects_bad_l1_signature() {
     );
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_rejects_garbage_and_non_campaign() {
     let (signing, _) = test_keys();
@@ -1582,6 +1611,7 @@ async fn pull_update_rejects_garbage_and_non_campaign() {
 /// happens to occupy does not enter the dispatch: a component registered as
 /// "vm2" whose storage is the VM1 slot takes its own campaign. Before the
 /// dispatcher compared names this exact shape was refused with a 415.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_targets_the_named_component_not_its_slot() {
     let (signing, _) = test_keys();
@@ -1613,6 +1643,7 @@ async fn pull_update_targets_the_named_component_not_its_slot() {
     assert_eq!(stub.finalized.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_unknown_target_is_404() {
     let (signing, _) = test_keys();
@@ -1634,6 +1665,7 @@ async fn pull_update_unknown_target_is_404() {
     assert_eq!(stub.uploads.load(Ordering::SeqCst), 0);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_component_assertion_mismatch_is_400() {
     let (signing, _) = test_keys();
@@ -1662,6 +1694,7 @@ async fn pull_update_component_assertion_mismatch_is_400() {
     assert_eq!(vm2.uploads.load(Ordering::SeqCst), 0);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_per_dep_authz_aborts_staged_siblings() {
     let (signing, _) = test_keys();
@@ -1698,6 +1731,7 @@ async fn pull_update_per_dep_authz_aborts_staged_siblings() {
     assert_eq!(vm2.uploads.load(Ordering::SeqCst), 0);
 }
 
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn pull_update_second_post_while_running_is_409() {
     let (signing, _) = test_keys();

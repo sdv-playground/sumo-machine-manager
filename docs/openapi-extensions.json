@@ -6,7 +6,7 @@
     "version": "0.1.0"
   },
   "paths": {
-    "/vehicle/v1/components/hsm/data/keys": {
+    "/components/hsm/data/keys": {
       "get": {
         "tags": [
           "x-extensions"
@@ -37,7 +37,7 @@
         }
       }
     },
-    "/vehicle/v1/components/hsm/operations/x-csr/executions": {
+    "/components/hsm/operations/x-csr/executions": {
       "post": {
         "tags": [
           "x-extensions"
@@ -88,7 +88,7 @@
         }
       }
     },
-    "/vehicle/v1/components/hsm/x-ecu-id": {
+    "/components/hsm/x-ecu-id": {
       "get": {
         "tags": [
           "x-extensions"
@@ -129,7 +129,7 @@
         }
       }
     },
-    "/vehicle/v1/components/{component_id}/updates/{update_id}/x-ota-commit": {
+    "/components/{component_id}/updates/{update_id}/x-ota-commit": {
       "put": {
         "tags": [
           "x-extensions"
@@ -174,7 +174,7 @@
         }
       }
     },
-    "/vehicle/v1/components/{component_id}/updates/{update_id}/x-ota-rollback": {
+    "/components/{component_id}/updates/{update_id}/x-ota-rollback": {
       "put": {
         "tags": [
           "x-extensions"
@@ -219,7 +219,7 @@
         }
       }
     },
-    "/vehicle/v1/components/{component_id}/updates/{update_id}/x-update-commit": {
+    "/components/{component_id}/updates/{update_id}/x-update-commit": {
       "put": {
         "tags": [
           "x-extensions"
@@ -267,7 +267,7 @@
         }
       }
     },
-    "/vehicle/v1/components/{component_id}/updates/{update_id}/x-update-rollback": {
+    "/components/{component_id}/updates/{update_id}/x-update-rollback": {
       "put": {
         "tags": [
           "x-extensions"
@@ -315,7 +315,7 @@
         }
       }
     },
-    "/vehicle/v1/components/{component_id}/x-ota-force-rollback": {
+    "/components/{component_id}/x-ota-force-rollback": {
       "put": {
         "tags": [
           "x-extensions"
@@ -340,7 +340,7 @@
         }
       }
     },
-    "/vehicle/v1/data/x-ota-update-state": {
+    "/data/x-ota-update-state": {
       "get": {
         "tags": [
           "x-extensions"
@@ -361,7 +361,7 @@
         }
       }
     },
-    "/vehicle/v1/data/x-update-state": {
+    "/data/x-update-state": {
       "get": {
         "tags": [
           "x-extensions"
@@ -382,7 +382,7 @@
         }
       }
     },
-    "/vehicle/v1/operations/x-ota-commit-trials/executions": {
+    "/operations/x-ota-commit-trials/executions": {
       "post": {
         "tags": [
           "x-extensions"
@@ -435,7 +435,7 @@
         }
       }
     },
-    "/vehicle/v1/operations/x-ota-pull-update/executions": {
+    "/operations/x-ota-pull-update/executions": {
       "post": {
         "tags": [
           "x-extensions"
@@ -519,7 +519,7 @@
         ]
       }
     },
-    "/vehicle/v1/operations/x-ota-pull-update/executions/{execution_id}": {
+    "/operations/x-ota-pull-update/executions/{execution_id}": {
       "get": {
         "tags": [
           "x-extensions"
@@ -561,7 +561,7 @@
         }
       }
     },
-    "/vehicle/v1/operations/x-ota-rollback-trials/executions": {
+    "/operations/x-ota-rollback-trials/executions": {
       "post": {
         "tags": [
           "x-extensions"
@@ -613,7 +613,7 @@
         }
       }
     },
-    "/vehicle/v1/operations/x-update-commit/executions": {
+    "/operations/x-update-commit/executions": {
       "post": {
         "tags": [
           "x-extensions"
@@ -665,7 +665,7 @@
         }
       }
     },
-    "/vehicle/v1/operations/x-update-rollback/executions": {
+    "/operations/x-update-rollback/executions": {
       "post": {
         "tags": [
           "x-extensions"
@@ -717,7 +717,7 @@
         }
       }
     },
-    "/vehicle/v1/operations/x-update-verdict/executions": {
+    "/operations/x-update-verdict/executions": {
       "post": {
         "tags": [
           "x-extensions"

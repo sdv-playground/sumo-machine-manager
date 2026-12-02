@@ -76,7 +76,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 unit: None,
                 data_type: Some(d.data_type.to_string()),
                 read_only: !d.writable,
-                href: format!("/vehicle/v1/components/{comp_id}/data/{}", d.id),
+                href: format!("/components/{comp_id}/data/{}", d.id),
                 did: Some(format!("{:04X}", d.did)),
                 category: Some(DataCategory::from_did(d.did)),
             })
@@ -99,7 +99,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                         unit: None,
                         data_type: Some("bytes".to_string()),
                         read_only: false,
-                        href: format!("/vehicle/v1/components/{comp_id}/data/{id}"),
+                        href: format!("/components/{comp_id}/data/{id}"),
                         did: Some(format!("{:04X}", did_num)),
                         category: Some(DataCategory::from_did(did_num)),
                     });
@@ -129,9 +129,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 unit: None,
                 data_type: Some("object".to_string()),
                 read_only: true,
-                href: format!(
-                    "/vehicle/v1/components/{comp_id}/data/{INSTALLED_MANIFEST_PARAM_ID}"
-                ),
+                href: format!("/components/{comp_id}/data/{INSTALLED_MANIFEST_PARAM_ID}"),
                 did: None,
                 category: Some(DataCategory::IdentData),
             });
@@ -156,7 +154,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             unit: None,
             data_type: Some("object".to_string()),
             read_only: true,
-            href: format!("/vehicle/v1/components/{comp_id}/data/{UPDATE_MODE_PARAM_ID}"),
+            href: format!("/components/{comp_id}/data/{UPDATE_MODE_PARAM_ID}"),
             did: None,
             category: Some(DataCategory::IdentData),
         });
@@ -1200,10 +1198,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                     occurrence_count: None,
                     active,
                     status: Some(serde_json::json!(dtc.status)),
-                    href: format!(
-                        "/vehicle/v1/components/{}/faults/dtc_{code}",
-                        self.entity_info.id
-                    ),
+                    href: format!("/components/{}/faults/dtc_{code}", self.entity_info.id),
                 }
             })
             .collect();
@@ -1258,7 +1253,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 parameters: vec![],
                 requires_security: false,
                 security_level: 0,
-                href: format!("/vehicle/v1/components/{id}/operations/{op}/executions"),
+                href: format!("/components/{id}/operations/{op}/executions"),
             });
         }
         Ok(ops)
@@ -1358,7 +1353,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // `affected_components` with this same path; set `updated_components`
         // only when the manifest actually carried component identifiers.
         if !component_paths.is_empty() {
-            let entity_path = format!("/vehicle/v1/components/{}", self.entity_info.id);
+            let entity_path = format!("/components/{}", self.entity_info.id);
             desc.updated_components = vec![entity_path.clone()];
             desc.affected_components = vec![entity_path];
         }

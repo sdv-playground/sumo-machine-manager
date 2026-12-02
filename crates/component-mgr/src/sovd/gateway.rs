@@ -69,6 +69,7 @@ pub fn gateway_router_with_state(
 }
 
 #[cfg(test)]
+#[cfg(feature = "legacy-tree")]
 mod tests {
     use super::*;
 

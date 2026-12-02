@@ -182,7 +182,7 @@ pub fn pull_update_router(
 /// poll a pull-update execution; see [`pull_update_router`].
 #[utoipa::path(
     get,
-    path = "/vehicle/v1/operations/x-ota-pull-update/executions/{execution_id}",
+    path = "/operations/x-ota-pull-update/executions/{execution_id}",
     tag = "x-extensions",
     params(("execution_id" = String, Path, description = "The execution id returned by the POST.")),
     responses(
@@ -209,7 +209,7 @@ pub(crate) async fn get_pull_update_status(
 /// 202), then spawn the install task and reply `202 + Location`.
 #[utoipa::path(
     post,
-    path = "/vehicle/v1/operations/x-ota-pull-update/executions",
+    path = "/operations/x-ota-pull-update/executions",
     tag = "x-extensions",
     request_body = PullUpdateRequest,
     security(("bearer" = [])),
