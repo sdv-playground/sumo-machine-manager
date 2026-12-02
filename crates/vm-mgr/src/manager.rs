@@ -14,7 +14,7 @@
 //! — they no longer construct their own shmem regions or sensor sims.
 //! All host-side device I/O flows through `DeviceChannel`.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -103,7 +103,7 @@ struct ManagedVm {
 }
 
 pub struct VmManager {
-    vms: HashMap<String, ManagedVm>,
+    vms: BTreeMap<String, ManagedVm>,
     /// Used by `start_vm` to (re-)open device channels and by
     /// `finalize_stop` to release per-VM state — the qvm-shmem path
     /// in particular needs the cached Region dropped before the next
@@ -309,7 +309,7 @@ impl VmManager {
         config: VmServiceConfig,
         device_transport: Option<Arc<dyn DeviceTransport>>,
     ) -> Self {
-        let mut vms = HashMap::new();
+        let mut vms = BTreeMap::new();
 
         for (name, def) in config.vms {
             let runner: Box<dyn VmRunner> = match def.backend {
@@ -917,6 +917,9 @@ impl VmManager {
         Ok(read_health(vm))
     }
 
+    /// All VMs, in name order — always the same order, so a caller that
+    /// starts VMs one after the other from this list starts them in the
+    /// same order every time.
     pub fn list(&mut self) -> Vec<VmInfo> {
         self.vms
             .iter_mut()
@@ -1650,5 +1653,22 @@ vms:
         // New seq resets the timer — not stale.
         let t1 = t0 + HEARTBEAT_STALE_AFTER + Duration::from_secs(2);
         assert!(!l.observe(6, t1));
+    }
+
+    /// `list()` is in name order whatever order the config names the VMs in.
+    /// Five names, so a hash map would pass by chance only once in 120 runs.
+    #[test]
+    fn list_is_in_name_order() {
+        let mut yaml = String::from("vms:\n");
+        for name in ["vm2", "zeta", "vm1", "alpha", "mid"] {
+            yaml.push_str(&format!(
+                "  {name}:\n    backend: dummy\n    image_dir: /var/lib/vms/{name}\n"
+            ));
+        }
+        let config: VmServiceConfig = serde_yaml::from_str(&yaml).unwrap();
+        let mut mgr = VmManager::with_device_transport(config, None);
+
+        let names: Vec<String> = mgr.list().into_iter().map(|vm| vm.name).collect();
+        assert_eq!(names, ["alpha", "mid", "vm1", "vm2", "zeta"]);
     }
 }
