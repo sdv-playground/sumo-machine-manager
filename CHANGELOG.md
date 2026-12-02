@@ -8,6 +8,13 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **Components state their update transfer mode on `/v1`.** With SOVDd v0.1.15 a component's
+  `GET /v1/components/{id}` carries `capabilities.x-update.transfer` and the `/v1` root document
+  carries `x-update.transfer`, one entry per update target. Every sumo component answers `["push"]`:
+  the client uploads each part to the update's bulk-data collection; pull is not implemented.
+  `InstallRouterDiag` forwards the answer from its engine. `/vehicle/v1` bodies are unchanged.
+
+  Host-facing: nothing to change.
 - **The IVD bank verify reads the next block while it hashes the current one.** `hsm::ivd` hashed
   each bank file read-then-hash in 4 MiB blocks, so the file read and the SHA-256 added up. A file
   larger than one block is now read on a second thread with two buffers, still in 4 MiB blocks,
