@@ -610,6 +610,41 @@ fn check_slot_in_range<D: BlockDevice>(
     ))
 }
 
+/// Start-up repair of the component's NV row when its trial ended outside the
+/// bank provider ([`component_mgr::ota::settle_ended_trial`]). Runs before the
+/// backend and the provider are constructed: both seed their running-bank view
+/// from NV. Only with a boot selector, and never for a single-bank component;
+/// a failure is logged and the build goes on.
+fn settle_ended_trial<D: BlockDevice>(
+    deps: &FactoryDeps<D>,
+    component_id: &str,
+    bank_set: BankSet,
+    single_bank: bool,
+) {
+    let Some(selector) = deps.boot_selector.as_ref() else {
+        return;
+    };
+    if single_bank {
+        return;
+    }
+    // NV first, then the selector — the order the provider's commit takes them in.
+    let mut nv = deps.nv.lock().unwrap();
+    let selector = selector.read().expect("selector poisoned");
+    match component_mgr::ota::settle_ended_trial(&mut nv, bank_set, &selector, component_id) {
+        Ok(Some(bank)) => tracing::warn!(
+            component = %component_id,
+            bank = ?bank,
+            "NV row of a trial that ended outside this provider set back to the committed bank"
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::error!(
+            component = %component_id,
+            error = %e,
+            "NV row of a trial that ended outside this provider could not be set back"
+        ),
+    }
+}
+
 /// Build a single component from its spec and shared dependencies.
 ///
 /// Every rejection is returned, never swallowed: a component that cannot be built
@@ -631,6 +666,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
 
     match spec.component_type.as_str() {
         "app" => {
+            settle_ended_trial(deps, &spec.id, bank_set, false);
             let base_path = spec
                 .base_path
                 .clone()
@@ -753,6 +789,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
         // with extra hooks attached below (IFS activator / HSM
         // provisioning).
         "bank" | "hpc" | "hsm" => {
+            settle_ended_trial(deps, &spec.id, bank_set, spec.single_bank);
             let comp_config = ComponentConfig {
                 entity_type: spec
                     .entity_type
@@ -951,6 +988,7 @@ mod tests {
     use super::*;
     use nv_store::block::MemBlockDevice;
     use nv_store::store::nv_device_size;
+    use nv_store::types::Bank;
 
     fn spec_on_slot(id: &str, slot: u8) -> ComponentSpec {
         ComponentSpec {
@@ -1071,6 +1109,83 @@ mod tests {
 
         spec.storage_subdir = Some("rt".to_string());
         assert_eq!(resolve_bank_set_spec(&spec).unwrap().1.dir_name, "rt");
+    }
+
+    /// `deps` whose NV holds slot 4 in trial on B and whose boot selector holds
+    /// `vm1` committed on A, no trial: a trial that ended outside the provider.
+    /// Each bank's runtime record carries DID 0x0100 = its own bank letter, so a
+    /// read through the built component names the bank its backend runs on.
+    fn ended_trial_deps() -> FactoryDeps<MemBlockDevice> {
+        use machine_mgr::system_bank_state::{InMemorySelectorStore, SystemBankManager};
+        let mut deps = ten_slot_deps();
+        {
+            let mut nv = deps.nv.lock().unwrap();
+            let mut state = nv_store::types::NvBootState::default();
+            state.banks[4].active_bank = Bank::B;
+            state.banks[4].committed = false;
+            nv.write_boot_state(&mut state).unwrap();
+            for (bank, tag) in [(Bank::A, b'A'), (Bank::B, b'B')] {
+                let mut runtime = nv_store::types::NvRuntime {
+                    did_count: 1,
+                    ..Default::default()
+                };
+                runtime.dids[0].did = 0x0100;
+                runtime.dids[0].len = 1;
+                runtime.dids[0].data[0] = tag;
+                nv.write_runtime(BankSet(4), bank, &mut runtime).unwrap();
+            }
+        }
+        let mut m = SystemBankManager::load(Box::new(InMemorySelectorStore::new())).unwrap();
+        m.stage("vm1", Bank::A, Default::default());
+        assert!(m.seal(None).unwrap());
+        m.commit().unwrap();
+        deps.boot_selector = Some(Arc::new(std::sync::RwLock::new(m)));
+        deps
+    }
+
+    /// `(active_bank, committed)` of slot 4.
+    fn slot_4_row(deps: &FactoryDeps<MemBlockDevice>) -> (Bank, bool) {
+        let state = deps.nv.lock().unwrap().read_boot_state().unwrap();
+        (state.banks[4].active_bank, state.banks[4].committed)
+    }
+
+    /// DID 0x0100 read through the built component: the backend reads it from
+    /// the runtime record of the bank it runs on. The read awaits nothing, so
+    /// one poll completes it.
+    fn running_bank_tag(built: &BuiltComponent) -> u8 {
+        let mut fut = built
+            .component
+            .read_did(0x0100, machine_mgr::DidKind::Runtime);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(bytes) => bytes.unwrap()[0],
+            std::task::Poll::Pending => panic!("read_did awaited"),
+        }
+    }
+
+    #[test]
+    fn the_factory_settles_an_nv_trial_that_ended_outside_the_provider_before_building() {
+        let deps = ended_trial_deps();
+
+        let built = build_component(&spec_on_slot("vm1", 4), &deps).unwrap();
+
+        assert_eq!(slot_4_row(&deps), (Bank::A, true));
+        assert_eq!(running_bank_tag(&built), b'A', "the backend runs on A");
+        let banks = built.component.banks().unwrap();
+        assert_eq!(banks.active.bank, Bank::A);
+        assert!(!banks.in_trial);
+    }
+
+    #[test]
+    fn the_factory_leaves_a_single_bank_component_row_alone() {
+        let deps = ended_trial_deps();
+        let before = deps.nv.lock().unwrap().read_boot_state();
+        let mut spec = spec_on_slot("vm1", 4);
+        spec.single_bank = true;
+
+        build_component(&spec, &deps).unwrap();
+
+        assert_eq!(deps.nv.lock().unwrap().read_boot_state(), before);
     }
 
     #[test]

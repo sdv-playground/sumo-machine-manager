@@ -478,11 +478,11 @@ per-component NV boot state as the authority for "which bank each set boots from
   it. A header above the primary is therefore never a failed write: on a committed vector
   `load` records it as the boot stage's rollback (written first, adopted after; a failed
   record adopts no header), anywhere else it is dropped. A failed seal fails `activate`,
-  which leaves NV unarmed. A failed commit or rollback verdict is reported to the orchestrator;
-  NV is written before the boot vector, so NV is then one step ahead. A commit is safe to
-  retry (NV folds an already-committed set into success); a rollback verdict retry is
-  still refused by NV as not-in-trial (the provider still writes NV first). The gap closes
-  only once the write order changes.
+  which leaves NV unarmed. A failed commit or rollback verdict is reported to the orchestrator.
+  A commit writes NV before the boot vector, so NV is then one step ahead; a retry completes
+  it (NV folds an already-committed set into success). A rollback writes the boot vector
+  first and NV after; an NV row its failed NV step leaves in trial is set back at the next
+  start (`ota::settle_ended_trial`).
 
   The record adapter adds its own rules, record first throughout. `activate`: a failed
   `rows` write rolls the record back when it was not in trial before and returns `Err`; with

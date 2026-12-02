@@ -8,6 +8,21 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **An NV row left in trial after its trial ended elsewhere no longer blocks updates.** When a
+  trial ended outside the bank provider — the boot stage restored the committed copy while the
+  node was down, a rollback's boot-vector step landed and its NV step did not, or an activation
+  failed after the install wrote NV and its compensating rollback did not land — the NV row stayed
+  in trial on the bank that will not boot. Every later update of that component was refused with
+  "a reboot is pending", and no reboot cleared it. A new start-up step, `ota::settle_ended_trial`,
+  sets such a row back to the committed bank the boot vector holds — the same write a rollback
+  makes. component-factory runs it, and logs it, for every banked component it builds with a boot
+  vector, before it constructs the component's backend and bank provider: both take the bank they
+  run on from NV at construction. A trial still standing on the vector is left to its verdict.
+  Constructing a backend or provider alone writes nothing.
+
+  Host-facing: a host that builds its components through component-factory changes nothing. A host
+  that constructs `ComponentBackend` / `IvdBankProvider` itself calls `ota::settle_ended_trial`
+  for the component first, keyed by its component id.
 - **A banked component's identity items are readable from start.** After a restart, the identity
   data items of a banked component (`fw_version`, `system_name`, `programming_date`,
   `tester_serial`, … — DIDs F187–F19E) were listed but answered 404 until the next install or

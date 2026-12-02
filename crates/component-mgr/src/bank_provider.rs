@@ -1755,6 +1755,145 @@ mod tests {
         assert_eq!(nv_bank_state(&nv, set), (Bank::A, true));
     }
 
+    /// A boot selector over an in-memory boot record routing `vm1`, its side
+    /// files in `dir`. Clones of `record` share its copies, so a manager loaded
+    /// again over the same record and dir sees what the previous one left.
+    fn record_selector(record: &nv_store::InMemoryBootRecord, dir: &Path) -> SharedSystemBankState {
+        let store = nv_store::RecordSelectorStore::over(
+            record.clone(),
+            dir,
+            Box::new(nv_store::TestSigner),
+        );
+        Arc::new(RwLock::new(
+            SystemBankManager::load(Box::new(store)).unwrap(),
+        ))
+    }
+
+    /// NV + a boot record with `vm1` committed on A, then an update to B
+    /// installed into NV and activated through a provider: the trial is armed
+    /// in both stores. The provider and its manager are dropped on return.
+    fn trial_armed_on_b(
+        set: BankSet,
+        record: &nv_store::InMemoryBootRecord,
+        dir: &Path,
+    ) -> Arc<Mutex<NvStore<MemBlockDevice>>> {
+        let nv = nv_with_active(set, Bank::A);
+        let selector = record_selector(record, dir);
+        {
+            let mut g = selector.write().unwrap();
+            g.stage("vm1", Bank::A, BTreeMap::new());
+            assert!(g.seal(None).unwrap());
+            g.commit().unwrap();
+        }
+        let p = provider(Arc::clone(&nv), set, Some(Arc::clone(&selector)));
+        let installed = ota::install(
+            &mut nv.lock().unwrap(),
+            set,
+            b"img",
+            &ota::ImageMeta::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(installed.target_bank, Bank::B);
+        p.activate(Bank::B).expect("activate B");
+        assert!(selector.read().unwrap().component_in_trial("vm1"));
+        assert_eq!(nv_bank_state(&nv, set), (Bank::B, false));
+        nv
+    }
+
+    /// The start-up repair, as the factory runs it before building a provider.
+    fn settle(
+        nv: &Arc<Mutex<NvStore<MemBlockDevice>>>,
+        set: BankSet,
+        selector: &SharedSystemBankState,
+        id: &str,
+    ) -> Option<Bank> {
+        ota::settle_ended_trial(&mut nv.lock().unwrap(), set, &selector.read().unwrap(), id)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_trial_the_boot_stage_ended_while_the_node_was_down_is_settled_in_nv_at_start() {
+        let set = slots::VM1;
+        let dir = tempfile::tempdir().unwrap();
+        let record = nv_store::InMemoryBootRecord::routing(["vm1"]);
+        let nv = trial_armed_on_b(set, &record, dir.path());
+
+        // The node fails to start the trial: the boot stage restores the
+        // committed copy while it is down.
+        record.boot_stage_rollback();
+        let selector = record_selector(&record, dir.path());
+        assert_eq!(
+            selector.read().unwrap().transaction().unwrap().resolution,
+            Some(nv_store::Resolution {
+                outcome: nv_store::Outcome::RolledBack,
+                reason: nv_store::Reason::BootStage,
+            })
+        );
+        assert_eq!(settle(&nv, set, &selector, "vm1"), Some(Bank::A));
+        let p = provider(Arc::clone(&nv), set, Some(selector));
+
+        assert!(!p.pending_reboot(), "no reboot owed: NV follows the vector");
+        assert_eq!(p.target_bank(), Bank::B);
+        assert_eq!(p.active_bank(), Bank::A);
+        assert_eq!(nv_bank_state(&nv, set), (Bank::A, true));
+    }
+
+    #[test]
+    fn a_standing_trial_is_left_in_nv_at_start() {
+        let set = slots::VM1;
+        let dir = tempfile::tempdir().unwrap();
+        let record = nv_store::InMemoryBootRecord::routing(["vm1"]);
+        let nv = trial_armed_on_b(set, &record, dir.path());
+
+        let selector = record_selector(&record, dir.path());
+        assert_eq!(settle(&nv, set, &selector, "vm1"), None);
+        let p = provider(Arc::clone(&nv), set, Some(selector));
+
+        assert_eq!(nv_bank_state(&nv, set), (Bank::B, false));
+        assert!(!p.pending_reboot());
+    }
+
+    #[test]
+    fn the_start_up_repair_is_keyed_by_the_component_id_not_the_dir_name() {
+        let set = slots::VM1;
+        let nv = nv_with_active(set, Bank::B);
+        nv_enter_trial(&nv, set, Bank::B);
+        let before = nv.lock().unwrap().read_boot_state();
+        let (selector, _store) = selector_with_store("vm-one", Bank::A);
+
+        assert_eq!(
+            settle(&nv, set, &selector, "vm1"),
+            None,
+            "no entry for the dir name"
+        );
+        assert_eq!(nv.lock().unwrap().read_boot_state(), before);
+        assert_eq!(settle(&nv, set, &selector, "vm-one"), Some(Bank::A));
+
+        let p = provider(Arc::clone(&nv), set, Some(selector)).with_component_id("vm-one");
+        assert_eq!(nv_bank_state(&nv, set), (Bank::A, true));
+        assert_eq!(p.active_bank(), Bank::A);
+        assert!(!p.pending_reboot());
+    }
+
+    #[test]
+    fn building_a_provider_leaves_an_ended_trial_in_nv_until_it_is_settled() {
+        let set = slots::VM1;
+        let nv = nv_with_active(set, Bank::B);
+        nv_enter_trial(&nv, set, Bank::B);
+        let before = nv.lock().unwrap().read_boot_state();
+        let (selector, _store) = selector_with_store("vm-one", Bank::A);
+
+        let p = provider(Arc::clone(&nv), set, Some(selector)).with_component_id("vm-one");
+
+        assert_eq!(
+            nv.lock().unwrap().read_boot_state(),
+            before,
+            "construction writes nothing"
+        );
+        assert!(p.pending_reboot());
+    }
+
     // ---------------------------------------------------------------------
     // read_installed is REPORT-ONLY: decode the on-disk signed manifest with
     // no HSM verify. It must report even when the signature would not verify,

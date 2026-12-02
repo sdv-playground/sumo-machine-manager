@@ -391,6 +391,48 @@ pub fn rollback<D: BlockDevice>(nv: &mut NvStore<D>, set: BankSet) -> Result<Ban
     Ok(previous)
 }
 
+/// Start-up repair of an NV row whose trial ended outside this provider.
+///
+/// The row is in trial on bank X while the boot selector holds this component
+/// committed on X's sibling, with no trial standing for it. Three paths leave
+/// that state: the boot stage restored the committed copy while the node was
+/// down; a rollback whose selector step landed and whose NV step did not; an
+/// activation that failed after the install wrote NV and whose compensating
+/// rollback did not land. The selector is the boot authority, so the trial
+/// bank will not boot: the row is rolled back with [`rollback`], leaving
+/// exactly what that rollback would have left.
+///
+/// Returns `Ok(Some(bank))` when the row was repaired (`bank` = the committed
+/// bank it now holds), `Ok(None)` when nothing applied — NV committed or
+/// without a boot state, no selector entry for `component_id`, the selector
+/// in trial for it (a standing trial is the verdict's to settle), or the
+/// selector on X. Nothing is written then.
+///
+/// A start-up step: it must run before the component's backend and bank
+/// provider are constructed, because both seed their running-bank view from
+/// NV at construction. component-factory runs it so; an embedder that
+/// constructs them by hand calls it first.
+pub fn settle_ended_trial<D: BlockDevice>(
+    nv: &mut NvStore<D>,
+    set: BankSet,
+    selector: &machine_mgr::system_bank_state::SystemBankManager,
+    component_id: &str,
+) -> Result<Option<Bank>, OtaError> {
+    let Some(state) = nv.read_boot_state() else {
+        return Ok(None);
+    };
+    let row = &state.banks[set.as_index()];
+    // `component_in_trial` counts an absent committed entry as a trial, so a
+    // selector without a committed entry for the id never repairs.
+    if row.committed
+        || selector.active_bank(component_id) != Some(row.active_bank.other())
+        || selector.component_in_trial(component_id)
+    {
+        return Ok(None);
+    }
+    rollback(nv, set).map(Some)
+}
+
 /// Query the status of a bank set.
 ///
 /// Note: the firmware version string is no longer here — it lives in
@@ -423,9 +465,11 @@ pub fn status<D: BlockDevice>(nv: &NvStore<D>, set: BankSet) -> Option<BankStatu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use machine_mgr::system_bank_state::{InMemorySelectorStore, SystemBankManager};
     use nv_store::block::MemBlockDevice;
     use nv_store::slots;
     use nv_store::store::MIN_NV_DEVICE_SIZE;
+    use std::collections::BTreeMap;
 
     fn make_nv() -> NvStore<MemBlockDevice> {
         NvStore::new(MemBlockDevice::new(MIN_NV_DEVICE_SIZE as usize))
@@ -717,6 +761,108 @@ mod tests {
         let mut nv = make_nv();
         let err = rollback(&mut nv, slots::VM1).unwrap_err();
         assert_eq!(err, OtaError::NoBootState);
+    }
+
+    // --- settle_ended_trial() ---
+
+    fn empty_selector() -> SystemBankManager {
+        SystemBankManager::load(Box::new(InMemorySelectorStore::new())).unwrap()
+    }
+
+    /// A selector holding `id` committed on `bank`, no trial.
+    fn committed_selector(id: &str, bank: Bank) -> SystemBankManager {
+        let mut m = empty_selector();
+        m.stage(id, bank, BTreeMap::new());
+        assert!(m.seal(None).unwrap());
+        m.commit().unwrap();
+        m
+    }
+
+    /// NV in trial on B for VM1 (an install over a committed A).
+    fn nv_in_trial_on_b() -> NvStore<MemBlockDevice> {
+        let mut nv = make_nv();
+        init_boot(&mut nv);
+        install(&mut nv, slots::VM1, b"img", &meta_v(1, 0), false).unwrap();
+        nv
+    }
+
+    /// `settle_ended_trial` returns `None` and leaves NV exactly as it was.
+    fn assert_nothing_settled(nv: &mut NvStore<MemBlockDevice>, selector: &SystemBankManager) {
+        let before = nv.read_boot_state();
+        assert_eq!(
+            settle_ended_trial(nv, slots::VM1, selector, "vm1").unwrap(),
+            None
+        );
+        assert_eq!(nv.read_boot_state(), before, "NV untouched");
+    }
+
+    #[test]
+    fn settle_ended_trial_rolls_back_a_trial_row_the_committed_selector_left_behind() {
+        let mut nv = nv_in_trial_on_b();
+        let selector = committed_selector("vm1", Bank::A);
+
+        let settled = settle_ended_trial(&mut nv, slots::VM1, &selector, "vm1").unwrap();
+
+        assert_eq!(settled, Some(Bank::A));
+        let s = status(&nv, slots::VM1).unwrap();
+        assert_eq!(
+            (s.active_bank, s.committed, s.boot_count),
+            (Bank::A, true, 0)
+        );
+    }
+
+    #[test]
+    fn settle_ended_trial_leaves_a_committed_row_alone() {
+        let mut nv = make_nv();
+        init_boot(&mut nv);
+        assert_nothing_settled(&mut nv, &committed_selector("vm1", Bank::B));
+    }
+
+    #[test]
+    fn settle_ended_trial_does_nothing_without_boot_state() {
+        let mut nv = make_nv();
+        assert_nothing_settled(&mut nv, &committed_selector("vm1", Bank::A));
+        assert!(nv.read_boot_state().is_none());
+    }
+
+    #[test]
+    fn settle_ended_trial_does_nothing_over_an_empty_selector() {
+        let mut nv = nv_in_trial_on_b();
+        assert_nothing_settled(&mut nv, &empty_selector());
+    }
+
+    #[test]
+    fn settle_ended_trial_does_nothing_when_the_selector_has_no_entry_for_the_id() {
+        let mut nv = nv_in_trial_on_b();
+        assert_nothing_settled(&mut nv, &committed_selector("vm2", Bank::A));
+    }
+
+    #[test]
+    fn settle_ended_trial_leaves_a_trial_standing_on_the_selector_to_the_verdict() {
+        let mut nv = nv_in_trial_on_b();
+        // Committed on B, a trial on A: the selector is on the NV row's
+        // sibling, but its own trial stands.
+        let mut selector = committed_selector("vm1", Bank::B);
+        selector.stage("vm1", Bank::A, BTreeMap::new());
+        assert!(selector.seal(None).unwrap());
+        assert!(selector.component_in_trial("vm1"));
+        assert_nothing_settled(&mut nv, &selector);
+    }
+
+    #[test]
+    fn settle_ended_trial_does_nothing_when_the_selector_has_no_committed_entry() {
+        let mut nv = nv_in_trial_on_b();
+        // Sealed on A, never committed: an absent committed entry is a trial.
+        let mut selector = empty_selector();
+        selector.stage("vm1", Bank::A, BTreeMap::new());
+        assert!(selector.seal(None).unwrap());
+        assert_nothing_settled(&mut nv, &selector);
+    }
+
+    #[test]
+    fn settle_ended_trial_does_nothing_when_the_selector_is_on_the_trial_bank() {
+        let mut nv = nv_in_trial_on_b();
+        assert_nothing_settled(&mut nv, &committed_selector("vm1", Bank::B));
     }
 
     // --- status() ---
