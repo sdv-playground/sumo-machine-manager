@@ -450,6 +450,10 @@ per-component NV boot state as the authority for "which bank each set boots from
 - **Verdict membership is the structural trial set.** The node verdict skips a component
   whose `banks()` reports it out of trial: with a boot vector, its PRIMARY entry equals the
   backup's; without one, the NV committed flag.
+  On `/v1` the node rollback also takes a member of the node transaction that is staged but
+  not restarted (`AwaitingReboot`, in trial): the vector's rollback reverts it anyway. Each
+  member acted on is settled through its waiting update when one waits
+  (`AppState::deliver_verdict`), so the update reads `COMMITTED` / `ROLLED_BACK`.
 - **Signed by the HSM** with `ivd-signing` (a `Signer` impl the host-manager process,
   where the HSM is reachable, passes to `FileSelectorStore::new`; the store verifies every
   blob it reads). Previously a `StubSigner` (empty signature) — now real ECDSA-P256. The

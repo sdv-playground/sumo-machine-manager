@@ -8,6 +8,26 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **The node verdict settles the members' updates; the `/v1` node rollback covers staged
+  members.** The node commit and rollback (`x-update-commit` / `x-update-rollback` and their
+  aliases, both trees) hand the verdict to each acted-on member's update that waits for one
+  (SOVDd's `AppState::deliver_verdict`); its execute task commits or rolls back, and the update
+  reads `COMMITTED` / `ROLLED_BACK` and can be deleted, its component registered again. Before,
+  such an update kept reading `EXECUTING` until the process restarted. A member no update waits
+  for is committed or rolled back directly, as before. On `/v1` the node rollback also acts on
+  the node-transaction members (verdict scope `node`) that are staged but not restarted
+  (`AwaitingReboot`, banks in trial) and support rollback: staging armed them, and the shared
+  boot vector's rollback reverted them anyway, leaving their NV set in trial. The node commit's
+  members and the legacy tree's rollback members are unchanged; answer shape and status codes
+  are unchanged (a settled update that failed is a 500 like a direct failure, a refused
+  delivery a 409). While an update of a member is still in the middle of its execute the
+  delivery is refused (409, nothing touched); the client sends the node verdict again once the
+  update waits for one. Every SOVDd crate is pinned to v0.1.19.
+
+  Host-facing: `node_verdict_router(machine)` becomes `node_verdict_router(machine, state)`,
+  `state` the `sovd_api::AppState` the host's SOVDd router is built over (pass a clone of the
+  same state). `gateway_router` / `gateway_router_with_state` are unchanged for their callers.
+  Clients: nothing to change.
 - **The legacy tree is a build feature; contributions are tree-relative (SOVDd v0.1.17).** Every
   SOVDd crate is pinned to v0.1.17. `component-mgr`, `component-factory`, `node-shell` and
   `vm-sovd` gain the Cargo feature `legacy-tree`, on by default, forwarded down to

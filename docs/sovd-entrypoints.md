@@ -59,7 +59,8 @@ repo — that serve the **same** wire from the **same** route library.
   `hsm_router` (HSM key inventory on `/vehicle/v1`, `x-csr`), `update_state_router`
   (`x-ota-update-state` on `/vehicle/v1`; on `/v1` the node-level data
   `UpdateStateData` on the server state) and `node_verdict_router` (node-level
-  `x-update-commit` / `x-update-rollback` operations, same set as the gateway).
+  `x-update-commit` / `x-update-rollback` operations, same set as the gateway; built over
+  the same `AppState`, whose waiting updates it settles).
   See `plain_router` in `services/vm-sovd/src/main.rs`.
 - **Bind / port:** `0.0.0.0:4000` by default; override with `--bind <addr>` or a
   positional bind-addr (`services/vm-sovd/src/main.rs`).

@@ -166,6 +166,7 @@ async fn server(extra: &str, backends: HashMap<String, Arc<dyn DiagnosticBackend
         ))
         .merge(component_mgr::sovd::routes::node_verdict_router(
             machine.clone(),
+            state.clone(),
         ));
     #[cfg(feature = "legacy-tree")]
     let vendor = vendor.merge(component_mgr::sovd::routes::update_state_router(

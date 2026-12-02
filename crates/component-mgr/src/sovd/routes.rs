@@ -19,7 +19,8 @@ use machine_mgr::node_update::NodeCoordinator;
 use machine_mgr::system_bank_state::{Outcome, Reason, Resolution};
 use machine_mgr::{BankContents, Component, FlashId, FlashState, Machine, MachineError};
 use nv_store::types::Bank;
-use sovd_api::Tree;
+use sovd_api::state::WaitingVerdict;
+use sovd_api::{AppState, Tree};
 use sovd_core::{OperationExecution, OperationStatus};
 
 /// Mount each `(suffix, method_router)` under every SOVDd tree
@@ -756,7 +757,22 @@ struct VerdictOutcome {
 /// derived from durable bank facts after reboot, so a verdict needs no lost
 /// per-component `/updates` session. Singleshot and already-committed components
 /// are skipped.
-async fn run_verdict(components: &[Arc<dyn Component>], verdict: Verdict) -> VerdictOutcome {
+///
+/// On `/v1` the rollback also takes a member of the node transaction (its
+/// backend's verdict scope is the node) that is staged but not restarted:
+/// `AwaitingReboot` with its banks in trial. Staging armed it, and the first
+/// rollback on the shared boot vector reverts the whole vector, so leaving it
+/// out would leave it in trial on a reverted vector. The legacy tree keeps its
+/// set.
+///
+/// Each candidate is settled through the update that waits for its verdict
+/// (see [`settle_waiting`]), else directly.
+async fn run_verdict(
+    components: &[Arc<dyn Component>],
+    verdict: Verdict,
+    tree: Tree,
+    state: &AppState,
+) -> VerdictOutcome {
     let mut out = VerdictOutcome {
         acted: Vec::new(),
         skipped: Vec::new(),
@@ -783,11 +799,18 @@ async fn run_verdict(components: &[Arc<dyn Component>], verdict: Verdict) -> Ver
             continue;
         };
         let banked_trial = flash.dual_bank || flash.supports_trial_boot;
+        let staged = matches!(verdict, Verdict::Rollback)
+            && tree == Tree::V1
+            && st.state == FlashState::AwaitingReboot
+            && comp.banks().is_some_and(|b| b.in_trial)
+            && state
+                .get_backend(comp.id())
+                .is_ok_and(|b| b.verdict_scope() == sovd_core::VerdictScope::Node);
         // A component whose banks report it out of trial is not a member: the
         // structural trial set when a boot vector is attached, NV-derived
         // otherwise (both through `in_trial`).
         if !banked_trial
-            || st.state != FlashState::Activated
+            || !(st.state == FlashState::Activated || staged)
             || (matches!(verdict, Verdict::Rollback) && !flash.supports_rollback)
             || comp.banks().is_some_and(|b| !b.in_trial)
         {
@@ -813,9 +836,12 @@ async fn run_verdict(components: &[Arc<dyn Component>], verdict: Verdict) -> Ver
         // commit/rollback act on the active bank from NV; the per-component
         // session id is gone after the reboot, so the FlashId is advisory.
         let id = FlashId::new("");
-        let res = match verdict {
-            Verdict::Commit => comp.commit_install(&id).await,
-            Verdict::Rollback => comp.rollback_install(&id).await,
+        let res = match settle_waiting(state, comp.id(), verdict).await {
+            Some(res) => res,
+            None => match verdict {
+                Verdict::Commit => comp.commit_install(&id).await,
+                Verdict::Rollback => comp.rollback_install(&id).await,
+            },
         };
         match res {
             Ok(()) => out.acted.push(comp.id().to_string()),
@@ -826,6 +852,51 @@ async fn run_verdict(components: &[Arc<dyn Component>], verdict: Verdict) -> Ver
         }
     }
     out
+}
+
+/// Hand `verdict` to the updates of `component_id` that wait for one
+/// (`AppState::deliver_verdict`): their execute tasks run the backend's
+/// commit / rollback and record the outcome, so each reads COMMITTED or
+/// ROLLED_BACK afterwards and can be deleted. `None` when nothing waits (none
+/// registered, already settled, the process restarted, or no such backend):
+/// the caller acts on the component directly.
+///
+/// A settled update says itself whether its commit / rollback succeeded; one
+/// that did not is an internal failure carrying the entry's message. A refused
+/// delivery (`Conflict`: an update of the component is still executing, or a
+/// commit before activation) is a busy refusal.
+async fn settle_waiting(
+    state: &AppState,
+    component_id: &str,
+    verdict: Verdict,
+) -> Option<Result<(), MachineError>> {
+    state.get_backend(component_id).ok()?;
+    let delivered = match verdict {
+        Verdict::Commit => sovd_api::state::Verdict::Commit,
+        Verdict::Rollback => sovd_api::state::Verdict::Rollback,
+    };
+    let settled = match state.deliver_verdict(component_id, delivered).await {
+        Ok(WaitingVerdict::NoneWaiting) => return None,
+        Ok(WaitingVerdict::Settled(settled)) => settled,
+        Err(sovd_api::ApiError::Conflict(m)) => return Some(Err(MachineError::Busy(m))),
+        Err(e) => return Some(Err(MachineError::Internal(format!("{e:?}")))),
+    };
+    let failures: Vec<String> = settled
+        .iter()
+        .filter(|u| !u.succeeded)
+        .map(|u| {
+            let why = u.error.as_ref().map_or_else(
+                || format!("ended {}", u.state.as_str()),
+                |e| e.message.clone(),
+            );
+            format!("update {}: {why}", u.update_id)
+        })
+        .collect();
+    Some(if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(MachineError::Internal(failures.join(", ")))
+    })
 }
 
 /// Render a [`VerdictOutcome`] as an ISO 17978-3 §7.14 operation execution.
@@ -872,6 +943,8 @@ fn verdict_response(
 
 async fn handle_verdict(
     machine: Arc<dyn Machine>,
+    state: AppState,
+    tree: Tree,
     verdict: Verdict,
     req: Option<VerdictRequest>,
     verdict_lock: Arc<tokio::sync::Mutex<()>>,
@@ -886,7 +959,7 @@ async fn handle_verdict(
 
     // No node-level gate: each component's own `preflight_commit` (process-local
     // facts) still runs for every candidate before any mutates (`run_verdict`).
-    let out = run_verdict(machine.components(), verdict).await;
+    let out = run_verdict(machine.components(), verdict, tree, &state).await;
     let acted = out.acted.len();
     let skipped = out.skipped.len();
     let errors = out.errors.len();
@@ -937,11 +1010,15 @@ async fn handle_verdict(
 )]
 pub(crate) async fn commit_trials(
     machine: Arc<dyn Machine>,
+    state: AppState,
+    tree: Tree,
     req: Option<VerdictRequest>,
     verdict_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> axum::response::Response {
     handle_verdict(
         machine,
+        state,
+        tree,
         Verdict::Commit,
         req,
         verdict_lock,
@@ -965,11 +1042,15 @@ pub(crate) async fn commit_trials(
 )]
 pub(crate) async fn rollback_trials(
     machine: Arc<dyn Machine>,
+    state: AppState,
+    tree: Tree,
     req: Option<VerdictRequest>,
     verdict_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> axum::response::Response {
     handle_verdict(
         machine,
+        state,
+        tree,
         Verdict::Rollback,
         req,
         verdict_lock,
@@ -996,6 +1077,8 @@ pub(crate) async fn rollback_trials(
 )]
 pub(crate) async fn x_update_verdict(
     machine: Arc<dyn Machine>,
+    state: AppState,
+    tree: Tree,
     req: NodeVerdictRequest,
     verdict_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> axum::response::Response {
@@ -1005,6 +1088,8 @@ pub(crate) async fn x_update_verdict(
     };
     handle_verdict(
         machine,
+        state,
+        tree,
         verdict,
         Some(VerdictRequest { nonce: req.nonce }),
         verdict_lock,
@@ -1028,11 +1113,15 @@ pub(crate) async fn x_update_verdict(
 )]
 pub(crate) async fn x_update_commit(
     machine: Arc<dyn Machine>,
+    state: AppState,
+    tree: Tree,
     req: Option<VerdictRequest>,
     verdict_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> axum::response::Response {
     handle_verdict(
         machine,
+        state,
+        tree,
         Verdict::Commit,
         req,
         verdict_lock,
@@ -1056,11 +1145,15 @@ pub(crate) async fn x_update_commit(
 )]
 pub(crate) async fn x_update_rollback(
     machine: Arc<dyn Machine>,
+    state: AppState,
+    tree: Tree,
     req: Option<VerdictRequest>,
     verdict_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> axum::response::Response {
     handle_verdict(
         machine,
+        state,
+        tree,
         Verdict::Rollback,
         req,
         verdict_lock,
@@ -1069,56 +1162,77 @@ pub(crate) async fn x_update_rollback(
     .await
 }
 
-pub fn node_verdict_router(machine: Arc<dyn Machine>) -> Router {
+/// The node verdict routes over `machine`'s components. `state` is the
+/// `AppState` the server's SOVDd router is built over (a clone of it): the
+/// verdict settles each member through the update that waits for it there
+/// (`AppState::deliver_verdict`), and reads there which components belong to
+/// the node transaction (their backend's verdict scope).
+pub fn node_verdict_router(machine: Arc<dyn Machine>, state: AppState) -> Router {
     let verdict_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let commit_machine = machine.clone();
-    let commit_lock = verdict_lock.clone();
-    let alias_machine = machine.clone();
-    let alias_lock = verdict_lock.clone();
-    let update_commit_machine = machine.clone();
-    let update_commit_lock = verdict_lock.clone();
-    let update_rollback_machine = machine.clone();
-    let update_rollback_lock = verdict_lock.clone();
+    // Each route's handler clones what it needs from one shared context.
+    let ctx = (machine, state, verdict_lock);
+    let commit_ctx = ctx.clone();
+    let rollback_ctx = ctx.clone();
+    let alias_ctx = ctx.clone();
+    let update_commit_ctx = ctx.clone();
+    let update_rollback_ctx = ctx;
     both_trees([
         (
             "/operations/x-ota-commit-trials/executions",
-            post(move |req: Option<Json<VerdictRequest>>| {
-                let machine = commit_machine.clone();
-                let verdict_lock = commit_lock.clone();
-                async move { commit_trials(machine, req.map(|Json(r)| r), verdict_lock).await }
-            }),
+            post(
+                move |Extension(tree): Extension<Tree>, req: Option<Json<VerdictRequest>>| {
+                    let (machine, state, verdict_lock) = commit_ctx.clone();
+                    async move {
+                        commit_trials(machine, state, tree, req.map(|Json(r)| r), verdict_lock)
+                            .await
+                    }
+                },
+            ),
         ),
         (
             "/operations/x-ota-rollback-trials/executions",
-            post(move |req: Option<Json<VerdictRequest>>| {
-                let machine = machine.clone();
-                let verdict_lock = verdict_lock.clone();
-                async move { rollback_trials(machine, req.map(|Json(r)| r), verdict_lock).await }
-            }),
+            post(
+                move |Extension(tree): Extension<Tree>, req: Option<Json<VerdictRequest>>| {
+                    let (machine, state, verdict_lock) = rollback_ctx.clone();
+                    async move {
+                        rollback_trials(machine, state, tree, req.map(|Json(r)| r), verdict_lock)
+                            .await
+                    }
+                },
+            ),
         ),
         (
             "/operations/x-update-verdict/executions",
-            post(move |Json(req): Json<NodeVerdictRequest>| {
-                let machine = alias_machine.clone();
-                let verdict_lock = alias_lock.clone();
-                async move { x_update_verdict(machine, req, verdict_lock).await }
-            }),
+            post(
+                move |Extension(tree): Extension<Tree>, Json(req): Json<NodeVerdictRequest>| {
+                    let (machine, state, verdict_lock) = alias_ctx.clone();
+                    async move { x_update_verdict(machine, state, tree, req, verdict_lock).await }
+                },
+            ),
         ),
         (
             "/operations/x-update-commit/executions",
-            post(move |req: Option<Json<VerdictRequest>>| {
-                let machine = update_commit_machine.clone();
-                let verdict_lock = update_commit_lock.clone();
-                async move { x_update_commit(machine, req.map(|Json(r)| r), verdict_lock).await }
-            }),
+            post(
+                move |Extension(tree): Extension<Tree>, req: Option<Json<VerdictRequest>>| {
+                    let (machine, state, verdict_lock) = update_commit_ctx.clone();
+                    async move {
+                        x_update_commit(machine, state, tree, req.map(|Json(r)| r), verdict_lock)
+                            .await
+                    }
+                },
+            ),
         ),
         (
             "/operations/x-update-rollback/executions",
-            post(move |req: Option<Json<VerdictRequest>>| {
-                let machine = update_rollback_machine.clone();
-                let verdict_lock = update_rollback_lock.clone();
-                async move { x_update_rollback(machine, req.map(|Json(r)| r), verdict_lock).await }
-            }),
+            post(
+                move |Extension(tree): Extension<Tree>, req: Option<Json<VerdictRequest>>| {
+                    let (machine, state, verdict_lock) = update_rollback_ctx.clone();
+                    async move {
+                        x_update_rollback(machine, state, tree, req.map(|Json(r)| r), verdict_lock)
+                            .await
+                    }
+                },
+            ),
         ),
     ])
 }
@@ -1295,6 +1409,12 @@ mod tests {
             .collect()
     }
 
+    /// An `AppState` with no backends: no update waits, no component is a node
+    /// transaction member, so the verdict acts on the stubs directly.
+    fn no_state() -> AppState {
+        AppState::new(std::collections::HashMap::new())
+    }
+
     /// A `Machine` over the given stubs, for the router-level verdict tests.
     fn machine_with(stubs: &[Arc<VerdictStub>]) -> Arc<dyn Machine> {
         let mut builder = MachineRegistry::builder(EntityInfo {
@@ -1374,7 +1494,7 @@ mod tests {
     #[cfg(feature = "legacy-tree")]
     async fn commit_execution_id() -> String {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
-        let router = node_verdict_router(machine_with(&[stub]));
+        let router = node_verdict_router(machine_with(&[stub]), no_state());
         let resp = router.oneshot(post(COMMIT_URI, None)).await.unwrap();
         body_json(resp).await["execution_id"]
             .as_str()
@@ -1397,7 +1517,7 @@ mod tests {
             no_activation.clone(),
         ]);
 
-        let out = run_verdict(&comps, Verdict::Commit).await;
+        let out = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state()).await;
 
         assert_eq!(out.acted, vec!["vm1".to_string()]);
         assert!(out.errors.is_empty());
@@ -1415,7 +1535,7 @@ mod tests {
         // Nothing in trial (idempotent re-issue after a successful commit).
         let already = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
         let comps = components(&[already]);
-        let out = run_verdict(&comps, Verdict::Commit).await;
+        let out = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state()).await;
         assert!(out.acted.is_empty());
         assert!(out.errors.is_empty());
     }
@@ -1424,7 +1544,7 @@ mod tests {
     async fn rollback_acts_on_the_in_trial_set() {
         let in_trial = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
         let comps = components(std::slice::from_ref(&in_trial));
-        let out = run_verdict(&comps, Verdict::Rollback).await;
+        let out = run_verdict(&comps, Verdict::Rollback, Tree::V1, &no_state()).await;
         assert_eq!(out.acted, vec!["vm1".to_string()]);
         assert_eq!(in_trial.rollbacks.load(Ordering::SeqCst), 1);
         assert_eq!(in_trial.commits.load(Ordering::SeqCst), 0);
@@ -1435,11 +1555,11 @@ mod tests {
         let component = Arc::new(VerdictStub::trial_without_rollback("forward-only"));
         let comps = components(std::slice::from_ref(&component));
 
-        let committed = run_verdict(&comps, Verdict::Commit).await;
+        let committed = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state()).await;
         assert_eq!(committed.acted, vec!["forward-only"]);
         assert_eq!(component.commits.load(Ordering::SeqCst), 1);
 
-        let rolled_back = run_verdict(&comps, Verdict::Rollback).await;
+        let rolled_back = run_verdict(&comps, Verdict::Rollback, Tree::V1, &no_state()).await;
         assert!(rolled_back.acted.is_empty());
         assert_eq!(rolled_back.skipped, vec!["forward-only"]);
         assert_eq!(component.rollbacks.load(Ordering::SeqCst), 0);
@@ -1451,7 +1571,7 @@ mod tests {
         // An in-trial component is committed (there is no node-level gate;
         // components preflight themselves).
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state());
 
         let resp = router.oneshot(post(COMMIT_URI, None)).await.unwrap();
 
@@ -1465,7 +1585,8 @@ mod tests {
     async fn commit_preflights_all_candidates_before_mutating_any() {
         let first = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
         let refusing = Arc::new(VerdictStub::refusing_commit("vm2"));
-        let router = node_verdict_router(machine_with(&[first.clone(), refusing.clone()]));
+        let router =
+            node_verdict_router(machine_with(&[first.clone(), refusing.clone()]), no_state());
 
         let resp = router.oneshot(post(COMMIT_URI, None)).await.unwrap();
 
@@ -1485,7 +1606,8 @@ mod tests {
     async fn mixed_preflight_failures_return_500_not_409() {
         let busy = Arc::new(VerdictStub::refusing_commit("vm1"));
         let internal = Arc::new(VerdictStub::failing_commit_preflight("vm2"));
-        let router = node_verdict_router(machine_with(&[busy.clone(), internal.clone()]));
+        let router =
+            node_verdict_router(machine_with(&[busy.clone(), internal.clone()]), no_state());
 
         let resp = router.oneshot(post(COMMIT_URI, None)).await.unwrap();
 
@@ -1498,7 +1620,7 @@ mod tests {
     #[tokio::test]
     async fn rollback_busy_failure_returns_documented_409() {
         let refusing = Arc::new(VerdictStub::refusing_rollback("vm1"));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&refusing)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&refusing)), no_state());
 
         let resp = router.oneshot(post(ROLLBACK_URI, None)).await.unwrap();
 
@@ -1514,7 +1636,8 @@ mod tests {
     #[tokio::test]
     async fn node_verdict_router_serializes_commit_and_rollback() {
         let component = Arc::new(VerdictStub::slow("vm1"));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&component)));
+        let router =
+            node_verdict_router(machine_with(std::slice::from_ref(&component)), no_state());
 
         let (commit, rollback) = tokio::join!(
             router.clone().oneshot(post(COMMIT_URI, None)),
@@ -1532,7 +1655,7 @@ mod tests {
         // An idle node (nothing in trial) commits as a no-op success — there is
         // no node-level gate; components preflight themselves.
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
-        let router = node_verdict_router(machine_with(&[stub]));
+        let router = node_verdict_router(machine_with(&[stub]), no_state());
         let resp = router.oneshot(post(COMMIT_URI, None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
@@ -1543,7 +1666,7 @@ mod tests {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
 
         // A supplied nonce is echoed verbatim in the execution record.
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state());
         let resp = router
             .oneshot(post(COMMIT_URI, Some("abc-123")))
             .await
@@ -1552,7 +1675,7 @@ mod tests {
         assert_eq!(body_json(resp).await["nonce"], "abc-123");
 
         // No body ⇒ old-client shape: no `nonce` field.
-        let router = node_verdict_router(machine_with(&[stub]));
+        let router = node_verdict_router(machine_with(&[stub]), no_state());
         let resp = router.oneshot(post(COMMIT_URI, None)).await.unwrap();
         assert!(body_json(resp).await.get("nonce").is_none());
     }
@@ -1585,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_verdict_commit_matches_commit_trials() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state());
 
         let resp = router
             .oneshot(post_json(
@@ -1608,7 +1731,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_verdict_rollback_reports_rolled_back_key() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state());
 
         let resp = router
             .oneshot(post_json(
@@ -1630,7 +1753,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_verdict_rejects_missing_or_unknown_word() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state());
 
         for body in [
             serde_json::json!({}),
@@ -1651,7 +1774,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_verdict_busy_failure_returns_409() {
         let refusing = Arc::new(VerdictStub::refusing_rollback("vm1"));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&refusing)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&refusing)), no_state());
 
         let resp = router
             .oneshot(post_json(
@@ -1673,7 +1796,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_verdict_echoes_nonce_and_mints_unique_execution_ids() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
-        let router = node_verdict_router(machine_with(&[stub]));
+        let router = node_verdict_router(machine_with(&[stub]), no_state());
 
         let with_nonce = body_json(
             router
@@ -1707,7 +1830,8 @@ mod tests {
     #[tokio::test]
     async fn x_update_verdict_shares_the_lock_with_x_ota_trials() {
         let component = Arc::new(VerdictStub::slow("vm1"));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&component)));
+        let router =
+            node_verdict_router(machine_with(std::slice::from_ref(&component)), no_state());
 
         let (alias, ota) = tokio::join!(
             router.clone().oneshot(post_json(
@@ -1732,7 +1856,7 @@ mod tests {
     async fn x_update_commit_matches_commit_trials() {
         let ota_stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
         let ota = body_json(
-            node_verdict_router(machine_with(std::slice::from_ref(&ota_stub)))
+            node_verdict_router(machine_with(std::slice::from_ref(&ota_stub)), no_state())
                 .oneshot(post(COMMIT_URI, None))
                 .await
                 .unwrap(),
@@ -1740,7 +1864,7 @@ mod tests {
         .await;
 
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-        let resp = node_verdict_router(machine_with(std::slice::from_ref(&stub)))
+        let resp = node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state())
             .oneshot(post(X_UPDATE_COMMIT_URI, None))
             .await
             .unwrap();
@@ -1759,7 +1883,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_rollback_reports_rolled_back_key() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state());
 
         let resp = router
             .oneshot(post(X_UPDATE_ROLLBACK_URI, None))
@@ -1783,7 +1907,7 @@ mod tests {
             (X_UPDATE_ROLLBACK_URI, "x-update-rollback"),
         ] {
             let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
-            let router = node_verdict_router(machine_with(&[stub]));
+            let router = node_verdict_router(machine_with(&[stub]), no_state());
 
             let resp = router.clone().oneshot(post(uri, None)).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{op}");
@@ -1808,7 +1932,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_commit_busy_failure_returns_409() {
         let refusing = Arc::new(VerdictStub::refusing_commit("vm1"));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&refusing)));
+        let router = node_verdict_router(machine_with(std::slice::from_ref(&refusing)), no_state());
 
         let resp = router
             .oneshot(post(X_UPDATE_COMMIT_URI, None))
@@ -1827,7 +1951,8 @@ mod tests {
     #[tokio::test]
     async fn x_update_verb_operations_share_the_lock_with_the_alias_and_x_ota_trials() {
         let component = Arc::new(VerdictStub::slow("vm1"));
-        let router = node_verdict_router(machine_with(std::slice::from_ref(&component)));
+        let router =
+            node_verdict_router(machine_with(std::slice::from_ref(&component)), no_state());
 
         let (verb, alias, ota) = tokio::join!(
             router.clone().oneshot(post(X_UPDATE_COMMIT_URI, None)),
@@ -1848,7 +1973,7 @@ mod tests {
     #[tokio::test]
     async fn x_update_verdict_alias_still_served() {
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-        let router = node_verdict_router(machine_with(&[stub]));
+        let router = node_verdict_router(machine_with(&[stub]), no_state());
 
         let resp = router
             .oneshot(post_json(
@@ -2040,10 +2165,11 @@ mod tests {
             let mut bodies = Vec::new();
             for base in ["/v1", "/vehicle/v1"] {
                 let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
-                let resp = node_verdict_router(machine_with(std::slice::from_ref(&stub)))
-                    .oneshot(post(&format!("{base}{suffix}"), None))
-                    .await
-                    .unwrap();
+                let resp =
+                    node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state())
+                        .oneshot(post(&format!("{base}{suffix}"), None))
+                        .await
+                        .unwrap();
                 assert_eq!(resp.status(), StatusCode::OK, "{base}{suffix}");
                 assert_eq!(
                     stub.commits.load(Ordering::SeqCst) + stub.rollbacks.load(Ordering::SeqCst),
@@ -2589,7 +2715,7 @@ mod tests {
         ] {
             let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
             let router = served(
-                node_verdict_router(machine_with(std::slice::from_ref(&stub))),
+                node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state()),
                 node,
             );
             let resp = router.oneshot(post(uri, None)).await.unwrap();
@@ -2600,7 +2726,7 @@ mod tests {
 
         let stub = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
         let router = served(
-            node_verdict_router(machine_with(std::slice::from_ref(&stub))),
+            node_verdict_router(machine_with(std::slice::from_ref(&stub)), no_state()),
             true,
         );
         let resp = router
