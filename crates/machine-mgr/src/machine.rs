@@ -260,7 +260,8 @@ impl MachineRegistry {
         // in trial whose row is at the floor (the missing ids just staged
         // included), so a stopped anchor's trial survives. Anchored: only the
         // ids just added — a row at the floor there may be a boot-stage
-        // rollback NV has not mirrored yet.
+        // rollback NV has not mirrored yet (component-factory's start-up
+        // step sets that NV row back before it builds the component).
         let rearm: Vec<(&str, Bank)> = if unanchored {
             all.iter()
                 .filter(|(id, nv)| !nv.committed && sb.active_bank(id) == Some(nv_floor(nv)))

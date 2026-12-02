@@ -22,6 +22,9 @@ tracing = "0.1"
 # The spec's own wire format — the defaults tests parse the YAML a platform
 # profile actually ships, not a hand-built struct literal.
 serde_yaml = "0.9"
+# The ended-trial test builds a boot selector over the in-memory store; the
+# re-declaration enables the seam for test builds only.
+machine-mgr = { path = "../machine-mgr", features = ["test-seams"] }
 
 [features]
 # Forward container/OCI support to the crates that own it, so a binary composed
