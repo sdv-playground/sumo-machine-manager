@@ -8,6 +8,12 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **vm-mgr lists and sweeps its VMs in name order.** `VmManager::list()`, `stop_all` and
+  `stop_all_for_reboot` go through the VMs in ascending name order. Before, the order was the hash
+  map's and changed from process to process, so a host that starts its VMs one after the other from
+  the list started them in a different order on different boots.
+
+  Host-facing: nothing to change. A host that sorted the list itself can drop that.
 - **An NV row left in trial after its trial ended elsewhere no longer blocks updates.** When a
   trial ended outside the bank provider — the boot stage restored the committed copy while the
   node was down, a rollback's boot-vector step landed and its NV step did not, or an activation
