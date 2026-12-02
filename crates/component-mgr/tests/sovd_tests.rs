@@ -1322,8 +1322,9 @@ fn make_node_router_with(
         machine = machine.with(ComponentAdapter::new(backend));
     }
 
-    let router = sovd_api::create_router(sovd_api::AppState::new(backends)).merge(
-        component_mgr::sovd::routes::node_verdict_router(Arc::new(machine.build().unwrap())),
+    let state = sovd_api::AppState::new(backends);
+    let router = sovd_api::create_router(state.clone()).merge(
+        component_mgr::sovd::routes::node_verdict_router(Arc::new(machine.build().unwrap()), state),
     );
     (router, nv, keys)
 }
@@ -1951,13 +1952,14 @@ impl TrialNode {
         let state = sovd_api::AppState::new(HashMap::new()).with_node_data(Arc::new(
             component_mgr::sovd::routes::UpdateStateData::new(coord.clone(), self.machine.clone()),
         ));
-        sovd_api::create_router(state)
+        sovd_api::create_router(state.clone())
             .merge(component_mgr::sovd::routes::update_state_router(
                 coord,
                 self.machine.clone(),
             ))
             .merge(component_mgr::sovd::routes::node_verdict_router(
                 self.machine.clone(),
+                state,
             ))
     }
 
@@ -2493,4 +2495,451 @@ async fn vehicle_v1_per_update_verdict_on_a_local_reset_vector_member_is_unchang
             .is_none(),
         "{legacy}"
     );
+}
+
+// --- node verdict: settled through the members' waiting updates ---
+
+/// A member as the node verdict sees it, counting the verdicts it is handed
+/// directly (`commit_install` / `rollback_install`) — the path for a member
+/// none of whose updates waits. A verdict settled through a waiting update
+/// runs in that update's execute task instead and is not counted here.
+#[cfg(feature = "legacy-tree")]
+struct CountingMember {
+    inner: Arc<dyn machine_mgr::Component>,
+    direct_commits: AtomicUsize,
+    direct_rollbacks: AtomicUsize,
+}
+
+#[cfg(feature = "legacy-tree")]
+#[async_trait::async_trait]
+impl machine_mgr::Component for CountingMember {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn capabilities(&self) -> &machine_mgr::Capabilities {
+        self.inner.capabilities()
+    }
+    fn bank_set(&self) -> Option<BankSet> {
+        self.inner.bank_set()
+    }
+    fn banks(&self) -> Option<machine_mgr::ComponentBanks> {
+        self.inner.banks()
+    }
+    async fn activation_state(
+        &self,
+    ) -> machine_mgr::MachineResult<Option<machine_mgr::ActivationState>> {
+        self.inner.activation_state().await
+    }
+    async fn preflight_commit(&self) -> machine_mgr::MachineResult<()> {
+        self.inner.preflight_commit().await
+    }
+    async fn commit_install(&self, id: &machine_mgr::FlashId) -> machine_mgr::MachineResult<()> {
+        self.direct_commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit_install(id).await
+    }
+    async fn rollback_install(&self, id: &machine_mgr::FlashId) -> machine_mgr::MachineResult<()> {
+        self.direct_rollbacks.fetch_add(1, Ordering::SeqCst);
+        self.inner.rollback_install(id).await
+    }
+}
+
+/// Local-reset members on one shared boot vector (so each is a node
+/// transaction member: verdict scope node on `/v1`), served by the SOVDd
+/// router plus `node_verdict_router` over the same `AppState`, with the
+/// node's update state as `/v1` node data.
+#[cfg(feature = "legacy-tree")]
+struct VerdictNode {
+    router: axum::Router,
+    machine: Arc<dyn machine_mgr::Machine>,
+    backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
+    members: HashMap<String, Arc<CountingMember>>,
+    nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
+    selector: SharedSystemBankState,
+    keys: TestKeys,
+}
+
+#[cfg(feature = "legacy-tree")]
+impl VerdictNode {
+    /// `members`: `(id, bank set, supports_rollback)`, in registry order.
+    fn new(members: &[(&str, BankSet, bool)]) -> Self {
+        let keys = generate_test_keys();
+        let suit_provider = SuitProvider::new(keys.trust_anchor.clone());
+        suit_provider.update_keys(keys.trust_anchor.clone(), None, None);
+        let manifest_provider: Arc<dyn ManifestProvider> = Arc::new(suit_provider);
+        let nv = fresh_nv();
+        // A committed generation to roll back to: every member on bank A.
+        let selector = empty_selector();
+        {
+            let mut g = selector.write().unwrap();
+            for &(id, _, _) in members {
+                g.stage(id, Bank::A, Default::default());
+            }
+            g.seal(None).unwrap();
+            g.commit().unwrap();
+        }
+        let coord = Arc::new(NodeCoordinator::new());
+
+        let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
+        let mut counted = HashMap::new();
+        let mut machine = MachineRegistry::builder(EntityInfo {
+            id: "vehicle".into(),
+            name: "vehicle".into(),
+            entity_type: "vehicle".into(),
+            description: None,
+            href: "/vehicle/v1".into(),
+            status: None,
+        })
+        .with_shared_selector(selector.clone());
+        for &(id, set, supports_rollback) in members {
+            let provider = IvdBankProvider::new(
+                nv.clone(),
+                set,
+                false,
+                None,
+                id.into(),
+                None,
+                None,
+                Some(selector.clone()),
+            )
+            .with_component_id(id);
+            let backend = Arc::new(
+                ComponentBackend::new(
+                    set,
+                    nv.clone(),
+                    manifest_provider.clone(),
+                    ComponentConfig {
+                        supports_rollback,
+                        ..ComponentConfig::default()
+                    },
+                )
+                .with_id(id.to_string())
+                .with_bank_provider(Arc::new(provider))
+                .with_node_coordinator(coord.clone()),
+            );
+            backends.insert(id.to_string(), backend.clone());
+            let member = Arc::new(CountingMember {
+                inner: Arc::new(ComponentAdapter::new(backend)),
+                direct_commits: AtomicUsize::new(0),
+                direct_rollbacks: AtomicUsize::new(0),
+            });
+            counted.insert(id.to_string(), member.clone());
+            machine = machine.with_arc(member);
+        }
+        let machine: Arc<dyn machine_mgr::Machine> = Arc::new(machine.build().unwrap());
+        let state = sovd_api::AppState::new(backends.clone()).with_node_data(Arc::new(
+            component_mgr::sovd::routes::UpdateStateData::new(coord, machine.clone()),
+        ));
+        let router = sovd_api::create_router(state.clone()).merge(
+            component_mgr::sovd::routes::node_verdict_router(machine.clone(), state),
+        );
+        Self {
+            router,
+            machine,
+            backends,
+            members: counted,
+            nv,
+            selector,
+            keys,
+        }
+    }
+
+    /// The same node after a process restart: a fresh `AppState` over the same
+    /// backends holds no update, so none waits.
+    fn restarted_router(&self) -> axum::Router {
+        let state = sovd_api::AppState::new(self.backends.clone());
+        sovd_api::create_router(state.clone()).merge(
+            component_mgr::sovd::routes::node_verdict_router(self.machine.clone(), state),
+        )
+    }
+
+    /// Register, upload, prepare and execute an update of `component` under
+    /// `/v1` (every `/v1` execute is orchestrated), until it awaits a verdict:
+    /// staged and armed, not restarted.
+    async fn stage(&self, component: &str, seq: u64) -> String {
+        let (status, body) = post_json(
+            &self.router,
+            &format!("/v1/components/{component}/updates"),
+            serde_json::json!({"id": next_update_id()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "register: {body}");
+        let update_id = body["update_id"].as_str().unwrap().to_string();
+        let update = format!("/v1/components/{component}/updates/{update_id}");
+        let envelope = make_test_suit_envelope(&self.keys, component, seq, &vec![0xBB; 1024]);
+        let (status, _) = put_bytes(
+            &self.router,
+            &format!("{update}/bulk-data/manifest"),
+            envelope,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = put_empty(&self.router, &format!("{update}/prepare")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let prepared = poll_status_until_terminal(&self.router, component, &update_id).await;
+        assert_eq!(prepared["status"], "completed", "prepare: {prepared}");
+        let (status, _) = put_empty(&self.router, &format!("{update}/execute")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let waiting = poll_status_until_awaiting_verdict(&self.router, component, &update_id).await;
+        assert_eq!(waiting["x-ota-substate"], "awaiting-verdict", "{waiting}");
+        update_id
+    }
+
+    async fn v1_status(&self, component: &str, update_id: &str) -> serde_json::Value {
+        let (status, body) = get(
+            &self.router,
+            &format!("/v1/components/{component}/updates/{update_id}/status"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// The update reads `x_state` on `/v1`, is deleted, and the component takes
+    /// a new registration.
+    async fn assert_settled(&self, component: &str, update_id: &str, x_state: &str) {
+        let body = self.v1_status(component, update_id).await;
+        assert_eq!(body["x-update"]["state"], x_state, "{component}: {body}");
+        let (status, body) = delete(
+            &self.router,
+            &format!("/v1/components/{component}/updates/{update_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "delete {component}: {body}");
+        let (status, body) = post_json(
+            &self.router,
+            &format!("/v1/components/{component}/updates"),
+            serde_json::json!({"id": next_update_id()}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "re-register {component}: {body}"
+        );
+    }
+
+    fn direct(&self, component: &str) -> (usize, usize) {
+        let m = &self.members[component];
+        (
+            m.direct_commits.load(Ordering::SeqCst),
+            m.direct_rollbacks.load(Ordering::SeqCst),
+        )
+    }
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_commit_settles_the_members_waiting_update() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    let update_id = node.stage("vm1", 2).await;
+    activation_reset(&node.router, "vm1").await;
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["committed"], serde_json::json!(["vm1"]));
+    // Settled by the update's task (its COMMITTED below), never directly too.
+    assert_eq!(node.direct("vm1"), (0, 0));
+    assert!(bank_state(&node.nv, slots::VM1).committed);
+    node.assert_settled("vm1", &update_id, "COMMITTED").await;
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_rollback_settles_the_members_waiting_update() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    let update_id = node.stage("vm1", 2).await;
+    activation_reset(&node.router, "vm1").await;
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-rollback/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["rolled_back"], serde_json::json!(["vm1"]));
+    assert_eq!(node.direct("vm1"), (0, 0));
+    assert!(bank_state(&node.nv, slots::VM1).committed);
+    node.assert_settled("vm1", &update_id, "ROLLED_BACK").await;
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_rollback_covers_members_staged_but_not_restarted() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.stage("vm1", 2).await;
+    let vm2 = node.stage("vm2", 2).await;
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-rollback/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["result"]["rolled_back"],
+        serde_json::json!(["vm1", "vm2"])
+    );
+    assert_eq!(body["result"]["skipped"], serde_json::json!([]));
+    for set in [slots::VM1, slots::VM2] {
+        assert!(bank_state(&node.nv, set).committed, "{set:?}");
+    }
+    assert!(!node.selector.read().unwrap().is_trial());
+
+    let (status, read) = get(&node.router, "/v1/data/x-update-state").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["data"]["phase"], "Idle", "{read}");
+    assert_eq!(read["data"]["components"], serde_json::json!([]), "{read}");
+    assert_eq!(read["data"]["reboot_owed"], serde_json::json!([]), "{read}");
+
+    node.assert_settled("vm1", &vm1, "ROLLED_BACK").await;
+    node.assert_settled("vm2", &vm2, "ROLLED_BACK").await;
+    assert_eq!(node.direct("vm1"), (0, 0));
+    assert_eq!(node.direct("vm2"), (0, 0));
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_rollback_settles_a_trial_and_a_staged_member_on_the_vector() {
+    // Either member in trial, so the registry visits the trial one first in
+    // one run and the staged one first in the other.
+    for restarted in ["vm1", "vm2"] {
+        let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+        let vm1 = node.stage("vm1", 2).await;
+        let vm2 = node.stage("vm2", 2).await;
+        activation_reset(&node.router, restarted).await;
+
+        let (status, body) = post_json(
+            &node.router,
+            "/v1/operations/x-update-rollback/executions",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{restarted}: {body}");
+        assert_eq!(
+            body["result"]["rolled_back"],
+            serde_json::json!(["vm1", "vm2"]),
+            "{restarted}"
+        );
+        for set in [slots::VM1, slots::VM2] {
+            assert!(
+                bank_state(&node.nv, set).committed,
+                "{restarted}: {set:?} left in trial"
+            );
+        }
+        {
+            let sb = node.selector.read().unwrap();
+            assert!(!sb.is_trial(), "{restarted}: vector reverted");
+            assert_eq!(sb.generation(), sb.committed_generation(), "{restarted}");
+        }
+        node.assert_settled("vm1", &vm1, "ROLLED_BACK").await;
+        node.assert_settled("vm2", &vm2, "ROLLED_BACK").await;
+    }
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_rollback_skips_a_staged_member_without_rollback() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, false)]);
+    let update_id = node.stage("vm1", 2).await;
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-rollback/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["rolled_back"], serde_json::json!([]));
+    assert_eq!(body["result"]["skipped"], serde_json::json!(["vm1"]));
+    assert_eq!(node.direct("vm1"), (0, 0));
+    let status = node.v1_status("vm1", &update_id).await;
+    assert_eq!(status["x-ota-substate"], "awaiting-verdict", "{status}");
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_commit_skips_a_staged_member() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    let update_id = node.stage("vm1", 2).await;
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["committed"], serde_json::json!([]));
+    assert_eq!(body["result"]["skipped"], serde_json::json!(["vm1"]));
+    assert_eq!(node.direct("vm1"), (0, 0));
+    assert!(!bank_state(&node.nv, slots::VM1).committed);
+    let status = node.v1_status("vm1", &update_id).await;
+    assert_eq!(status["x-ota-substate"], "awaiting-verdict", "{status}");
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn legacy_node_rollback_keeps_its_members_and_settles_the_acted_on() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.stage("vm1", 2).await;
+    let vm2 = node.stage("vm2", 2).await;
+    activation_reset(&node.router, "vm1").await;
+
+    let (status, body) = post_json(
+        &node.router,
+        "/vehicle/v1/operations/x-update-rollback/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The staged vm2 is not a member on the legacy tree, as before.
+    assert_eq!(body["result"]["rolled_back"], serde_json::json!(["vm1"]));
+    assert_eq!(body["result"]["skipped"], serde_json::json!(["vm2"]));
+    assert_eq!(node.direct("vm1"), (0, 0));
+    assert_eq!(node.direct("vm2"), (0, 0));
+    node.assert_settled("vm1", &vm1, "ROLLED_BACK").await;
+    let status = node.v1_status("vm2", &vm2).await;
+    assert_eq!(status["x-ota-substate"], "awaiting-verdict", "{status}");
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn node_verdict_without_a_waiting_update_acts_directly() {
+    // Commit: an activated trial whose update the restarted process no longer
+    // holds.
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    node.stage("vm1", 2).await;
+    activation_reset(&node.router, "vm1").await;
+    let (status, body) = post_json(
+        &node.restarted_router(),
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["committed"], serde_json::json!(["vm1"]));
+    assert_eq!(node.direct("vm1"), (1, 0));
+    assert!(bank_state(&node.nv, slots::VM1).committed);
+
+    // Rollback on `/v1`: a staged member, likewise.
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    node.stage("vm1", 2).await;
+    let (status, body) = post_json(
+        &node.restarted_router(),
+        "/v1/operations/x-update-rollback/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["rolled_back"], serde_json::json!(["vm1"]));
+    assert_eq!(node.direct("vm1"), (0, 1));
+    assert!(bank_state(&node.nv, slots::VM1).committed);
+    assert!(!node.selector.read().unwrap().is_trial());
 }

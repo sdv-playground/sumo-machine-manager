@@ -175,6 +175,17 @@ the body, retired together with the x-ota names. `x-update-state` is `x-ota-upda
 plus `node_boot_id`. The per-update `…/updates/{update_id}/x-update-commit` /
 `x-update-rollback` verbs are SOVDd's and are for single-component executors and component
 resets; node transactions take these operations.
+The node operation settles each member it acts on through the update that waits for that
+member's verdict, if one does (SOVDd's `AppState::deliver_verdict`; `node_verdict_router`
+takes the server's `AppState` for it): the update's execute task runs the commit or rollback,
+and the update then reads `COMMITTED` / `ROLLED_BACK` and can be deleted, as after a
+per-update verdict. A member no update waits for (the process restarted since its execute) is
+committed or rolled back directly. A settled update that did not reach the verdict's state
+fails the member like a direct failure (500); a refused delivery counts as busy (409).
+On `/v1` the node rollback also covers the node-transaction members (verdict scope `node`)
+that are staged but not restarted — `AwaitingReboot` with their banks in trial — and support
+rollback: staging armed them, and the shared boot vector's rollback reverts them with the
+rest. The node commit's members and the legacy tree's rollback members are unchanged.
 The per-update `x-update.state` / `reset_kind` on the update status and
 `capabilities.x-update.verdict` are served by SOVDd (see `SOVDd/docs/x-update.md`), derived
 from this backend's activation state and `update_shape()`.

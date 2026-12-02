@@ -62,9 +62,9 @@ pub fn gateway_router_with_state(
 ) -> Router {
     let anchor: crate::sovd::pull_update::TrustAnchorSource =
         Arc::new(move || Some(trust_anchor.clone()));
-    create_router(state)
+    create_router(state.clone())
         .merge(hsm_router(machine.clone()))
-        .merge(node_verdict_router(machine.clone()))
+        .merge(node_verdict_router(machine.clone(), state))
         .merge(pull_update_router(machine, authorizer, anchor))
 }
 

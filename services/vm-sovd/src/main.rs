@@ -889,6 +889,7 @@ fn plain_router(
         // Keep the vendor routes in sync with component_mgr::sovd::gateway::gateway_router.
         .merge(component_mgr::sovd::routes::node_verdict_router(
             machine.clone(),
+            state.clone(),
         ));
     #[cfg(feature = "legacy-tree")]
     let router = router.merge(component_mgr::sovd::routes::update_state_router(
