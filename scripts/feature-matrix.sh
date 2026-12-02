@@ -56,6 +56,23 @@ run "all features" \
 run "tests (default features)" \
     cargo test --workspace
 
+# The legacy `/vehicle/v1` tree is a build feature (`legacy-tree`, on by
+# default). A build without it — the SOVD-serving crates with their default
+# features minus `legacy-tree` — is linted and its tests run. Per crate (`-p`),
+# not `--workspace`: a workspace-wide `--no-default-features` also drops every
+# other member's defaults (that corner is the clippy-only "no default
+# features" run above); naming the crates leaves their dependencies' defaults
+# alone. Cargo unifies features, so this holds only while every dependent
+# takes these crates (and sovd-api) with `default-features = false`; the
+# no-legacy tests fail if the tree comes back on.
+no_legacy=(-p component-mgr -p component-factory -p node-shell -p vm-sovd
+    --no-default-features
+    --features component-mgr/sovd-docs-hook,node-shell/factory-reset,vm-sovd/sovd-docs-hook)
+run "no legacy tree" \
+    cargo clippy "${no_legacy[@]}" --all-targets -- -D warnings
+run "tests (no legacy tree)" \
+    cargo test "${no_legacy[@]}"
+
 # Slot-vocabulary guard (v0.1.2). A bank slot is a number a component is
 # constructed with; which slot means what lives in the platform profile
 # (the node manager), never here. The named constants, the name parser and the

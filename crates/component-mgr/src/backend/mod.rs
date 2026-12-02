@@ -381,7 +381,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 name: id.clone(),
                 entity_type: config.entity_type.clone(),
                 description: Some(desc),
-                href: format!("/vehicle/v1/components/{id}"),
+                href: format!("/components/{id}"),
                 status: None,
             },
             capabilities: Capabilities {
@@ -509,7 +509,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// direct-constructor uses (tests) that don't thread one.
     pub fn with_id(mut self, id: String) -> Self {
         if !id.is_empty() {
-            self.entity_info.href = format!("/vehicle/v1/components/{id}");
+            self.entity_info.href = format!("/components/{id}");
             self.entity_info.id = id;
         }
         self

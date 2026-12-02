@@ -465,7 +465,7 @@ async fn main() {
         name: "Vehicle".into(),
         entity_type: "vehicle".into(),
         description: None,
-        href: "/vehicle/v1".into(),
+        href: String::new(),
         status: None,
     });
     // One node update-transaction coordinator, shared into every component's
@@ -886,12 +886,15 @@ fn plain_router(
     )));
     let router = sovd_api::create_router(state.clone())
         .merge(component_mgr::sovd::routes::hsm_router(machine.clone()))
-        .merge(component_mgr::sovd::routes::update_state_router(
-            node_coordinator,
-            machine.clone(),
-        ))
         // Keep the vendor routes in sync with component_mgr::sovd::gateway::gateway_router.
-        .merge(component_mgr::sovd::routes::node_verdict_router(machine));
+        .merge(component_mgr::sovd::routes::node_verdict_router(
+            machine.clone(),
+        ));
+    #[cfg(feature = "legacy-tree")]
+    let router = router.merge(component_mgr::sovd::routes::update_state_router(
+        node_coordinator,
+        machine,
+    ));
     sovd_api::with_node_topology(router, &state)
 }
 
@@ -1007,8 +1010,9 @@ async fn build_gateway_router(
         state.clone(),
         authorizer,
         trust_anchor,
-    )
-    .merge(component_mgr::sovd::routes::update_state_router(
+    );
+    #[cfg(feature = "legacy-tree")]
+    let router = router.merge(component_mgr::sovd::routes::update_state_router(
         node_coordinator,
         machine,
     ));
@@ -1038,6 +1042,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "legacy-tree")]
     async fn post_commit(router: axum::Router) -> StatusCode {
         post_commit_at(router, "/vehicle/v1/operations/x-update-commit/executions").await
     }
@@ -1098,6 +1103,52 @@ mod tests {
         assert_ne!(post_commit_at(without, node_form).await, StatusCode::OK);
     }
 
+    /// Without `legacy-tree` the server serves no legacy tree: a request under
+    /// its base is an unknown path (the same 404 as under a base no tree has),
+    /// with and without a node.
+    #[cfg(not(feature = "legacy-tree"))]
+    #[tokio::test]
+    async fn without_the_legacy_tree_its_base_is_an_unknown_path() {
+        let machine = test_machine();
+        let coord = Arc::new(machine_mgr::node_update::NodeCoordinator::new());
+        for node in [None, Some(sovd_api::NodeTopology::new("hpc", "hpc"))] {
+            let flat = node.is_none();
+            let router = plain_router(
+                machine.clone(),
+                sovd_state(HashMap::new(), node).unwrap(),
+                coord.clone(),
+            );
+            if flat {
+                assert_eq!(
+                    get_text(router.clone(), "/v1/components").await.0,
+                    StatusCode::OK
+                );
+            }
+            for (method, rest) in [
+                ("GET", "/components"),
+                ("GET", "/data/x-update-state"),
+                ("GET", "/components/hsm/data/keys"),
+                ("POST", "/operations/x-update-commit/executions"),
+            ] {
+                let req = |base: &str| {
+                    Request::builder()
+                        .method(method)
+                        .uri(format!("{base}{rest}"))
+                        .body(Body::empty())
+                        .unwrap()
+                };
+                let (status, body) = send_text(router.clone(), req("/vehicle/v1")).await;
+                let unknown = send_text(router.clone(), req("/no-such-base")).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{method} {rest}: {body}");
+                assert_eq!(
+                    (status, body.replace("/vehicle/v1", "/no-such-base")),
+                    unknown,
+                    "{method} {rest}"
+                );
+            }
+        }
+    }
+
     /// `GET uri`: the status and the body text.
     async fn get_text(router: axum::Router, uri: &str) -> (StatusCode, String) {
         send_text(router, Request::get(uri).body(Body::empty()).unwrap()).await
@@ -1149,6 +1200,7 @@ mod tests {
     /// With --node-id the node form of `x-update-state` serves the body the
     /// node-less server serves at the root form, and the root form answers 404
     /// naming the node form; the legacy alias is unchanged on both.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn plain_router_serves_x_update_state_under_the_node() {
         let machine = test_machine();
@@ -1226,6 +1278,7 @@ mod tests {
     /// The plain server serves the node verdict operations, as the gateway does.
     /// The control (the composition without `node_verdict_router`) 404s, so the
     /// assertion detects the route going missing.
+    #[cfg(feature = "legacy-tree")]
     #[tokio::test]
     async fn plain_router_serves_node_verdict() {
         let machine = test_machine();

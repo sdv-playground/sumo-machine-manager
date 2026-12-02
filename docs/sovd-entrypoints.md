@@ -8,7 +8,9 @@ wire). The wire is built from the **SOVDd library** (`sovd-core` traits +
 three-layer rule — SOVDd stays spec-pure, vendor extensions live here in
 `component_mgr::sovd::routes`). Like SOVDd's own routes, every vendor route is
 served on both trees: the spec base `/v1/...` and the legacy `/vehicle/v1/...`
-(e.g. `POST /v1/operations/x-update-commit/executions`). This doc inventories every place in the
+(e.g. `POST /v1/operations/x-update-commit/executions`). The legacy tree is the
+Cargo feature `legacy-tree` (on by default; see [features.md](features.md)): a
+build without it serves `/v1` only. This doc inventories every place in the
 workspace that **binds a port and serves** that API, so "which server is this?"
 has one answer.
 

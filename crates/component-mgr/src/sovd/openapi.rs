@@ -10,8 +10,9 @@
 //! Two consumers:
 //!   * `docs/openapi-extensions.json` — the committed, reviewable subset, kept
 //!     current by `tests/openapi_current.rs` (`UPDATE_OPENAPI=1` rewrites it).
-//!   * the live `GET /vehicle/v1/docs` capability description — the vendor
-//!     paths + schemas are contributed to SOVDd's §7.5 document via its neutral
+//!   * the live `GET {base}/docs` capability description of each served tree —
+//!     the vendor paths (tree-relative: what follows the base) + schemas are
+//!     contributed to SOVDd's §7.5 document via its neutral
 //!     `CapabilityExtensions` hook (see [`capability_extensions`]).
 //!
 //! SOVDd merges one schema set into the documents of both trees, so the
@@ -58,9 +59,9 @@ there."
         (name = "x-extensions", description = "vendor extensions to ISO 17978-3 (the x-* operations).")
     ),
     paths(
-        super::routes::update_state,
-        super::routes::x_update_state,
-        super::routes::hsm_keys_list,
+        doc::update_state,
+        doc::x_update_state,
+        doc::hsm_keys_list,
         super::routes::hsm_csr_execute,
         super::routes::device_id,
         super::routes::commit_trials,
@@ -119,31 +120,75 @@ pub fn openapi_json_pretty() -> String {
 }
 
 /// The vendor paths + schemas as a SOVDd capability-description extension,
-/// registered on `sovd_api::AppState` so the merged `GET /vehicle/v1/docs`
-/// advertises them.
+/// registered on `sovd_api::AppState` so the merged `GET {base}/docs`
+/// advertises them. The document's paths are tree-relative, so SOVDd renders
+/// them under every tree the build serves.
 // The gate is NOT a workaround for a missing upstream hook — that landed, and
 // `sovd-docs-hook` is on by default today. It stays because advertising the
 // vendor surface is a *capability*, not a given: a headless node that compiles
 // only some vendor route groups must not publish a document promising all of
-// them, or `GET /vehicle/v1/docs` advertises routes that answer 404. Keep this
+// them, or `GET {base}/docs` advertises routes that answer 404. Keep this
 // gate and tie it to the route groups it describes — see
 // docs/componentization.md work item 7. Do not delete it.
 #[cfg(feature = "sovd-docs-hook")]
 pub fn capability_extensions() -> sovd_api::CapabilityExtensions {
     let doc = serde_json::to_value(openapi()).expect("OpenApi serializes to JSON");
-    sovd_api::CapabilityExtensions::from_openapi(&doc)
+    sovd_api::CapabilityExtensions::from_tree_openapi(&doc)
 }
 
 pub(crate) mod doc {
     //! Path carriers for the SOVDd-resident vendor routes: their handlers live
     //! in SOVDd's `sovd-api`, so these zero-body fns exist only to attach the
-    //! path items to the generated document — they are never called.
+    //! path items to the generated document — they are never called. Likewise
+    //! for the items whose sumo handlers serve the legacy tree only
+    //! (`legacy-tree`) while SOVDd serves them on `/v1` in every build: the
+    //! update state and its alias (node-level data) and the hsm `keys`; their
+    //! text is the one the documents have always carried.
     #![allow(dead_code)]
+
+    use crate::sovd::routes::{HsmKeysResponse, UpdateStateResponse};
+
+    /// `GET /vehicle/v1/data/x-ota-update-state` — the handler behind
+    /// [`update_state_router`].
+    #[utoipa::path(
+        get,
+        path = "/data/x-ota-update-state",
+        tag = "x-extensions",
+        responses(
+            (status = 200, description = "The node's update-transaction phase, the components it covers, the components owing the node reboot (`reboot_owed`), and whether the node has rebooted since arming (`rebooted_since_arming`, null = unknown).", body = UpdateStateResponse),
+        ),
+    )]
+    pub(crate) fn update_state() {}
+
+    /// `GET /vehicle/v1/data/x-update-state` — alias of
+    /// [`update_state`] with the identical body.
+    #[utoipa::path(
+        get,
+        path = "/data/x-update-state",
+        tag = "x-extensions",
+        responses(
+            (status = 200, description = "Alias of `x-ota-update-state`: the node's update-transaction phase, the components it covers, `reboot_owed`, `rebooted_since_arming` (null = unknown) and the node's current `node_boot_id` (null = unknown).", body = UpdateStateResponse),
+        ),
+    )]
+    pub(crate) fn x_update_state() {}
+
+    /// `GET /vehicle/v1/components/hsm/data/keys` — the key-slot inventory
+    /// (public metadata only), served bare on the legacy tree.
+    #[utoipa::path(
+        get,
+        path = "/components/hsm/data/keys",
+        tag = "x-extensions",
+        responses(
+            (status = 200, description = "The HSM key-slot inventory (public metadata only; never key material).", body = HsmKeysResponse),
+            (status = 503, description = "No HSM component, or the HSM keys are unavailable.", body = String),
+        ),
+    )]
+    pub(crate) fn hsm_keys_list() {}
 
     /// Path carrier — handler lives in SOVDd (`sovd-api` updates.rs).
     #[utoipa::path(
         put,
-        path = "/vehicle/v1/components/{component_id}/updates/{update_id}/x-ota-commit",
+        path = "/components/{component_id}/updates/{update_id}/x-ota-commit",
         tag = "x-extensions",
         params(
             ("component_id" = String, Path, description = "Target component."),
@@ -159,7 +204,7 @@ pub(crate) mod doc {
     /// Path carrier — handler lives in SOVDd (`sovd-api` updates.rs).
     #[utoipa::path(
         put,
-        path = "/vehicle/v1/components/{component_id}/updates/{update_id}/x-ota-rollback",
+        path = "/components/{component_id}/updates/{update_id}/x-ota-rollback",
         tag = "x-extensions",
         params(
             ("component_id" = String, Path, description = "Target component."),
@@ -175,7 +220,7 @@ pub(crate) mod doc {
     /// Path carrier — handler lives in SOVDd (`sovd-api` updates.rs).
     #[utoipa::path(
         put,
-        path = "/vehicle/v1/components/{component_id}/x-ota-force-rollback",
+        path = "/components/{component_id}/x-ota-force-rollback",
         tag = "x-extensions",
         params(
             ("component_id" = String, Path, description = "Target component."),
@@ -190,7 +235,7 @@ pub(crate) mod doc {
     /// SOVDd `docs/x-update.md`.
     #[utoipa::path(
         put,
-        path = "/vehicle/v1/components/{component_id}/updates/{update_id}/x-update-commit",
+        path = "/components/{component_id}/updates/{update_id}/x-update-commit",
         tag = "x-extensions",
         params(
             ("component_id" = String, Path, description = "Target component."),
@@ -208,7 +253,7 @@ pub(crate) mod doc {
     /// SOVDd `docs/x-update.md`.
     #[utoipa::path(
         put,
-        path = "/vehicle/v1/components/{component_id}/updates/{update_id}/x-update-rollback",
+        path = "/components/{component_id}/updates/{update_id}/x-update-rollback",
         tag = "x-extensions",
         params(
             ("component_id" = String, Path, description = "Target component."),

@@ -18,7 +18,9 @@ path = "src/main.rs"
 # unlike host-metrics/vm-mgr the split drops ZERO dependencies from the
 # library. It is done for the bucket rule — a crate that is both a consumable
 # and a deployable is what item 3d forbids — not for a closure win.
-component-mgr = { path = "../../../crates/component-mgr" }
+# No default features: this CLI serves nothing, and a default-features edge
+# here would turn component-mgr's `legacy-tree` on for every workspace build.
+component-mgr = { path = "../../../crates/component-mgr", default-features = false }
 nv-store = { path = "../../../crates/nv-store" }
 sha2 = "0.10"
 crc32fast = "1"

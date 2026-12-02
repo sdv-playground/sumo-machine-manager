@@ -141,6 +141,7 @@ fn restart(tree: sovd_api::Tree) -> axum::routing::MethodRouter {
 struct Server {
     router: axum::Router,
     /// The path the factory-reset handler was last built for.
+    #[cfg(feature = "legacy-tree")]
     factory_reset_paths: Arc<Mutex<Vec<String>>>,
     identification: Option<String>,
 }
@@ -165,10 +166,11 @@ async fn server(extra: &str, backends: HashMap<String, Arc<dyn DiagnosticBackend
         ))
         .merge(component_mgr::sovd::routes::node_verdict_router(
             machine.clone(),
-        ))
-        .merge(component_mgr::sovd::routes::update_state_router(
-            coord, machine,
         ));
+    #[cfg(feature = "legacy-tree")]
+    let vendor = vendor.merge(component_mgr::sovd::routes::update_state_router(
+        coord, machine,
+    ));
     let factory_reset_paths = Arc::new(Mutex::new(Vec::new()));
     let factory_reset = {
         let paths = factory_reset_paths.clone();
@@ -179,6 +181,7 @@ async fn server(extra: &str, backends: HashMap<String, Arc<dyn DiagnosticBackend
     };
     Server {
         router: sovd_router(&state, vendor, BOOT_ID, Some(factory_reset), restart),
+        #[cfg(feature = "legacy-tree")]
         factory_reset_paths,
         identification,
     }
@@ -366,6 +369,7 @@ async fn the_node_restart_is_202_location_node_status_no_body() {
 
 /// The handler is built for the root form on each tree and reached under the
 /// node; the root form is not served.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn the_factory_reset_is_reached_under_the_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -396,6 +400,7 @@ async fn the_factory_reset_is_reached_under_the_node() {
 }
 
 /// Without a factory reset there is no route for it, on either tree.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn no_factory_reset_no_route() {
     let state = sovd_state(HashMap::new(), None).unwrap();
@@ -556,6 +561,7 @@ async fn the_node_status_read_is_authorized_by_the_auth_layer() {
 
 /// The legacy tree has no node status: `/vehicle/v1/status` answers what
 /// it answered before `/v1/status` was served.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn the_legacy_tree_serves_no_node_status() {
     let dir = tempfile::tempdir().unwrap();
@@ -573,6 +579,7 @@ async fn the_legacy_tree_serves_no_node_status() {
 
 /// SOVDd v0.1.11 maps the whole status tree to the node: on a node server
 /// `x-boot-id` is served under the node and its root form answers 404.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn x_boot_id_is_served_under_the_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -595,6 +602,7 @@ async fn x_boot_id_is_served_under_the_node() {
 
 /// The device-facing tool's legacy paths answer byte-identically with and
 /// without the node: status, headers and body.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn the_legacy_tree_is_byte_identical_with_and_without_the_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -699,6 +707,7 @@ async fn the_ecu_id_is_read_for_a_node_or_a_prefix_only() {
 /// The shell's restart handler: a denial is 403 with the authorizer's
 /// reason and runs no reset; an authorized one runs the node's reset and
 /// answers the 202 with its message.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn the_restart_route_authorizes_then_resets() {
     struct Allow;
@@ -764,6 +773,7 @@ async fn the_restart_route_authorizes_then_resets() {
 /// The node status and boot id are documented on `/v1` (in the node form on
 /// a node server) and the legacy capability description is what it is
 /// without the shell's rows.
+#[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn the_v1_only_routes_are_documented_on_v1_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -812,5 +822,39 @@ async fn the_v1_only_routes_are_documented_on_v1_only() {
             legacy,
             send(&router(extra, false), "GET", "/vehicle/v1/docs").await
         );
+    }
+}
+
+/// Without `legacy-tree` the shell serves no legacy tree: a request under its
+/// base, the shell's own node-level routes included, is an unknown path (the
+/// same 404 as under a base no tree has), on either server.
+#[cfg(not(feature = "legacy-tree"))]
+#[tokio::test]
+async fn without_the_legacy_tree_its_base_is_an_unknown_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, flat) = servers(&dir).await;
+    assert_eq!(
+        get_json(&flat.router, "/v1/components").await.0,
+        StatusCode::OK
+    );
+    for router in [&node.router, &flat.router] {
+        for (method, rest) in [
+            ("GET", "/components"),
+            ("GET", "/status/x-boot-id"),
+            ("PUT", "/status/restart"),
+            ("GET", "/status/restart/e1"),
+            ("POST", "/operations/factory-reset/executions"),
+            ("POST", "/operations/x-update-commit/executions"),
+        ] {
+            let (status, _, body) = send(router, method, &format!("/vehicle/v1{rest}")).await;
+            let (unknown_status, _, unknown) =
+                send(router, method, &format!("/no-such-base{rest}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {rest}: {body}");
+            assert_eq!(
+                (status, body.replace("/vehicle/v1", "/no-such-base")),
+                (unknown_status, unknown),
+                "{method} {rest}"
+            );
+        }
     }
 }

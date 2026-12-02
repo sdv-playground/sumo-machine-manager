@@ -14,6 +14,9 @@
 //!
 //! Keep this file small. It's a smoke test of the wiring, not a
 //! comprehensive replay of `sovd_tests.rs`.
+//!
+//! Every request here is on the legacy tree: the file runs with `legacy-tree`.
+#![cfg(feature = "legacy-tree")]
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
