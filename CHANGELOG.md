@@ -8,6 +8,19 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **The IVD bank verify reads the next block while it hashes the current one.** `hsm::ivd` hashed
+  each bank file read-then-hash in 4 MiB blocks, so the file read and the SHA-256 added up. A file
+  larger than one block is now read on a second thread with two buffers, still in 4 MiB blocks,
+  while the calling thread hashes the previous block; the time goes from the sum of read and hash
+  towards the slower of the two. Verified on target hardware: roughly 30 % shorter verify of large
+  bank images. The verify is still the complete, blocking check over the same bytes with the same
+  digest; only its duration changes. `SUMO_IVD_HASH_PIPELINE=0` restores the one-thread loop,
+  `SUMO_IVD_HASH_BLOCK` still overrides the block size. The once-per-process `sha256 self-test`
+  line now carries `sha2_hw` (whether the binary was built with `-C target-feature=+sha2`, which on
+  QNX alone decides whether the ARMv8 SHA instructions are used) and warns when a QNX aarch64 build
+  lacks it.
+
+  Consumers change nothing.
 - **vm-mgr lists and sweeps its VMs in name order.** `VmManager::list()`, `stop_all` and
   `stop_all_for_reboot` go through the VMs in ascending name order. Before, the order was the hash
   map's and changed from process to process, so a host that starts its VMs one after the other from
