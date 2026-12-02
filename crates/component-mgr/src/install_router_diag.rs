@@ -96,6 +96,12 @@ impl DiagnosticBackend for InstallRouterDiag {
         self.engine.verdict_scope()
     }
 
+    /// The engine's answer: the router changes where an install runs, not how
+    /// its parts arrive.
+    fn update_transfer(&self) -> Vec<sovd_core::TransferMode> {
+        self.engine.update_transfer()
+    }
+
     // -----------------------------------------------------------------
     // Data — delegated to the engine (the single authority that owns the
     // DID registry, identity overlay, and x-ota-installed-manifest).

@@ -2225,6 +2225,42 @@ async fn v1_component_capabilities_report_verdict_scope() {
     }
 }
 
+/// Every component takes pushed parts only (pull is not implemented): `/v1`
+/// says so per component and per update target; the legacy tree says nothing.
+#[tokio::test]
+async fn v1_reports_push_only_transfer() {
+    let (router, _keys) = make_verdict_scope_router();
+    for component in ["vm1", "vm2"] {
+        let (status, body) = get(&router, &format!("/v1/components/{component}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["capabilities"]["x-update"]["transfer"],
+            serde_json::json!(["push"]),
+            "{body}"
+        );
+
+        let (_, legacy) = get(&router, &format!("/vehicle/v1/components/{component}")).await;
+        assert!(!legacy.to_string().contains("transfer"), "{legacy}");
+    }
+
+    let (status, root) = get(&router, "/v1").await;
+    assert_eq!(status, StatusCode::OK, "{root}");
+    assert_eq!(
+        root["x-update"]["update-targets"],
+        serde_json::json!(["vm1", "vm2"]),
+        "{root}"
+    );
+    assert_eq!(
+        root["x-update"]["transfer"],
+        serde_json::json!({ "vm1": ["push"], "vm2": ["push"] }),
+        "{root}"
+    );
+
+    let (status, legacy) = get(&router, "/vehicle/v1/").await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    assert!(!legacy.to_string().contains("transfer"), "{legacy}");
+}
+
 // --- verdict scope: members of the shared boot vector settle by the node operation ---
 
 /// An empty, unsigned in-memory boot vector.
