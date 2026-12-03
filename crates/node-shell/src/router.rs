@@ -221,11 +221,44 @@ pub fn restart_route(
     authz: Arc<dyn sovd_api::Authorizer>,
     reset: Arc<dyn Fn() -> &'static str + Send + Sync>,
 ) -> axum::routing::MethodRouter {
+    let prepare: RestartPrepare = Arc::new(move || {
+        let message = reset();
+        Box::pin(async move { Ok(message) })
+    });
+    restart_route_prepared(tree, authz, prepare)
+}
+
+/// What a node's prepare step answers: the message for the restart's
+/// response, or the response that refuses the restart.
+pub type RestartPrepare = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<&'static str, axum::response::Response>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// [`restart_route`] for a node whose restart needs device work first that
+/// can fail — e.g. bringing its boot copies in line — and must then keep the
+/// node up. Authorized as [`restart_route`] is (a denial is the same 403 and
+/// `prepare` is not called); then `prepare` runs and may await. `Ok(message)`
+/// answers the 202 of [`restart_response`] with `message`: `prepare` has
+/// scheduled the teardown and the reset (a detached task), as
+/// [`restart_route`]'s `reset` does. `Err(response)` is answered as it is —
+/// its status and body are the node's choice — and nothing is reset: the node
+/// stays up, and [`sovd_router`] keeps its status `ready`.
+pub fn restart_route_prepared(
+    tree: sovd_api::Tree,
+    authz: Arc<dyn sovd_api::Authorizer>,
+    prepare: RestartPrepare,
+) -> axum::routing::MethodRouter {
     let restart_path = format!("{}/status/restart", tree.base());
     axum::routing::put(move |headers: axum::http::HeaderMap| {
         let authz = authz.clone();
         let path = restart_path.clone();
-        let reset = reset.clone();
+        let prepare = prepare.clone();
         async move {
             // Auth: a HighConsequence ResetExecute token bound to this
             // ECU's id (ISO 17978-3 §5.4.4) — same model as factory-reset.
@@ -251,9 +284,12 @@ pub fn restart_route(
             tracing::warn!("ECU restart requested via PUT {path}");
             // The 202 is per tree (restart_response): ISO 17978-3 §7.19.4 on
             // /v1, the vendor body on legacy. It leaves before the teardown
-            // and reset, which `reset` schedules.
+            // and reset, which `prepare` schedules; a refusal is the node's.
             let exec_id = uuid::Uuid::new_v4().to_string();
-            let message = reset();
+            let message = match prepare().await {
+                Ok(message) => message,
+                Err(refused) => return refused,
+            };
             match restart_response(tree, &exec_id, message) {
                 (status, headers, Some(body)) => {
                     (status, headers, axum::Json(body)).into_response()

@@ -62,6 +62,25 @@ impl sovd_api::Authorizer for RecordingDeny {
     }
 }
 
+/// Allows every request.
+struct AllowAll;
+
+#[async_trait::async_trait]
+impl sovd_api::Authorizer for AllowAll {
+    async fn authorize(
+        &self,
+        _: &sovd_api::AccessRequest<'_>,
+    ) -> Result<sovd_api::ClientContext, sovd_api::AuthError> {
+        Ok(sovd_api::ClientContext {
+            subject: "tester".into(),
+            scopes: Vec::new(),
+        })
+    }
+    fn is_open(&self) -> bool {
+        false
+    }
+}
+
 fn machine() -> Arc<dyn Machine> {
     Arc::new(
         MachineRegistry::builder(EntityInfo {
@@ -769,6 +788,140 @@ async fn the_restart_route_authorizes_then_resets() {
     assert_eq!(body["message"], "ECU restart initiated");
     assert_eq!(headers[header::LOCATION], body["href"].as_str().unwrap());
     assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// A prepare step that counts its calls and, unless told to fail, schedules
+/// the reset (here: sets `scheduled`); failing, it refuses with a 503.
+fn counting_prepare(
+    fail: bool,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    scheduled: Arc<std::sync::atomic::AtomicBool>,
+) -> node_shell::RestartPrepare {
+    Arc::new(move || {
+        let calls = calls.clone();
+        let scheduled = scheduled.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            if fail {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "not prepared\n").into_response());
+            }
+            scheduled.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok("ECU restart initiated")
+        })
+    })
+}
+
+/// A prepared restart that succeeds answers what `restart_route` answers.
+#[tokio::test]
+async fn a_prepared_restart_answers_as_the_restart_route() {
+    let state = sovd_state(HashMap::new(), None).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let scheduled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prepare = counting_prepare(false, calls.clone(), scheduled.clone());
+    let prepared = sovd_router(
+        &state,
+        axum::Router::new(),
+        BOOT_ID,
+        no_factory_reset(),
+        move |tree| node_shell::restart_route_prepared(tree, Arc::new(AllowAll), prepare.clone()),
+    );
+    let reset: Arc<dyn Fn() -> &'static str + Send + Sync> = Arc::new(|| "ECU restart initiated");
+    let plain = sovd_router(
+        &state,
+        axum::Router::new(),
+        BOOT_ID,
+        no_factory_reset(),
+        move |tree| node_shell::restart_route(tree, Arc::new(AllowAll), reset.clone()),
+    );
+
+    let got = send(&prepared, "PUT", "/v1/status/restart").await;
+    assert_eq!(got, send(&plain, "PUT", "/v1/status/restart").await);
+    let (status, headers, body) = got;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(headers[header::LOCATION], "/v1/status");
+    assert_eq!(body, "");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(scheduled.load(std::sync::atomic::Ordering::Relaxed));
+
+    #[cfg(feature = "legacy-tree")]
+    {
+        let (status, headers, body) = send(&prepared, "PUT", "/vehicle/v1/status/restart").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["status"], "running");
+        assert_eq!(body["message"], "ECU restart initiated");
+        assert_eq!(headers[header::LOCATION], body["href"].as_str().unwrap());
+    }
+}
+
+/// A prepare step that fails refuses the restart with its own response and
+/// schedules no reset: the node stays `ready`. A denied request never reaches
+/// the prepare step. Through the node, as a node server serves it.
+#[tokio::test]
+async fn a_failed_prepare_refuses_the_restart_and_keeps_the_node_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(NODE);
+    let identification = configured_identification(&cfg, Some(ECU_ID));
+    let state = sovd_state(
+        backends(&dir),
+        node_topology(&cfg, identification.as_deref()),
+    )
+    .unwrap();
+    let router_with = |authz: Arc<dyn sovd_api::Authorizer>,
+                       prepare: node_shell::RestartPrepare| {
+        sovd_router(
+            &state,
+            axum::Router::new(),
+            BOOT_ID,
+            no_factory_reset(),
+            move |tree| node_shell::restart_route_prepared(tree, authz.clone(), prepare.clone()),
+        )
+    };
+    let restart = "/v1/components/hpc/status/restart";
+    let status_of = |router: axum::Router| async move {
+        let (status, body) = get_json(&router, "/v1/components/hpc/status").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["status"].clone()
+    };
+
+    // Denied: 403, the prepare step is never called.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let scheduled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let denied = router_with(
+        Arc::new(RecordingDeny(Mutex::new(None))),
+        counting_prepare(false, calls.clone(), scheduled.clone()),
+    );
+    let (status, _, body) = send(&denied, "PUT", restart).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "restart denied: test: denied\n");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!scheduled.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(status_of(denied).await, "ready");
+
+    // Refused by the prepare step: its response, no reset, still ready.
+    let refused = router_with(
+        Arc::new(AllowAll),
+        counting_prepare(true, calls.clone(), scheduled.clone()),
+    );
+    let (status, _, body) = send(&refused, "PUT", restart).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, "not prepared\n");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(!scheduled.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(status_of(refused).await, "ready");
+
+    // Prepared: the 202, the reset scheduled, notReady.
+    let accepted = router_with(
+        Arc::new(AllowAll),
+        counting_prepare(false, calls.clone(), scheduled.clone()),
+    );
+    let (status, headers, _) = send(&accepted, "PUT", restart).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(headers[header::LOCATION], "/v1/components/hpc/status");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(scheduled.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(status_of(accepted).await, "notReady");
 }
 
 /// The node status and boot id are documented on `/v1` (in the node form on
