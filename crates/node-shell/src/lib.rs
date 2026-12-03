@@ -18,6 +18,9 @@
 //!   with [`restart_route`] and the shape of its 202 in [`restart_response`],
 //!   the legacy restart-status stub, the factory-reset route), in the node
 //!   topology; [`capability_extensions`] documents the `/v1`-only ones.
+//! - [`restart_route_prepared`] — the restart for a node whose device work
+//!   before the reset can fail ([`RestartPrepare`]): a failure is the node's
+//!   response and the node stays up.
 //! - [`SovdListener`] — HTTPS from the HSM-held tls-identity leaf (else HTTP),
 //!   the mDNS advertisement on either transport, and serving until the
 //!   binary's shutdown [`Notify`](tokio::sync::Notify) fires, then a drain
@@ -92,6 +95,7 @@ pub use identity::{
     configured_identification, node_topology, prefixed_identification, read_ecu_id, sovd_state,
 };
 pub use router::{
-    auth_error_message, capability_extensions, restart_response, restart_route, sovd_router,
+    auth_error_message, capability_extensions, restart_response, restart_route,
+    restart_route_prepared, sovd_router, RestartPrepare,
 };
 pub use serve::{shutdown_on_signals, Advertisement, SovdListener};

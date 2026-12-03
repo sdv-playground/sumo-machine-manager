@@ -8,6 +8,20 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **A node restart whose prepare step can refuse it.** `node-shell` gains
+  `restart_route_prepared(tree, authz, prepare)` beside `restart_route`, for a node that must do
+  device work before its reset that can fail (e.g. bringing its boot copies in line) and must then
+  stay up. It authorizes as `restart_route` does (the same 403 on a denial, and `prepare` is not
+  called); then the node's `prepare` (a `RestartPrepare`) runs and may await. `Ok(message)`
+  answers the same 202 as `restart_route` with that message, `prepare` having scheduled the
+  teardown and the reset; `Err(response)` is answered unchanged, its status and body the node's
+  choice, nothing is reset and the node status stays `ready`. `restart_route` is now built on it
+  and answers exactly as before.
+
+  Host-facing: nothing changes for existing hosts. A host that wants the step passes
+  `|tree| node_shell::restart_route_prepared(tree, authz.clone(), prepare.clone())` as
+  `sovd_router`'s `restart` instead of `restart_route`.
+
 - **Builds again with rustls 0.23.48.** That release deprecates rustls's ring provider ("no support
   for post-quantum algorithms"), which `-D warnings` turned into a build failure on a fresh
   dependency resolve. The five call sites keep ring and allow the deprecation, with the reason
