@@ -300,6 +300,49 @@ pub fn restart_route_prepared(
     })
 }
 
+/// The restart's authorizer: `destructive` when the node serves HTTPS; while it
+/// serves plain HTTP, one that authorizes every restart request, token or none.
+///
+/// A node serves plain HTTP when it is not provisioned yet, or when it has just
+/// installed its keystore and switches to HTTPS only at its next start — which
+/// is this restart. No token can usefully travel over plain HTTP, and the agent
+/// that installed the keystore holds none the node accepts yet, so requiring one
+/// would keep the node on HTTP until it is power-cycled by hand. A restart
+/// installs or changes nothing by itself: it is what a power cycle does. On
+/// HTTPS the token is required as before. A node whose restart does device work
+/// that must stay behind authorization keeps that work out of its prepare step
+/// ([`restart_route_prepared`]) while it serves plain HTTP.
+pub fn restart_authorizer(
+    destructive: Arc<dyn sovd_api::Authorizer>,
+    plain_http: bool,
+) -> Arc<dyn sovd_api::Authorizer> {
+    if plain_http {
+        tracing::info!(
+            "serving plain HTTP: the node restart needs no token until the switch to HTTPS"
+        );
+        Arc::new(OpenRestart)
+    } else {
+        destructive
+    }
+}
+
+/// Authorizes every restart request, token or none: the restart's authorizer
+/// while the node serves plain HTTP (see [`restart_authorizer`]).
+struct OpenRestart;
+
+#[async_trait::async_trait]
+impl sovd_api::Authorizer for OpenRestart {
+    async fn authorize(
+        &self,
+        _req: &sovd_api::AccessRequest<'_>,
+    ) -> Result<sovd_api::ClientContext, sovd_api::AuthError> {
+        Ok(sovd_api::ClientContext {
+            subject: "plain-http".to_string(),
+            scopes: Vec::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod restart_tests {
     #[cfg(feature = "legacy-tree")]

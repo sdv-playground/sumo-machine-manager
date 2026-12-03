@@ -8,6 +8,21 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **The restart's authorizer, open while the node serves plain HTTP.** `node-shell` gains
+  `restart_authorizer(destructive, plain_http)`: on HTTPS it returns `destructive` itself; while
+  the node serves plain HTTP it returns one that authorizes every restart request, token or none
+  (client subject `plain-http`, no scopes), and logs that once. Plain HTTP means the node is not
+  provisioned yet, or has just installed its keystore and switches to HTTPS only at its next
+  start, which is this restart; no token can usefully travel over plain HTTP, and the agent that
+  installed the keystore holds none the node accepts yet. A restart installs or changes nothing by
+  itself. A node whose restart does device work that must stay behind authorization keeps that
+  work out of its prepare step while it serves plain HTTP. `async-trait` is now an unconditional
+  dependency of `node-shell`, so the function also exists without `factory-reset`.
+
+  Host-facing: nothing changes for existing hosts. A host that carries its own copy of this rule
+  passes `node_shell::restart_authorizer(authz, !listener.is_tls())` to `restart_route` /
+  `restart_route_prepared` instead.
+
 - **A node restart whose prepare step can refuse it.** `node-shell` gains
   `restart_route_prepared(tree, authz, prepare)` beside `restart_route`, for a node that must do
   device work before its reset that can fail (e.g. bringing its boot copies in line) and must then

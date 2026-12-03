@@ -1012,3 +1012,75 @@ async fn without_the_legacy_tree_its_base_is_an_unknown_path() {
         }
     }
 }
+
+/// On HTTPS the restart's authorizer is the node's own: a denying one still
+/// denies, and the reset does not run.
+#[tokio::test]
+async fn on_https_the_restart_keeps_the_nodes_authorizer() {
+    let deny: Arc<dyn sovd_api::Authorizer> = Arc::new(RecordingDeny(Mutex::new(None)));
+    let authz = node_shell::restart_authorizer(deny.clone(), false);
+    assert!(Arc::ptr_eq(&authz, &deny));
+
+    let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reset: Arc<dyn Fn() -> &'static str + Send + Sync> = {
+        let resets = resets.clone();
+        Arc::new(move || {
+            resets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "ECU restart initiated"
+        })
+    };
+    let state = sovd_state(HashMap::new(), None).unwrap();
+    let router = sovd_router(
+        &state,
+        axum::Router::new(),
+        BOOT_ID,
+        no_factory_reset(),
+        move |tree| node_shell::restart_route(tree, authz.clone(), reset.clone()),
+    );
+    let (status, _, body) = send(&router, "PUT", "/v1/status/restart").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "restart denied: test: denied\n");
+    assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// On plain HTTP the restart needs no token: a PUT without an Authorization
+/// header is accepted and the prepare step runs once, even though the node's
+/// own authorizer denies.
+#[tokio::test]
+async fn on_plain_http_the_restart_needs_no_token() {
+    let authz = node_shell::restart_authorizer(Arc::new(RecordingDeny(Mutex::new(None))), true);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let scheduled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prepare = counting_prepare(false, calls.clone(), scheduled.clone());
+    let state = sovd_state(HashMap::new(), None).unwrap();
+    let router = sovd_router(
+        &state,
+        axum::Router::new(),
+        BOOT_ID,
+        no_factory_reset(),
+        move |tree| node_shell::restart_route_prepared(tree, authz.clone(), prepare.clone()),
+    );
+    let (status, headers, _) = send(&router, "PUT", "/v1/status/restart").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(headers[header::LOCATION], "/v1/status");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(scheduled.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// The open authorizer's client: subject `plain-http`, no scopes.
+#[tokio::test]
+async fn the_plain_http_restart_client_is_plain_http_without_scopes() {
+    let authz = node_shell::restart_authorizer(Arc::new(RecordingDeny(Mutex::new(None))), true);
+    let req = sovd_api::AccessRequest {
+        bearer: None,
+        method: &axum::http::Method::PUT,
+        path: "/v1/status/restart",
+        component: None,
+        capability: sovd_api::Capability::ResetExecute,
+    };
+    let Ok(client) = authz.authorize(&req).await else {
+        panic!("the plain-HTTP restart was denied");
+    };
+    assert_eq!(client.subject, "plain-http");
+    assert!(client.scopes.is_empty());
+}
