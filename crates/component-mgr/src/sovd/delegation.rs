@@ -125,12 +125,14 @@ pub fn verify_delegate_chain(
 
     // 3. Build the verifier with the ring provider explicitly — we do not depend
     //    on a process-wide default CryptoProvider having been installed.
-    let verifier = WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
-    )
-    .build()
-    .map_err(|e| DelegationError::ChainNotTrusted(e.to_string()))?;
+    // rustls 0.23.48 deprecates the ring provider ("no support for post-quantum
+    // algorithms"). ring stays: the alternative, aws-lc-rs, needs aws-lc-sys
+    // (C/asm), which does not build for every target this workspace serves.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(provider))
+        .build()
+        .map_err(|e| DelegationError::ChainNotTrusted(e.to_string()))?;
 
     // 4. Parse the (as-yet UNtrusted) leaf to read its own not_before. We do not act
     //    on this value until the signature verifies at step 5 — a forged cert's
