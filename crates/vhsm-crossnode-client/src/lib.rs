@@ -39,6 +39,10 @@ pub fn client_config(
     identity_root_pem: &[u8],
 ) -> Result<ClientConfig, BoxError> {
     // Idempotent — the first caller installs the ring provider, the rest no-op.
+    // rustls 0.23.48 deprecates the ring provider ("no support for post-quantum
+    // algorithms"). ring stays: the alternative, aws-lc-rs, needs aws-lc-sys
+    // (C/asm), which does not build for every target this workspace serves.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let server_roots = hsm_rustls::roots_from_pem(identity_root_pem)?;

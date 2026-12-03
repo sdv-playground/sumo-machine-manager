@@ -165,6 +165,10 @@ pub fn server_config_no_client_auth(
     sign_fn: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static,
 ) -> ServerConfig {
     // Idempotent — first caller installs the ring provider, the rest no-op.
+    // rustls 0.23.48 deprecates the ring provider ("no support for post-quantum
+    // algorithms"). ring stays: the alternative, aws-lc-rs, needs aws-lc-sys
+    // (C/asm), which does not build for every target this workspace serves.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certified = hsm_certified_key(vec![CertificateDer::from(leaf_der)], sign_fn);
     ServerConfig::builder()
@@ -288,6 +292,10 @@ mod tests {
     /// pre-hash).
     #[test]
     fn hsm_backed_client_completes_mtls_handshake() {
+        // rustls 0.23.48 deprecates the ring provider ("no support for post-quantum
+        // algorithms"). ring stays: the alternative, aws-lc-rs, needs aws-lc-sys
+        // (C/asm), which does not build for every target this workspace serves.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let (ca_key, ca_name) = test_ca();
