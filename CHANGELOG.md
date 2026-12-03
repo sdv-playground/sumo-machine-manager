@@ -8,6 +8,14 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **Builds again with rustls 0.23.48.** That release deprecates rustls's ring provider ("no support
+  for post-quantum algorithms"), which `-D warnings` turned into a build failure on a fresh
+  dependency resolve. The five call sites keep ring and allow the deprecation, with the reason
+  beside each: the alternative, aws-lc-rs, needs aws-lc-sys (C/asm), which does not build for every
+  target this workspace serves. No behaviour change.
+
+  Host-facing: nothing.
+
 - **The node verdict settles the members' updates; the `/v1` node rollback covers staged
   members.** The node commit and rollback (`x-update-commit` / `x-update-rollback` and their
   aliases, both trees) hand the verdict to each acted-on member's update that waits for one

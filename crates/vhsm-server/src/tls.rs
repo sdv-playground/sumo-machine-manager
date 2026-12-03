@@ -42,6 +42,10 @@ pub fn server_config(
     client_roots: RootCertStore,
 ) -> Result<ServerConfig, BoxError> {
     // Idempotent — first caller installs the ring provider, the rest no-op.
+    // rustls 0.23.48 deprecates the ring provider ("no support for post-quantum
+    // algorithms"). ring stays: the alternative, aws-lc-rs, needs aws-lc-sys
+    // (C/asm), which does not build for every target this workspace serves.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // ECDSA-P256/SHA-256 DER over the message — rustls hands the signer the
