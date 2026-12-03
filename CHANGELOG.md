@@ -21,6 +21,7 @@ what a consumer has to touch when it moves its pin.
   Host-facing: nothing changes for existing hosts. A host that wants the step passes
   `|tree| node_shell::restart_route_prepared(tree, authz.clone(), prepare.clone())` as
   `sovd_router`'s `restart` instead of `restart_route`.
+
 - **Builds again with rustls 0.23.48.** That release deprecates rustls's ring provider ("no support
   for post-quantum algorithms"), which `-D warnings` turned into a build failure on a fresh
   dependency resolve. The five call sites keep ring and allow the deprecation, with the reason
