@@ -477,11 +477,12 @@ fn verdict_scope_forwards_node_from_engine() {
     assert_eq!(diag.verdict_scope(), sovd_core::VerdictScope::Node);
 }
 
-/// A local-reset engine answers `Update`, and so does the wrapper.
+/// A local-reset engine answers `Node` too (every component is settled by the
+/// node operation), and so does the wrapper.
 #[test]
-fn verdict_scope_forwards_update_from_engine() {
+fn verdict_scope_forwards_node_from_local_reset_engine() {
     let diag = InstallRouterDiag::new(bare_router(), engine_backend());
-    assert_eq!(diag.verdict_scope(), sovd_core::VerdictScope::Update);
+    assert_eq!(diag.verdict_scope(), sovd_core::VerdictScope::Node);
 }
 
 /// Engine whose restart hooks both differ from the trait defaults (`true`,

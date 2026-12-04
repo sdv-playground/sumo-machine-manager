@@ -173,8 +173,10 @@ The node `x-update-commit` / `x-update-rollback` operations are the same operati
 rules, optional `nonce` body); `x-update-verdict` is their alias with the verdict carried in
 the body, retired together with the x-ota names. `x-update-state` is `x-ota-update-state`
 plus `node_boot_id`. The per-update `…/updates/{update_id}/x-update-commit` /
-`x-update-rollback` verbs are SOVDd's and are for single-component executors and component
-resets; node transactions take these operations.
+`x-update-rollback` verbs are SOVDd's. Every component of this backend reports verdict scope
+`node` — a verdict settles the node's whole open transaction; the scope is a property of the
+update model, not of how a component's bank is selected — so on `/v1` SOVDd refuses those
+verbs (409 naming these operations) and node transactions take these operations.
 The node operation settles each member it acts on through the update that waits for that
 member's verdict, if one does (SOVDd's `AppState::deliver_verdict`; `node_verdict_router`
 takes the server's `AppState` for it): the update's execute task runs the commit or rollback,

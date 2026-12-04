@@ -2061,7 +2061,7 @@ async fn verdict_skips_a_component_the_boot_vector_says_is_not_in_trial() {
     );
 }
 
-// --- verdict scope: node-reset members settle by the node operation (/v1) ---
+// --- verdict scope: every component settles by the node operation (/v1) ---
 
 /// vm1 (local reset) + vm2 (node reset, `NodeResetActivator`) served through
 /// the SOVDd router on both trees.
@@ -2256,7 +2256,7 @@ async fn host_restart_is_not_supported_while_a_vm_service_guest_restarts() {
 #[tokio::test]
 async fn v1_update_status_reports_verdict_scope() {
     let (router, _keys) = make_verdict_scope_router();
-    for (component, scope) in [("vm1", "update"), ("vm2", "node")] {
+    for component in ["vm1", "vm2"] {
         let update_id = register_update(&router, component).await;
         let (status, body) = get(
             &router,
@@ -2264,7 +2264,7 @@ async fn v1_update_status_reports_verdict_scope() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["x-update"]["verdict_scope"], scope, "{body}");
+        assert_eq!(body["x-update"]["verdict_scope"], "node", "{body}");
 
         // The legacy tree keeps its body as it was.
         let (_, legacy) = get(
@@ -2283,11 +2283,11 @@ async fn v1_update_status_reports_verdict_scope() {
 #[tokio::test]
 async fn v1_component_capabilities_report_verdict_scope() {
     let (router, _keys) = make_verdict_scope_router();
-    for (component, scope) in [("vm1", "update"), ("vm2", "node")] {
+    for component in ["vm1", "vm2"] {
         let (status, body) = get(&router, &format!("/v1/components/{component}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
-            body["capabilities"]["x-update"]["verdict_scope"], scope,
+            body["capabilities"]["x-update"]["verdict_scope"], "node",
             "{body}"
         );
         // Every /v1 execute is orchestrated: no control mode to advertise.
@@ -2386,31 +2386,44 @@ fn fresh_nv() -> Arc<Mutex<NvStore<MemBlockDevice>>> {
     Arc::new(Mutex::new(nv))
 }
 
+/// The scope is a property of the update model, not of the bank: node for
+/// every reset kind, on the shared boot vector or not.
 #[test]
-fn verdict_scope_is_node_for_a_component_on_the_shared_boot_vector() {
+fn verdict_scope_is_node_for_every_component() {
     let keys = generate_test_keys();
     let manifests: Arc<dyn ManifestProvider> =
         Arc::new(SuitProvider::new(keys.trust_anchor.clone()));
     let node_reset = || Some(Arc::new(NodeResetActivator) as Arc<dyn machine_mgr::BankActivator>);
-    for (activator, selector, scope) in [
-        (None, Some(empty_selector()), sovd_core::VerdictScope::Node),
-        (None, None, sovd_core::VerdictScope::Update),
-        (
-            node_reset(),
-            Some(empty_selector()),
-            sovd_core::VerdictScope::Node,
-        ),
-        (node_reset(), None, sovd_core::VerdictScope::Node),
+    for (activator, selector) in [
+        (None, Some(empty_selector())),
+        (None, None),
+        (node_reset(), Some(empty_selector())),
+        (node_reset(), None),
     ] {
         let local = activator.is_none();
         let on_vector = selector.is_some();
         let backend = vm1_backend_on(fresh_nv(), manifests.clone(), activator, selector);
         assert_eq!(
             backend.verdict_scope(),
-            scope,
+            sovd_core::VerdictScope::Node,
             "local reset: {local}, on the vector: {on_vector}"
         );
     }
+}
+
+/// A component with a local reset and no boot selector reports `node`.
+#[test]
+fn verdict_scope_is_node_for_a_local_reset_component_off_the_vector() {
+    let keys = generate_test_keys();
+    let manifests: Arc<dyn ManifestProvider> =
+        Arc::new(SuitProvider::new(keys.trust_anchor.clone()));
+    let backend = vm1_backend_on(fresh_nv(), manifests, None, None);
+    assert_eq!(
+        backend.reset_kind(),
+        machine_mgr::ResetKind::Local,
+        "precondition: local reset"
+    );
+    assert_eq!(backend.verdict_scope(), sovd_core::VerdictScope::Node);
 }
 
 /// vm1 (local reset) attached to the shared boot vector, served through the

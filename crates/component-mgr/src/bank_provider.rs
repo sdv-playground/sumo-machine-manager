@@ -1150,8 +1150,8 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // commit or rollback settles every component in trial on the vector,
         // not this one alone. A component on the shared vector is therefore
         // settled only by the node operation, which applies one verdict to
-        // all of them (`on_shared_boot_vector` makes its verdict scope
-        // `Node`, so a per-update verdict is refused on `/v1`).
+        // all of them (every component's verdict scope is `Node`, so a
+        // per-update verdict is refused on `/v1`).
         if let Some(sel) = &self.selector {
             let images = self.sealed_images(bank);
             let mut g = sel.write().expect("selector poisoned");
@@ -1355,10 +1355,6 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             .as_ref()
             .map(|a| a.reset_kind())
             .unwrap_or(ResetKind::Local)
-    }
-
-    fn on_shared_boot_vector(&self) -> bool {
-        self.selector.is_some()
     }
 
     fn banks(&self) -> Option<ComponentBanks> {
