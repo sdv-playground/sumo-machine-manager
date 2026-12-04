@@ -8,6 +8,19 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **Every component is settled by the node operation.** A verdict settles the node's whole open
+  transaction, so commit and rollback are node operations, never per-update ones: `verdict_scope`
+  is now `node` for every component. It was derived (`node` only for a component that needs an ECU
+  reset or sits on the shared boot vector, else `update`), which made the scope depend on how a
+  component's bank is selected rather than on the update model. `/v1` now refuses a per-update
+  `x-update-commit` / `x-update-rollback` (and `x-ota-force-rollback`) on a local-reset component
+  off the vector too, with the error naming the node operations, and reports
+  `verdict_scope: "node"` in its capabilities and update status. `/vehicle/v1` is unchanged.
+
+  Host-facing: `BankProvider::on_shared_boot_vector()` is removed (nothing reads it any more); a
+  provider that overrides it drops the override. A `/v1` client that settled a local-reset
+  component per update sends the node operation instead.
+
 - **The restart's authorizer, open while the node serves plain HTTP.** `node-shell` gains
   `restart_authorizer(destructive, plain_http)`: on HTTPS it returns `destructive` itself; while
   the node serves plain HTTP it returns one that authorizes every restart request, token or none

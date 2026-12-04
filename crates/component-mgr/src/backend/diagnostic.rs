@@ -23,19 +23,13 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         }
     }
 
-    /// The node operation is the only settle path of a component whose bank
-    /// provider requires an ECU reset (the node restart activates it together
-    /// with its peers) or sits on the node's shared boot vector (the vector's
-    /// commit and rollback act on the whole vector, so they settle every
-    /// component in trial on it at once): per-update verdicts are refused on it.
+    /// Every component is settled by the node operation: a verdict settles the
+    /// node's whole open transaction, so commit and rollback are node
+    /// operations, never per-update ones, and per-update verdicts are refused
+    /// on it. The scope is a property of the update model, not of how this
+    /// component's bank is selected or activated.
     fn verdict_scope(&self) -> sovd_core::VerdictScope {
-        if self.reset_kind() == machine_mgr::ResetKind::RequiresEcuReset
-            || self.bank_provider.on_shared_boot_vector()
-        {
-            sovd_core::VerdictScope::Node
-        } else {
-            sovd_core::VerdictScope::Update
-        }
+        sovd_core::VerdictScope::Node
     }
 
     // --- Data ---
