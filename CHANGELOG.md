@@ -8,6 +8,10 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **SOVDd v0.1.22: the update status states what the staged update owes.** While an update staged
+  in place waits for its verdict, `/updates/{id}/status` reports `x-ota-reset-kind: none` and
+  `x-update.reset_kind: none`; it reported the value read when the update was registered. Every
+  other update reports what it reported before. Host-facing: move the SOVDd pins to `v0.1.22`.
 - **A rename runs in place.** An update whose manifest declares exactly the parts the active bank
   holds (same names and digests, same security version) under a new identity is staged beside the
   bank's installed manifest in the same bank, signed over the same inventory at the same gen:
