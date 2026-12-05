@@ -445,9 +445,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             let mut ft = self.flash_transfer.lock().unwrap();
             if let Some(ref mut t) = *ft {
                 t.streamed_files = kept.into_iter().map(|(_, f)| f).collect();
-                if all_present {
-                    t.state = FlashState::AwaitingActivation;
-                }
+                // The manifest upload settled the transfer for an update owing
+                // none; this one owes the parts still absent, as any other.
+                t.state = if all_present {
+                    FlashState::AwaitingActivation
+                } else {
+                    FlashState::Transferring
+                };
             }
         }
         tracing::info!(target = ?target, "update does not run in place — target bank settled");
@@ -981,13 +985,15 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             //
             // The kept parts are the transfer's inventory from the start; when
             // they are every part, the bank is content-complete already and is
-            // sealed here, exactly as the final payload upload would.
+            // sealed here, exactly as the final payload upload would. An update
+            // that may run in place owes no transfer either; should a payload
+            // follow after all, `settle_deferred_target` takes the settle back.
             {
                 let mut ft = self.flash_transfer.lock().unwrap();
                 if let Some(ref mut t) = *ft {
                     t.package_id = id.clone();
                     t.streamed_files = kept.into_iter().map(|(_, f)| f).collect();
-                    if payload_parts == 0 || all_present {
+                    if payload_parts == 0 || all_present || in_place {
                         t.state = FlashState::AwaitingActivation;
                     }
                 }

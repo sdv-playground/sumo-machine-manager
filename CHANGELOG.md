@@ -37,6 +37,15 @@ what a consumer has to touch when it moves its pin.
 
   Host-facing: nothing to change.
 
+- **An update that runs in place passes prepare.** Its manifest upload left the flash transfer
+  unsettled, waiting for payloads a rename never sends, so the `/updates` prepare step timed out
+  after 30 s and execute was never reached. The manifest upload now settles the transfer for such
+  an update, as for any manifest that owes nothing. Should a payload follow after all, the transfer
+  reports its parts owed from that payload on until the last one arrives, exactly as an ordinary
+  update does. Every other update reports the states it reported before.
+
+  Host-facing: nothing to change.
+
 - **No token is accepted over plain HTTP while the node awaits HTTPS.** `node-shell` gains
   `SovdListener::awaits_https()` (plain HTTP although `sovd_tls` is on: the tls-identity leaf is
   not provisioned yet, or was just installed and HTTPS starts with the node's next start) and
