@@ -1474,3 +1474,59 @@ async fn one_node_verdict_commits_a_partition_rename_and_a_banked_install() {
 async fn one_node_verdict_rolls_back_a_partition_rename_and_a_banked_install() {
     partition_mixed_campaign("host-mixed-rollback", false).await;
 }
+
+/// `x-ota-update-mode` of `b`.
+async fn update_mode(b: &ComponentBackend<MemBlockDevice>) -> serde_json::Value {
+    DiagnosticBackend::read_data(b, &[UPDATE_MODE_PARAM_ID.to_string()])
+        .await
+        .unwrap()
+        .remove(0)
+        .value
+}
+
+/// The update mode states whether a rename runs in place: true for a
+/// two-bank directory component with a signer and for the partition-backed
+/// host, false for a single-bank one.
+#[tokio::test]
+async fn update_mode_states_whether_a_rename_runs_in_place() {
+    let node = Node::with_host("update-mode");
+    assert_eq!(
+        update_mode(&node.backend(slots::VM1, "vm1", SECVER, "1.0")).await,
+        serde_json::json!({
+            "update_mode": "banked",
+            "supports_rollback": true,
+            "dual_bank": true,
+            "reset_kind": "local",
+            "rename_in_place": true,
+        })
+    );
+    assert_eq!(
+        update_mode(&node.host("1.0")).await["rename_in_place"],
+        serde_json::json!(true)
+    );
+
+    let single = IvdBankProvider::new(
+        node.nv.clone(),
+        slots::VM1,
+        true,
+        Some(node.images()),
+        "vm1".into(),
+        Some(node.hsm.clone()),
+        None,
+        None,
+    )
+    .with_hsm_crypto(node.crypto.clone());
+    let single = node.backend_with(
+        slots::VM1,
+        "vm1",
+        Canned {
+            secver: SECVER,
+            release: "1.0",
+        },
+        Arc::new(single),
+    );
+    assert_eq!(
+        update_mode(&single).await["rename_in_place"],
+        serde_json::json!(false)
+    );
+}

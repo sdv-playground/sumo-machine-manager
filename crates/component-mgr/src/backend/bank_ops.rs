@@ -140,6 +140,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// write-through, irreversible — the HSM keystore), plus the flash-cap
     /// fields an offboard twin keys its composition guard on. Stable config —
     /// no NV / manifest dependency, so it serves even pre-flash.
+    /// `rename_in_place` is true when an update that changes only the
+    /// identity of what the active bank holds is staged in place and owes no
+    /// restart; an orchestrator sends such an update only to a component that
+    /// states true.
     pub(super) fn update_mode_json(&self) -> serde_json::Value {
         let update_mode = if self.config.single_bank {
             "singleshot"
@@ -151,6 +155,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             "supports_rollback": self.config.supports_rollback,
             "dual_bank": !self.config.single_bank,
             "reset_kind": self.reset_kind(),
+            "rename_in_place": self.bank_provider.supports_in_place(),
         })
     }
 

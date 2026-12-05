@@ -22,7 +22,9 @@ what a consumer has to touch when it moves its pin.
   `commit_staged`, `discard_staged`, `finish_interrupted_commit`,
   `read_staged_manifest_unverified`, `is_ivd_record_file`). The launch gate reads a bank whose
   commit was cut between its two renames with the staged signature, so every interrupted state
-  verifies with the same pins.
+  verifies with the same pins. `x-ota-update-mode` gains `rename_in_place` (after its four
+  members, which are unchanged): true when such an update is staged in place and owes no restart;
+  an orchestrator sends one only to a component that states true.
 
   Host-facing: nothing to change. An out-of-tree `BankProvider` keeps the defaults and never
   runs an update in place.
