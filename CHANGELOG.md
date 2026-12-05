@@ -22,10 +22,20 @@ what a consumer has to touch when it moves its pin.
   `commit_staged`, `discard_staged`, `finish_interrupted_commit`,
   `read_staged_manifest_unverified`, `is_ivd_record_file`). The launch gate reads a bank whose
   commit was cut between its two renames with the staged signature, so every interrupted state
-  verifies with the same pins.
+  verifies with the same pins. `x-ota-update-mode` gains `rename_in_place` (after its four
+  members, which are unchanged): true when such an update is staged in place and owes no restart;
+  an orchestrator sends one only to a component that states true.
 
   Host-facing: nothing to change. An out-of-tree `BankProvider` keeps the defaults and never
   runs an update in place.
+
+- **A partition-backed component runs a rename in place too.** `PartitionBankProvider` hands the
+  five in-place methods to its inner provider: the staged pair sits beside the live one in the
+  active bank's metadata dir, over the live inventory; no partition is read or written, and the
+  other bank's metadata dir, NV and the boot selector are not touched. A payload sent after all
+  streams onto the other bank's partitions as before.
+
+  Host-facing: nothing to change.
 
 - **No token is accepted over plain HTTP while the node awaits HTTPS.** `node-shell` gains
   `SovdListener::awaits_https()` (plain HTTP although `sovd_tls` is on: the tls-identity leaf is

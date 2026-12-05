@@ -680,14 +680,15 @@ async fn one_node_verdict_rolls_back_a_rename_and_a_banked_install() {
     mixed_campaign("mixed-rollback", false).await;
 }
 
-/// vm1's IVD provider, with in-place staging as `supports` says and
-/// `stage_in_place` left at its `Unsupported` default — a provider that does
-/// not offer it (`supports == false`), or one that turns it down.
-struct NoInPlace {
-    inner: IvdBankProvider<MemBlockDevice>,
+/// A provider (vm1's IVD one, the host's partition one), with in-place
+/// staging as `supports` says and `stage_in_place` left at its `Unsupported`
+/// default — a provider that does not offer it (`supports == false`), or one
+/// that turns it down.
+struct NoInPlace<P> {
+    inner: P,
     supports: bool,
 }
-impl BankProvider for NoInPlace {
+impl<P: BankProvider> BankProvider for NoInPlace<P> {
     fn active_bank(&self) -> Bank {
         self.inner.active_bank()
     }
@@ -944,4 +945,588 @@ async fn a_single_bank_provider_does_not_stage_in_place() {
     ));
     assert!(provider.staged_in_place().unwrap().is_none());
     assert!(!staged_files_exist(&node));
+}
+
+// ---------------------------------------------------------------------------
+// A partition-backed component: the staged pair sits in the active bank's
+// metadata dir; no partition is read or written.
+// ---------------------------------------------------------------------------
+
+/// What the host's active bank holds, one raw partition per part.
+const HOST_PARTS: &[(&str, &[u8])] = &[
+    ("application.img", b"host application image"),
+    ("ifs", b"host ifs image"),
+];
+/// The host's NV generation for its active bank.
+const HOST_GEN: u64 = 2;
+
+impl Node {
+    /// A node (see [`Node::new`]) that also runs a partition-backed `host`,
+    /// committed on bank A at [`HOST_GEN`] with [`HOST_PARTS`] on its
+    /// partitions; bank B's partitions hold its previous release, each the
+    /// size of the current one (a partition-exact image). Both banks are
+    /// sealed by the partition provider itself, so the live inventory is the
+    /// one a real install signs.
+    fn with_host(tag: &str) -> Self {
+        let node = Self::new(tag);
+        {
+            let mut nv = node.nv.lock().unwrap();
+            for (bank, gen) in [(Bank::A, HOST_GEN), (Bank::B, HOST_GEN - 1)] {
+                let mut meta = NvFwMeta {
+                    fw_secver: SECVER,
+                    min_security_ver: SECVER,
+                    gen,
+                    ..Default::default()
+                };
+                nv.write_fw_meta(slots::OS, bank, &mut meta).unwrap();
+            }
+        }
+        std::fs::create_dir_all(node.images().join("dev")).unwrap();
+        let names: Vec<String> = HOST_PARTS.iter().map(|(n, _)| (*n).into()).collect();
+        let provider = node.host_provider();
+        for (bank, gen, release) in [(Bank::A, HOST_GEN, "1.0"), (Bank::B, HOST_GEN - 1, "0.9")] {
+            for (name, content) in HOST_PARTS {
+                let bytes = match bank {
+                    Bank::A => content.to_vec(),
+                    // Partition-exact: the previous image has the size of
+                    // the current one (hash-to-EOF is the image digest).
+                    Bank::B => content.iter().map(|b| !b).collect(),
+                };
+                std::fs::write(node.device(name, bank), bytes).unwrap();
+            }
+            let identity = FirmwareIdentity {
+                release_version: Some(release.into()),
+                ..Default::default()
+            };
+            provider.seal(bank, identity, gen, &names).unwrap();
+        }
+        {
+            let mut g = node.selector.write().unwrap();
+            g.stage("host", Bank::A, BTreeMap::new());
+            assert!(g.seal(None).unwrap());
+            g.commit().unwrap();
+        }
+        node
+    }
+
+    /// `name`'s raw partition for `bank` (a file stands in for the device).
+    fn device(&self, name: &str, bank: Bank) -> PathBuf {
+        self.images().join("dev").join(format!(
+            "{name}-{}",
+            crate::bank_provider::bank_dir_name(bank)
+        ))
+    }
+
+    /// Every host partition, by name and bank, with its bytes.
+    fn partitions(&self) -> BTreeMap<String, Vec<u8>> {
+        snapshot(&self.images().join("dev"))
+    }
+
+    /// The host's metadata dir for `bank`.
+    fn host_metadata(&self, bank: Bank) -> PathBuf {
+        self.images()
+            .join("host")
+            .join(crate::bank_provider::bank_dir_name(bank))
+    }
+
+    /// The partition provider the factory wires for the host: an IVD
+    /// provider for the bookkeeping, on the boot vector, and the part map.
+    fn host_provider(
+        &self,
+    ) -> crate::partition_bank_provider::PartitionBankProvider<MemBlockDevice> {
+        let parts = HOST_PARTS
+            .iter()
+            .map(|(name, _)| crate::partition_bank_provider::PartitionPart {
+                file: (*name).into(),
+                partition_a: self.device(name, Bank::A).to_string_lossy().into(),
+                partition_b: self.device(name, Bank::B).to_string_lossy().into(),
+                record: None,
+            })
+            .collect();
+        crate::partition_bank_provider::PartitionBankProvider::new(
+            self.provider(slots::OS, "host"),
+            parts,
+            Some(self.hsm.clone()),
+            Some(self.crypto.clone()),
+        )
+    }
+
+    /// A backend for the host over its partition provider, releasing `release`.
+    fn host(&self, release: &'static str) -> Arc<ComponentBackend<MemBlockDevice>> {
+        self.backend_with(
+            slots::OS,
+            "host",
+            Canned {
+                secver: SECVER,
+                release,
+            },
+            Arc::new(self.host_provider()),
+        )
+    }
+
+    /// The host's live manifest on bank A, signature verified.
+    fn host_live(&self) -> hsm::ivd::IvdManifest {
+        hsm::ivd::read_manifest_verified(self.crypto.as_ref(), &self.host_metadata(Bank::A))
+            .expect("host live manifest verifies")
+    }
+}
+
+/// Push a rename of the host (its parts as they are, released as `2.0`)
+/// and finalize it.
+async fn rename_host(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
+    let host = node.host("2.0");
+    push_manifest(&host, "u-rename", manifest_for("host", HOST_PARTS)).await;
+    DiagnosticBackend::finalize_flash(&*host)
+        .await
+        .expect("a rename finalizes in place");
+    host
+}
+
+/// The partition provider's live inventory is what the manifest's parts map
+/// to — names and digests — so the rename is staged in the active bank's
+/// metadata dir, served, and on trial owing no restart. No partition, nor
+/// the other metadata dir, NV or the boot vector moved.
+#[tokio::test]
+async fn a_partition_rename_is_staged_in_place_and_on_trial_without_a_restart() {
+    let node = Node::with_host("host-staged");
+    let partitions_before = node.partitions();
+    let other_before = snapshot(&node.host_metadata(Bank::B));
+    let active_before = snapshot(&node.host_metadata(Bank::A));
+    let nv_before = node.nv_bytes();
+    let selector_before = node.selector_state();
+
+    let host = rename_host(&node).await;
+
+    assert_eq!(
+        served(&host).as_deref(),
+        Some("2.0"),
+        "the staged name is served"
+    );
+    let installed = host.bank_provider.read_installed(Bank::A).unwrap();
+    assert_eq!(installed.identity.release_version.as_deref(), Some("2.0"));
+    let inventory: Vec<(String, [u8; 32])> = installed
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), f.sha256))
+        .collect();
+    let declared: Vec<(String, [u8; 32])> = HOST_PARTS
+        .iter()
+        .map(|(n, c)| ((*n).to_string(), Sha256::digest(c).into()))
+        .collect();
+    assert_eq!(
+        inventory, declared,
+        "the staged pair covers the live inventory"
+    );
+    assert!(host.bank_provider.staged_in_place().unwrap().is_some());
+
+    assert_eq!(node.partitions(), partitions_before, "no partition written");
+    assert_eq!(
+        snapshot(&node.host_metadata(Bank::B)),
+        other_before,
+        "other metadata dir untouched"
+    );
+    assert!(
+        !node.images().join("host/staging-bank_b.cbor").exists(),
+        "no staging record written"
+    );
+    let mut active_after = snapshot(&node.host_metadata(Bank::A));
+    assert!(active_after
+        .remove(hsm::ivd::IVD_STAGED_MANIFEST_FILE)
+        .is_some());
+    assert!(active_after
+        .remove(hsm::ivd::IVD_STAGED_SIGNATURE_FILE)
+        .is_some());
+    assert_eq!(active_after, active_before, "live pair untouched");
+    assert_eq!(node.nv_bytes(), nv_before, "NV untouched");
+    assert_eq!(
+        node.selector_state(),
+        selector_before,
+        "boot vector untouched"
+    );
+
+    let banks = host.bank_provider.banks().unwrap();
+    assert!(
+        banks.in_trial && !banks.pending_reset,
+        "on trial, no reset owed although the component resets the ECU"
+    );
+    assert_eq!(banks.active.images.len(), HOST_PARTS.len());
+    let state = DiagnosticBackend::get_activation_state(&*host)
+        .await
+        .unwrap();
+    assert_eq!(state.state, FlashState::Activated);
+    assert_eq!(
+        format!("{:?}", state.reset_kind),
+        format!(
+            "{:?}",
+            machine_mgr::reset_kind_to_sovd(machine_mgr::ResetKind::None)
+        ),
+        "this update needs no reset"
+    );
+    let node_state = node.coord.node_update_state();
+    assert_eq!(node_state.phase, NodePhase::Trial);
+    assert!(node_state.reboot_owed.is_empty());
+}
+
+/// Commit: the staged manifest becomes the live one, at the same gen over
+/// the same inventory; no partition, nor the other metadata dir, NV or the
+/// boot vector moved.
+#[tokio::test]
+async fn a_partition_rename_commits() {
+    let node = Node::with_host("host-commit");
+    let partitions_before = node.partitions();
+    let other_before = snapshot(&node.host_metadata(Bank::B));
+    let live_before = node.host_live();
+    let nv_before = node.nv_bytes();
+    let selector_before = node.selector_state();
+    let host = rename_host(&node).await;
+
+    let adapter = crate::component_adapter::ComponentAdapter::new(host.clone());
+    adapter.preflight_commit().await.unwrap();
+    adapter
+        .commit_install(&machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+
+    assert_eq!(served(&host).as_deref(), Some("2.0"));
+    let live = node.host_live();
+    assert_eq!(live.identity.release_version.as_deref(), Some("2.0"));
+    assert_eq!(live.update_id.as_deref(), Some("u-rename"));
+    assert_eq!(live.gen, HOST_GEN);
+    let files = |m: &hsm::ivd::IvdManifest| -> Vec<(String, Vec<u8>, u64)> {
+        m.files
+            .iter()
+            .map(|f| (f.relative_path.clone(), f.sha256.clone(), f.size))
+            .collect()
+    };
+    assert_eq!(files(&live), files(&live_before), "same inventory");
+    assert!(host.bank_provider.staged_in_place().unwrap().is_none());
+    assert!(!host.bank_provider.banks().unwrap().in_trial);
+    assert_eq!(node.coord.node_update_state().phase, NodePhase::Idle);
+    assert_eq!(node.partitions(), partitions_before);
+    assert_eq!(snapshot(&node.host_metadata(Bank::B)), other_before);
+    assert_eq!(node.nv_bytes(), nv_before);
+    assert_eq!(node.selector_state(), selector_before);
+}
+
+/// Rollback: the staged pair goes; the metadata dirs, the partitions, NV and
+/// the boot vector are exactly what they were.
+#[tokio::test]
+async fn a_partition_rename_rolls_back() {
+    let node = Node::with_host("host-rollback");
+    let partitions_before = node.partitions();
+    let active_before = snapshot(&node.host_metadata(Bank::A));
+    let other_before = snapshot(&node.host_metadata(Bank::B));
+    let nv_before = node.nv_bytes();
+    let selector_before = node.selector_state();
+    let host = rename_host(&node).await;
+
+    crate::component_adapter::ComponentAdapter::new(host.clone())
+        .rollback_install(&machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+
+    assert_eq!(served(&host).as_deref(), Some("1.0"));
+    assert_eq!(snapshot(&node.host_metadata(Bank::A)), active_before);
+    assert_eq!(snapshot(&node.host_metadata(Bank::B)), other_before);
+    assert_eq!(node.partitions(), partitions_before);
+    assert!(!host.bank_provider.banks().unwrap().in_trial);
+    assert_eq!(node.coord.node_update_state().phase, NodePhase::Idle);
+    assert_eq!(node.nv_bytes(), nv_before);
+    assert_eq!(node.selector_state(), selector_before);
+}
+
+/// A process restart and a node restart both find the host still on trial,
+/// serving the staged name; the verdict after them commits it.
+#[tokio::test]
+async fn a_restart_keeps_the_partition_in_place_trial() {
+    let mut node = Node::with_host("host-restart");
+    drop(rename_host(&node).await);
+
+    for restart in ["process", "node"] {
+        if restart == "node" {
+            node.restart();
+        }
+        let host = node.host("2.0");
+        assert_eq!(served(&host).as_deref(), Some("2.0"), "{restart} restart");
+        let banks = host.bank_provider.banks().unwrap();
+        assert!(banks.in_trial && !banks.pending_reset, "{restart} restart");
+        let state = DiagnosticBackend::get_activation_state(&*host)
+            .await
+            .unwrap();
+        assert_eq!(state.state, FlashState::Activated, "{restart} restart");
+        assert_eq!(node.coord.node_update_state().phase, NodePhase::Trial);
+        assert!(DiagnosticBackend::start_flash(&*host).await.is_err());
+    }
+
+    let host = node.host("2.0");
+    DiagnosticBackend::commit_flash(&*host).await.unwrap();
+    assert_eq!(
+        node.host_live().identity.release_version.as_deref(),
+        Some("2.0")
+    );
+}
+
+/// The host installed into bank B the partition way: `contents` streamed
+/// onto B's partitions, B's metadata dir sealed over exactly them, NV armed
+/// on B; bank A's partitions and metadata as `active_before` / the fixture
+/// left them, and nothing staged in place.
+fn assert_host_installed_into_bank_b(
+    node: &Node,
+    host: &ComponentBackend<MemBlockDevice>,
+    contents: &[(&str, &[u8])],
+    active_before: &BTreeMap<String, Vec<u8>>,
+) {
+    for (name, content) in contents {
+        assert_eq!(
+            std::fs::read(node.device(name, Bank::B)).unwrap(),
+            *content,
+            "{name} streamed onto bank B's partition"
+        );
+        assert_eq!(
+            std::fs::read(node.device(name, Bank::A)).unwrap(),
+            HOST_PARTS.iter().find(|(n, _)| n == name).unwrap().1,
+            "{name}: bank A's partition untouched"
+        );
+    }
+    let sealed =
+        hsm::ivd::read_manifest_verified(node.crypto.as_ref(), &node.host_metadata(Bank::B))
+            .expect("bank B sealed");
+    let mut sealed: Vec<(String, Vec<u8>)> = sealed
+        .files
+        .into_iter()
+        .map(|f| (f.relative_path, f.sha256))
+        .collect();
+    sealed.sort();
+    let mut expected: Vec<(String, Vec<u8>)> = contents
+        .iter()
+        .map(|(n, c)| ((*n).to_string(), Sha256::digest(c).to_vec()))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        sealed, expected,
+        "bank B attests exactly what streamed onto it"
+    );
+    let s = crate::ota::status(&node.nv.lock().unwrap(), slots::OS).unwrap();
+    assert_eq!((s.active_bank, s.committed), (Bank::B, false));
+    assert_eq!(&snapshot(&node.host_metadata(Bank::A)), active_before);
+    assert!(host.bank_provider.staged_in_place().unwrap().is_none());
+}
+
+/// A payload sent after all: the update does not run in place. Bank B is
+/// settled before the payload streams onto its partition, and the update
+/// installs there as any partition install does.
+#[tokio::test]
+async fn a_payload_sent_after_all_installs_onto_the_other_partitions() {
+    let node = Node::with_host("host-payload-sent");
+    let active_before = snapshot(&node.host_metadata(Bank::A));
+    let host = node.host("2.0");
+    push_manifest(&host, "u-rename", manifest_for("host", HOST_PARTS)).await;
+    assert!(
+        snapshot(&node.host_metadata(Bank::B)).contains_key(hsm::ivd::IVD_MANIFEST_FILE),
+        "a candidate leaves bank B as it stands"
+    );
+    for (name, content) in HOST_PARTS {
+        DiagnosticBackend::receive_package_part(&*host, name, stream_of(content.to_vec()), None)
+            .await
+            .expect("the payload is taken");
+    }
+    DiagnosticBackend::finalize_flash(&*host).await.unwrap();
+    assert_host_installed_into_bank_b(&node, &host, HOST_PARTS, &active_before);
+}
+
+/// One part's digest differs from what the active bank holds: not a rename.
+/// The manifest upload settles bank B, and the update installs onto its
+/// partitions as before.
+#[tokio::test]
+async fn one_differing_partition_digest_takes_the_existing_path() {
+    let node = Node::with_host("host-digest");
+    let active_before = snapshot(&node.host_metadata(Bank::A));
+    let host = node.host("2.0");
+    let parts: &[(&str, &[u8])] = &[
+        ("application.img", b"HOST APPLICATION IMAGE"),
+        HOST_PARTS[1],
+    ];
+    push_manifest(&host, "u-new", manifest_for("host", parts)).await;
+    assert!(
+        !snapshot(&node.host_metadata(Bank::B)).contains_key(hsm::ivd::IVD_MANIFEST_FILE),
+        "the manifest upload settled bank B"
+    );
+    for (name, content) in parts {
+        DiagnosticBackend::receive_package_part(&*host, name, stream_of(content.to_vec()), None)
+            .await
+            .unwrap();
+    }
+    DiagnosticBackend::finalize_flash(&*host).await.unwrap();
+    assert_host_installed_into_bank_b(&node, &host, parts, &active_before);
+}
+
+/// The partition provider offering in-place staging and then turning it
+/// down: finalize settles bank B and takes the existing partition path,
+/// which cannot copy a part forward between raw partitions — so the
+/// payload-less push is refused, with nothing staged in place and no
+/// partition written.
+#[tokio::test]
+async fn a_partition_provider_turning_the_stage_down_falls_through_to_the_install() {
+    let node = Node::with_host("host-turned-down");
+    let partitions_before = node.partitions();
+    let provider = Arc::new(NoInPlace {
+        inner: node.host_provider(),
+        supports: true,
+    });
+    let host = node.backend_with(
+        slots::OS,
+        "host",
+        Canned {
+            secver: SECVER,
+            release: "2.0",
+        },
+        provider,
+    );
+    push_manifest(&host, "u-rename", manifest_for("host", HOST_PARTS)).await;
+    let err = DiagnosticBackend::finalize_flash(&*host)
+        .await
+        .expect_err("no source for the parts on raw partitions");
+    assert!(
+        matches!(err, BackendError::Internal(ref m) if m.contains("reconcile refused")),
+        "{err:?}"
+    );
+    assert!(
+        !snapshot(&node.host_metadata(Bank::B)).contains_key(hsm::ivd::IVD_MANIFEST_FILE),
+        "bank B was settled at finalize"
+    );
+    assert_eq!(node.partitions(), partitions_before);
+    assert!(!node
+        .host_metadata(Bank::A)
+        .join(hsm::ivd::IVD_STAGED_MANIFEST_FILE)
+        .exists());
+}
+
+/// A rename of the partition-backed host and a real install of vm2 in one
+/// campaign: the staged rename persists across vm2's restart and one node
+/// verdict settles both.
+async fn partition_mixed_campaign(tag: &str, commit: bool) {
+    let mut node = Node::with_host(tag);
+    let partitions_before = node.partitions();
+    let host = node.host("2.0");
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    push_manifest(&host, "u-rename", manifest_for("host", HOST_PARTS)).await;
+    push_manifest(
+        &vm2,
+        "u-vm2",
+        manifest_for("vm2", &[("rootfs.img", b"vm2 rootfs")]),
+    )
+    .await;
+    DiagnosticBackend::finalize_flash(&*host).await.unwrap();
+    DiagnosticBackend::finalize_flash(&*vm2).await.unwrap();
+
+    drop((host, vm2));
+    node.restart();
+    let comps: Vec<Arc<dyn machine_mgr::Component>> = [
+        node.host("2.0"),
+        node.backend(slots::VM2, "vm2", SECVER, "5.0"),
+    ]
+    .into_iter()
+    .map(|b| Arc::new(crate::component_adapter::ComponentAdapter::new(b)) as _)
+    .collect();
+    assert_eq!(
+        node.coord.node_update_state().components,
+        vec!["host".to_string(), "vm2".to_string()],
+        "both on trial after the restart"
+    );
+    let id = machine_mgr::FlashId::new("");
+    if commit {
+        for c in &comps {
+            c.preflight_commit().await.unwrap();
+        }
+        for c in &comps {
+            c.commit_install(&id).await.unwrap();
+        }
+    } else {
+        for c in &comps {
+            c.rollback_install(&id).await.unwrap();
+        }
+    }
+
+    assert!(!node
+        .host_metadata(Bank::A)
+        .join(hsm::ivd::IVD_STAGED_MANIFEST_FILE)
+        .exists());
+    assert_eq!(node.partitions(), partitions_before);
+    let host_live = node.host_live().identity.release_version;
+    let vm2 = crate::ota::status(&node.nv.lock().unwrap(), slots::VM2).unwrap();
+    if commit {
+        assert_eq!(host_live.as_deref(), Some("2.0"));
+        assert_eq!((vm2.active_bank, vm2.committed), (Bank::B, true));
+    } else {
+        assert_eq!(host_live.as_deref(), Some("1.0"));
+        assert_eq!((vm2.active_bank, vm2.committed), (Bank::A, true));
+    }
+    assert!(!node.selector.read().unwrap().is_trial());
+    assert_eq!(node.coord.node_update_state().phase, NodePhase::Idle);
+}
+
+#[tokio::test]
+async fn one_node_verdict_commits_a_partition_rename_and_a_banked_install() {
+    partition_mixed_campaign("host-mixed-commit", true).await;
+}
+
+#[tokio::test]
+async fn one_node_verdict_rolls_back_a_partition_rename_and_a_banked_install() {
+    partition_mixed_campaign("host-mixed-rollback", false).await;
+}
+
+/// `x-ota-update-mode` of `b`.
+async fn update_mode(b: &ComponentBackend<MemBlockDevice>) -> serde_json::Value {
+    DiagnosticBackend::read_data(b, &[UPDATE_MODE_PARAM_ID.to_string()])
+        .await
+        .unwrap()
+        .remove(0)
+        .value
+}
+
+/// The update mode states whether a rename runs in place: true for a
+/// two-bank directory component with a signer and for the partition-backed
+/// host, false for a single-bank one.
+#[tokio::test]
+async fn update_mode_states_whether_a_rename_runs_in_place() {
+    let node = Node::with_host("update-mode");
+    assert_eq!(
+        update_mode(&node.backend(slots::VM1, "vm1", SECVER, "1.0")).await,
+        serde_json::json!({
+            "update_mode": "banked",
+            "supports_rollback": true,
+            "dual_bank": true,
+            "reset_kind": "local",
+            "rename_in_place": true,
+        })
+    );
+    assert_eq!(
+        update_mode(&node.host("1.0")).await["rename_in_place"],
+        serde_json::json!(true)
+    );
+
+    let single = IvdBankProvider::new(
+        node.nv.clone(),
+        slots::VM1,
+        true,
+        Some(node.images()),
+        "vm1".into(),
+        Some(node.hsm.clone()),
+        None,
+        None,
+    )
+    .with_hsm_crypto(node.crypto.clone());
+    let single = node.backend_with(
+        slots::VM1,
+        "vm1",
+        Canned {
+            secver: SECVER,
+            release: "1.0",
+        },
+        Arc::new(single),
+    );
+    assert_eq!(
+        update_mode(&single).await["rename_in_place"],
+        serde_json::json!(false)
+    );
 }

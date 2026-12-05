@@ -849,6 +849,11 @@ async fn update_mode_param_banked_for_default_component() {
     assert_eq!(v["update_mode"], serde_json::json!("banked"));
     assert_eq!(v["supports_rollback"], serde_json::json!(true));
     assert_eq!(v["dual_bank"], serde_json::json!(true));
+    assert_eq!(
+        v["rename_in_place"],
+        serde_json::json!(false),
+        "no bank dir on disk"
+    );
 }
 
 #[tokio::test]
@@ -870,6 +875,21 @@ async fn update_mode_param_singleshot_for_hsm_component() {
     assert_eq!(v["update_mode"], serde_json::json!("singleshot"));
     assert_eq!(v["supports_rollback"], serde_json::json!(false));
     assert_eq!(v["dual_bank"], serde_json::json!(false));
+    assert_eq!(v["rename_in_place"], serde_json::json!(false));
+}
+
+/// A provider that keeps the `BankProvider` in-place defaults states no
+/// rename in place, though its component is two-bank.
+#[tokio::test]
+async fn update_mode_states_no_rename_in_place_for_a_provider_keeping_the_defaults() {
+    let b = backend_with_commit_provider(Arc::new(SentinelProvider::new(None)), false);
+    let vals = b
+        .read_data(&[UPDATE_MODE_PARAM_ID.to_string()])
+        .await
+        .unwrap();
+    let v = &vals[0].value;
+    assert_eq!(v["dual_bank"], serde_json::json!(true));
+    assert_eq!(v["rename_in_place"], serde_json::json!(false));
 }
 
 /// §7.21: no log source => capability off + empty list (the route

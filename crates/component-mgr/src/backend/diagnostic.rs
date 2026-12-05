@@ -141,8 +141,11 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 "How this component updates: banked (A/B + trial + rollback) or \
                  singleshot (single-bank, write-through, irreversible — e.g. the \
                  HSM keystore). Carries update_mode / supports_rollback / \
-                 dual_bank / reset_kind. Stable per-component config; readable any \
-                 time, even before first flash."
+                 dual_bank / reset_kind / rename_in_place. rename_in_place is true \
+                 when an update that changes only the identity of what the active \
+                 bank holds is staged in place and owes no restart; an orchestrator \
+                 sends such an update only to a component that states true. Stable \
+                 per-component config; readable any time, even before first flash."
                     .to_string(),
             ),
             unit: None,

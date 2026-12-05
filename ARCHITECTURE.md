@@ -590,8 +590,11 @@ The engine steps (`ComponentBackend` + `ota.rs`):
 vendor data param **`x-ota-installed-manifest`** (files+sha inventory + IVD identity +
 signature for re-verification), and each component's update-mode as
 **`x-ota-update-mode`** (`{update_mode: banked|singleshot, supports_rollback, dual_bank,
-reset_kind}`, readable even pre-flash). Both are served from component-mgr's `read_data` hook
-over the SOVD server's generic vendor-parameter wire — **all `x-*` vendor surface
+reset_kind, rename_in_place}`, readable even pre-flash; `rename_in_place` is true when an update
+that changes only the identity of what the active bank holds is staged in place and owes no
+restart, and an orchestrator sends such an update only to a component that states true).
+Both are served from component-mgr's `read_data` hook over the SOVD server's generic
+vendor-parameter wire — **all `x-*` vendor surface
 is owned by this codebase**, keeping the SOVD server layer itself vendor-free.
 The node-level `x-update-state` (alias `x-ota-update-state`) also reports, per component,
 what each bank holds as `banks` (active / inactive bank with per-image size + SHA-256 from
