@@ -162,7 +162,10 @@ node reset. The device reports facts and the orchestrator decides:
   `rebooted_since_arming` true → the components booted into their new content; check
   health, the reported running bank and `x-ota-installed-manifest`, then commit or roll
   back. `Trial` before the reboot → the step is armed; stage the remaining components,
-  then reset.
+  then reset. A component whose update runs in place (a rename: same parts, new identity)
+  is in trial right after its finalize, owes no reset and reports `reset_kind: none` in its
+  activation state; a step of only such components goes `Staging` → `Trial` with
+  `reboot_owed` empty and is ready for its verdict without a reset.
 - Residual risk, by design: a bootloader fall-back after the reboot is invisible to this
   process (`running_bank` is seeded from NV `active_bank`). The orchestrator must compare
   the installed manifest / running release; on hardware the bootloader's boot-status

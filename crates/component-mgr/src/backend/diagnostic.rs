@@ -2108,6 +2108,13 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // real inventory; a rollback returns the selector to the sentinel bank,
         // i.e. disabled again.
 
+        // An update declaring exactly what the active bank holds, under a new
+        // identity, with no payload sent: staged in place, on trial without a
+        // restart — none of the reconcile/install/activate work below.
+        if self.finalize_in_place()? {
+            return Ok(());
+        }
+
         // Manifest-only / partial push reconciliation. The orchestrator pushed
         // the L2 manifest but no payload for some components — "the vehicle
         // already has these" (push path) or "fetch them yourself" (pull path).
@@ -2802,6 +2809,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         };
         // Before the NV lock: the provider's report takes it.
         let banks = self.bank_provider.banks();
+        let staged_in_place = self.staged_in_place()?;
         let in_trial = banks.as_ref().is_some_and(|b| b.in_trial);
         let pending_reset = banks.as_ref().is_some_and(|b| b.pending_reset);
 
@@ -2855,8 +2863,13 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             // Surface the activator's declared reset kind on the wire so the
             // orchestrator can route restarts correctly. Default Local when no
             // activator is configured. `ActivationState` is the SOVD wire
-            // type, so the contract enum crosses the edge here.
-            reset_kind: machine_mgr::reset_kind_to_sovd(self.reset_kind()),
+            // type, so the contract enum crosses the edge here. An update
+            // staged in place needs no reset of any kind.
+            reset_kind: machine_mgr::reset_kind_to_sovd(if staged_in_place {
+                machine_mgr::ResetKind::None
+            } else {
+                self.reset_kind()
+            }),
         })
     }
 
@@ -2959,6 +2972,12 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
 
     async fn commit_flash(&self) -> BackendResult<()> {
         self.preflight_commit()?;
+        // An update staged in place is committed in place: its staged
+        // manifest becomes the live one. No bank flips, nothing in NV moves,
+        // and no guest boots new content, so there is no enrolment to arm.
+        if self.staged_in_place()? {
+            return self.settle_in_place(|p| p.commit_in_place());
+        }
         // NV commit routed through the bank provider (it folds AlreadyCommitted
         // into Ok for CRL / idempotent commits). The provider writes NV with a
         // plain lock, so refresh the DID cache afterwards — the `nv_write()`
@@ -3020,6 +3039,11 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             return Err(BackendError::InvalidRequest(
                 "rollback not supported for this component".into(),
             ));
+        }
+        // An update staged in place is dropped in place: the staged manifest
+        // goes, the bank's content and live manifest stay — no bank is wiped.
+        if self.staged_in_place()? {
+            return self.settle_in_place(|p| p.rollback_in_place());
         }
         // NV rollback routed through the bank provider. Refresh the DID cache
         // afterwards (the provider writes NV with a plain lock; the old

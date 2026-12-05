@@ -8,6 +8,25 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **A rename runs in place.** An update whose manifest declares exactly the parts the active bank
+  holds (same names and digests, same security version) under a new identity is staged beside the
+  bank's installed manifest in the same bank, signed over the same inventory at the same gen:
+  nothing is copied, the other bank, NV and the boot selector are not touched, and no restart is
+  owed. The component is in trial until the node verdict commits the staged manifest (it becomes
+  the live one) or rolls it back (it goes). While staged it is the installed manifest served, the
+  activation state's `reset_kind` is `none`, and a new flash is refused. Every other update
+  behaves as before; a payload sent after all installs it into the other bank as before.
+  `BankProvider` gains `supports_in_place`, `stage_in_place`, `commit_in_place`,
+  `rollback_in_place` and `staged_in_place`, defaulting to "not supported"; `hsm::ivd` gains the
+  staged pair (`IVD_STAGED_MANIFEST_FILE`, `IVD_STAGED_SIGNATURE_FILE`, `sign_staged_crypto`,
+  `commit_staged`, `discard_staged`, `finish_interrupted_commit`,
+  `read_staged_manifest_unverified`, `is_ivd_record_file`). The launch gate reads a bank whose
+  commit was cut between its two renames with the staged signature, so every interrupted state
+  verifies with the same pins.
+
+  Host-facing: nothing to change. An out-of-tree `BankProvider` keeps the defaults and never
+  runs an update in place.
+
 - **No token is accepted over plain HTTP while the node awaits HTTPS.** `node-shell` gains
   `SovdListener::awaits_https()` (plain HTTP although `sovd_tls` is on: the tls-identity leaf is
   not provisioned yet, or was just installed and HTTPS starts with the node's next start) and

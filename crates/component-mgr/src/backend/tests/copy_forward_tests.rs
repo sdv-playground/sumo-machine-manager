@@ -734,6 +734,7 @@ async fn finalize_manifest_only_copies_forward_seals_and_flips_nv() {
         validated,
         parts: vec![0],
         present: BTreeSet::new(),
+        in_place: false,
     });
 
     // Precondition: target bank is empty (would brick if activated as-is).
@@ -915,6 +916,7 @@ async fn finalize_banked_requires_ecu_reset(
         validated,
         parts: vec![0],
         present: BTreeSet::new(),
+        in_place: false,
     });
 
     DiagnosticBackend::finalize_flash(&backend)
@@ -1008,6 +1010,7 @@ async fn finalize_manifest_only_fetches_seals_and_flips_nv() {
         validated,
         parts: vec![0],
         present: BTreeSet::new(),
+        in_place: false,
     });
 
     DiagnosticBackend::finalize_flash(&backend)

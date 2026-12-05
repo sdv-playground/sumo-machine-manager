@@ -112,6 +112,67 @@ pub const IVD_SIGNATURE_FILE: &str = "ivd-signature.bin";
 const IVD_MANIFEST_TMP: &str = "ivd-manifest.cbor.tmp";
 const IVD_SIGNATURE_TMP: &str = "ivd-signature.bin.tmp";
 
+/// The staged pair: a signed manifest waiting beside the live pair to replace
+/// it. An update that changes only the identity of what a bank already holds
+/// (a rename) is staged here, in the bank it renames, and the verdict commits
+/// it ([`commit_staged`]) or removes it ([`discard_staged`]). It is signed over
+/// the live manifest's file inventory at the live manifest's `gen`, so both
+/// pairs satisfy the same [`VerifyPins`]: nothing in NV moves for a rename.
+/// The bank-dir walk skips both names and their temp files like the live pair.
+///
+/// Every step writes or renames one file, and the files present decide the
+/// state — the launch gate reads it the same way, with no recovery of its own:
+///
+/// | live pair | staged manifest | staged signature | state | the live manifest pairs with |
+/// |---|---|---|---|---|
+/// | old | — | — | not staged | the live signature |
+/// | old | new | — | a stage or a rollback was cut: not staged | the live signature |
+/// | old | new | new | staged | the live signature |
+/// | manifest new, signature old | — | new | a commit was cut between its two renames: committed | the staged signature |
+/// | new | — | — | committed | the live signature |
+///
+/// - stage: the staged manifest, then the staged signature, each written
+///   durably (temp file, fsync, rename, dir fsync);
+/// - commit: rename the staged manifest over the live one, fsync the dir,
+///   rename the staged signature over the live one, fsync the dir;
+/// - rollback: remove the staged signature, then the staged manifest.
+///
+/// The fourth row is the only state in which the live manifest is read with
+/// another signature, and only one the device signed: a staged signature that
+/// does not verify over the live manifest fails the gate as any bad signature
+/// does. Whoever next touches the bank finishes that commit
+/// ([`finish_interrupted_commit`]).
+pub const IVD_STAGED_MANIFEST_FILE: &str = "ivd-staged-manifest.cbor";
+pub const IVD_STAGED_SIGNATURE_FILE: &str = "ivd-staged-signature.bin";
+const IVD_STAGED_MANIFEST_TMP: &str = "ivd-staged-manifest.cbor.tmp";
+const IVD_STAGED_SIGNATURE_TMP: &str = "ivd-staged-signature.bin.tmp";
+
+/// Whether `name` (a file name in a bank dir's root) is one of the IVD record
+/// files — the live pair or the staged pair — rather than bank content.
+pub fn is_ivd_record_file(name: &str) -> bool {
+    matches!(
+        name,
+        IVD_MANIFEST_FILE
+            | IVD_SIGNATURE_FILE
+            | IVD_STAGED_MANIFEST_FILE
+            | IVD_STAGED_SIGNATURE_FILE
+    )
+}
+
+/// The signature the live manifest of `bank_dir` pairs with: the staged
+/// signature while a commit cut between its two renames is unfinished (the
+/// staged signature present without the staged manifest), else the live one.
+/// See [`IVD_STAGED_MANIFEST_FILE`].
+fn live_signature_path(bank_dir: &Path) -> PathBuf {
+    if bank_dir.join(IVD_STAGED_SIGNATURE_FILE).exists()
+        && !bank_dir.join(IVD_STAGED_MANIFEST_FILE).exists()
+    {
+        bank_dir.join(IVD_STAGED_SIGNATURE_FILE)
+    } else {
+        bank_dir.join(IVD_SIGNATURE_FILE)
+    }
+}
+
 /// IVD manifest — what the HSM signs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IvdManifest {
@@ -437,10 +498,14 @@ fn collect_files(
         // it behind, and a leftover must neither fail a healthy bank as
         // `UnexpectedFile` nor be signed into the next manifest.
         if dir == root
-            && matches!(
-                &*file_name,
-                IVD_MANIFEST_FILE | IVD_SIGNATURE_FILE | IVD_MANIFEST_TMP | IVD_SIGNATURE_TMP
-            )
+            && (is_ivd_record_file(&file_name)
+                || matches!(
+                    &*file_name,
+                    IVD_MANIFEST_TMP
+                        | IVD_SIGNATURE_TMP
+                        | IVD_STAGED_MANIFEST_TMP
+                        | IVD_STAGED_SIGNATURE_TMP
+                ))
         {
             continue;
         }
@@ -846,7 +911,7 @@ fn read_signed_manifest(
     bank_dir: &Path,
 ) -> Result<(IvdManifest, u64), IvdError> {
     let manifest_path = bank_dir.join(IVD_MANIFEST_FILE);
-    let signature_path = bank_dir.join(IVD_SIGNATURE_FILE);
+    let signature_path = live_signature_path(bank_dir);
 
     let manifest_bytes =
         fs::read(&manifest_path).map_err(|e| IvdError::Io(e, manifest_path.clone()))?;
@@ -1045,12 +1110,35 @@ pub struct VerifiedManifest {
 /// install/boot/launch signature gate is [`verify_bank_crypto`]; this
 /// report-only read deliberately does not verify.
 pub fn read_manifest_unverified(bank_dir: &Path) -> Result<VerifiedManifest, IvdError> {
-    let manifest_path = bank_dir.join(IVD_MANIFEST_FILE);
-    let signature_path = bank_dir.join(IVD_SIGNATURE_FILE);
+    read_pair_unverified(
+        &bank_dir.join(IVD_MANIFEST_FILE),
+        &live_signature_path(bank_dir),
+    )
+}
 
+/// The staged pair of `bank_dir` ([`IVD_STAGED_MANIFEST_FILE`]), read like
+/// [`read_manifest_unverified`]: `Ok(Some)` only when both staged files are
+/// present — a staged manifest alone is a cut stage or rollback, and a staged
+/// signature alone belongs to the live manifest; both read `Ok(None)`.
+pub fn read_staged_manifest_unverified(
+    bank_dir: &Path,
+) -> Result<Option<VerifiedManifest>, IvdError> {
+    let manifest_path = bank_dir.join(IVD_STAGED_MANIFEST_FILE);
+    let signature_path = bank_dir.join(IVD_STAGED_SIGNATURE_FILE);
+    if !manifest_path.exists() || !signature_path.exists() {
+        return Ok(None);
+    }
+    read_pair_unverified(&manifest_path, &signature_path).map(Some)
+}
+
+fn read_pair_unverified(
+    manifest_path: &Path,
+    signature_path: &Path,
+) -> Result<VerifiedManifest, IvdError> {
     let manifest_bytes =
-        fs::read(&manifest_path).map_err(|e| IvdError::Io(e, manifest_path.clone()))?;
-    let sig = fs::read(&signature_path).map_err(|e| IvdError::Io(e, signature_path.clone()))?;
+        fs::read(manifest_path).map_err(|e| IvdError::Io(e, manifest_path.to_path_buf()))?;
+    let sig =
+        fs::read(signature_path).map_err(|e| IvdError::Io(e, signature_path.to_path_buf()))?;
 
     // No `hsm.verify` here — report-only. Decode (re-checks the version)
     // and hand back the manifest together with the bytes + signature so the
@@ -1061,6 +1149,127 @@ pub fn read_manifest_unverified(bank_dir: &Path) -> Result<VerifiedManifest, Ivd
         manifest_bytes,
         signature: sig,
     })
+}
+
+/// Stage a rename of `bank_dir`: sign a manifest carrying `identity` and
+/// `update_id` over the live manifest's file inventory, at its `gen` and with
+/// its `install_boot_id`, and write it as the staged pair — the staged
+/// manifest, then the staged signature, each durably. The live manifest is
+/// read through its signature first, so only claims the device already signed
+/// are signed again; the bank's files are not re-hashed (the launch gate
+/// does). Replaces a staged pair left before; finishes a cut commit first.
+#[cfg(feature = "crypto")]
+pub fn sign_staged_crypto(
+    hsm: &dyn HsmCryptoProvider,
+    bank_dir: &Path,
+    identity: IvdIdentity,
+    update_id: Option<&str>,
+) -> Result<IvdManifest, IvdError> {
+    finish_interrupted_commit(bank_dir)?;
+    let live = read_manifest_verified(hsm, bank_dir)?;
+    let mut manifest = build_manifest_from_files(live.files, live.gen, identity);
+    manifest.install_boot_id = live.install_boot_id;
+    manifest.update_id = update_id.map(str::to_owned);
+    let manifest_bytes = encode_manifest(&manifest)?;
+    let sig = hsm.sign(KeyRole::IvdSigning.handle(), &manifest_bytes)?;
+    write_file_durably(
+        bank_dir,
+        IVD_STAGED_MANIFEST_FILE,
+        IVD_STAGED_MANIFEST_TMP,
+        &manifest_bytes,
+    )
+    .map_err(|e| IvdError::Io(e, bank_dir.join(IVD_STAGED_MANIFEST_FILE)))?;
+    write_file_durably(
+        bank_dir,
+        IVD_STAGED_SIGNATURE_FILE,
+        IVD_STAGED_SIGNATURE_TMP,
+        &sig,
+    )
+    .map_err(|e| IvdError::Io(e, bank_dir.join(IVD_STAGED_SIGNATURE_FILE)))?;
+    tracing::info!(
+        bank_dir = %bank_dir.display(),
+        gen = manifest.gen,
+        files = manifest.files.len(),
+        "ivd staged manifest signed",
+    );
+    Ok(manifest)
+}
+
+/// Replace `bank_dir`'s live pair by its staged pair: rename the staged
+/// manifest over the live one, then the staged signature over the live one,
+/// fsyncing the dir after each (see [`IVD_STAGED_MANIFEST_FILE`] for every
+/// state in between). Finishes a commit cut between the two renames.
+/// `Ok(false)` when there is no staged pair to commit.
+pub fn commit_staged(bank_dir: &Path) -> Result<bool, IvdError> {
+    let staged_manifest = bank_dir.join(IVD_STAGED_MANIFEST_FILE);
+    let staged_signature = bank_dir.join(IVD_STAGED_SIGNATURE_FILE);
+    if !staged_signature.exists() {
+        return Ok(false);
+    }
+    if staged_manifest.exists() {
+        rename_in(bank_dir, IVD_STAGED_MANIFEST_FILE, IVD_MANIFEST_FILE)?;
+    }
+    rename_in(bank_dir, IVD_STAGED_SIGNATURE_FILE, IVD_SIGNATURE_FILE)?;
+    Ok(true)
+}
+
+/// Finish a commit cut between its two renames (the staged signature present
+/// without the staged manifest): rename the staged signature over the live
+/// one. `Ok(false)` in any other state, which it leaves as it is.
+pub fn finish_interrupted_commit(bank_dir: &Path) -> Result<bool, IvdError> {
+    if bank_dir.join(IVD_STAGED_SIGNATURE_FILE).exists()
+        && !bank_dir.join(IVD_STAGED_MANIFEST_FILE).exists()
+    {
+        rename_in(bank_dir, IVD_STAGED_SIGNATURE_FILE, IVD_SIGNATURE_FILE)?;
+        tracing::info!(bank_dir = %bank_dir.display(), "ivd: finished a commit cut between its renames");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Remove `bank_dir`'s staged pair — the staged signature first, then the
+/// staged manifest, so no step leaves a staged signature alone (which would
+/// read as a cut commit) — and any staged temp files. A cut commit is
+/// finished instead: its verdict was taken. `Ok(true)` when a staged pair (or
+/// a cut stage) was removed.
+pub fn discard_staged(bank_dir: &Path) -> Result<bool, IvdError> {
+    if finish_interrupted_commit(bank_dir)? {
+        return Ok(false);
+    }
+    let mut removed = false;
+    for name in [
+        IVD_STAGED_SIGNATURE_FILE,
+        IVD_STAGED_MANIFEST_FILE,
+        IVD_STAGED_SIGNATURE_TMP,
+        IVD_STAGED_MANIFEST_TMP,
+    ] {
+        let path = bank_dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                removed |= is_ivd_record_file(name);
+                sync_dir(bank_dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(IvdError::Io(e, path)),
+        }
+    }
+    Ok(removed)
+}
+
+/// Rename `dir/from` over `dir/to`, then fsync `dir` so the rename survives a
+/// power cut.
+fn rename_in(dir: &Path, from: &str, to: &str) -> Result<(), IvdError> {
+    fs::rename(dir.join(from), dir.join(to)).map_err(|e| IvdError::Io(e, dir.join(from)))?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// fsync `dir`, best-effort: some platforms and filesystems refuse fsync on a
+/// directory.
+fn sync_dir(dir: &Path) {
+    if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::debug!(dir = %dir.display(), error = %e, "ivd dir fsync skipped");
+    }
 }
 
 /// One-shot in-memory SHA-256 throughput probe — hashes a fixed 64 MiB buffer
@@ -1711,6 +1920,180 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&bank);
         let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    /// A bank signed at gen 5 with a rename staged beside it: same files, same
+    /// gen, a new identity and update id.
+    fn bank_with_staged_rename(name: &str) -> (MockIvdHsm, PathBuf, PathBuf) {
+        let bank = temp_bank(name);
+        write(&bank.join("kernel"), b"kernel bytes");
+        write(&bank.join("rootfs.img"), &[0x5A; 512]);
+        let (hsm, keystore) = provisioned_sim(name);
+        sign_bank_crypto_at(
+            &hsm,
+            &bank,
+            5,
+            sample_identity(),
+            Some("boot-1"),
+            Some("u1"),
+        )
+        .unwrap();
+        let staged = sign_staged_crypto(&hsm, &bank, renamed_identity(), Some("u2")).unwrap();
+        assert_eq!(staged.gen, 5);
+        assert_eq!(staged.install_boot_id.as_deref(), Some("boot-1"));
+        assert_eq!(staged.update_id.as_deref(), Some("u2"));
+        (hsm, bank, keystore)
+    }
+
+    fn renamed_identity() -> IvdIdentity {
+        IvdIdentity {
+            name: "renamed".into(),
+            release_version: Some("2.0.0".into()),
+            ..sample_identity()
+        }
+    }
+
+    /// The launch gate with both pins as NV holds them for a committed bank at
+    /// gen 5 — the same before, during and after a rename.
+    fn gate(hsm: &MockIvdHsm, bank: &Path) -> Result<IvdManifest, IvdError> {
+        verify_bank_crypto(
+            hsm,
+            bank,
+            VerifyPins {
+                expected_install_gen: Some(5),
+                min_committed_gen: Some(5),
+            },
+        )
+    }
+
+    /// Every state a stage, commit or rollback can be cut in verifies through
+    /// the launch gate with both pins, as the old identity until the first
+    /// commit rename and as the new one from then on; the report-only read
+    /// agrees.
+    #[test]
+    fn every_cut_of_a_staged_rename_passes_the_launch_gate() {
+        let (hsm, bank, keystore) = bank_with_staged_rename("staged-cuts");
+        let name_of = |b: &Path| gate(&hsm, b).map(|m| m.identity.name);
+        let reported = |b: &Path| read_manifest_unverified(b).unwrap().manifest.identity.name;
+        let old = sample_identity().name;
+
+        // Staged: the live pair still rules, the staged pair reads back.
+        assert_eq!(name_of(&bank).unwrap(), old);
+        assert_eq!(reported(&bank), old);
+        let staged = read_staged_manifest_unverified(&bank).unwrap().unwrap();
+        assert_eq!(staged.manifest.identity, renamed_identity());
+
+        // A stage cut after its manifest (or a rollback cut after removing the
+        // signature): not staged, the live pair rules.
+        let cut = temp_bank("staged-cuts-torn");
+        for f in [
+            "kernel",
+            "rootfs.img",
+            IVD_MANIFEST_FILE,
+            IVD_SIGNATURE_FILE,
+        ] {
+            std::fs::copy(bank.join(f), cut.join(f)).unwrap();
+        }
+        std::fs::copy(
+            bank.join(IVD_STAGED_MANIFEST_FILE),
+            cut.join(IVD_STAGED_MANIFEST_FILE),
+        )
+        .unwrap();
+        assert_eq!(name_of(&cut).unwrap(), old);
+        assert!(read_staged_manifest_unverified(&cut).unwrap().is_none());
+        assert!(!commit_staged(&cut).unwrap(), "nothing staged to commit");
+        assert!(discard_staged(&cut).unwrap());
+        assert_eq!(name_of(&cut).unwrap(), old);
+
+        // A commit cut between its renames: the new manifest pairs with the
+        // staged signature.
+        std::fs::rename(
+            bank.join(IVD_STAGED_MANIFEST_FILE),
+            bank.join(IVD_MANIFEST_FILE),
+        )
+        .unwrap();
+        assert_eq!(name_of(&bank).unwrap(), "renamed");
+        assert_eq!(reported(&bank), "renamed");
+        assert!(read_staged_manifest_unverified(&bank).unwrap().is_none());
+
+        // Finished: the new live pair, nothing staged.
+        assert!(finish_interrupted_commit(&bank).unwrap());
+        assert!(!bank.join(IVD_STAGED_SIGNATURE_FILE).exists());
+        assert_eq!(name_of(&bank).unwrap(), "renamed");
+        assert_eq!(reported(&bank), "renamed");
+
+        for d in [&bank, &cut, &keystore] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// `commit_staged` in one go and `discard_staged` leave a live pair the
+    /// gate accepts: the new identity, resp. the old one, and no staged file.
+    #[test]
+    fn commit_and_discard_of_a_staged_rename() {
+        let (hsm, bank, keystore) = bank_with_staged_rename("staged-commit");
+        assert!(commit_staged(&bank).unwrap());
+        assert_eq!(gate(&hsm, &bank).unwrap().identity, renamed_identity());
+        assert!(!bank.join(IVD_STAGED_MANIFEST_FILE).exists());
+        assert!(!bank.join(IVD_STAGED_SIGNATURE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&bank);
+        let _ = std::fs::remove_dir_all(&keystore);
+
+        let (hsm, bank, keystore) = bank_with_staged_rename("staged-discard");
+        let live_before = std::fs::read(bank.join(IVD_MANIFEST_FILE)).unwrap();
+        assert!(discard_staged(&bank).unwrap());
+        assert_eq!(gate(&hsm, &bank).unwrap().identity, sample_identity());
+        assert_eq!(
+            std::fs::read(bank.join(IVD_MANIFEST_FILE)).unwrap(),
+            live_before
+        );
+        assert!(!bank.join(IVD_STAGED_MANIFEST_FILE).exists());
+        assert!(!bank.join(IVD_STAGED_SIGNATURE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&bank);
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    /// The cut-commit state makes nothing verify that would not otherwise: a
+    /// staged signature that is not the device's signature over the live
+    /// manifest fails the gate closed — garbage, a signature over another
+    /// manifest, or the live manifest's own pair swapped in by name.
+    #[test]
+    fn a_foreign_staged_signature_fails_the_gate_closed() {
+        let (hsm, bank, keystore) = bank_with_staged_rename("staged-foreign");
+        std::fs::remove_file(bank.join(IVD_STAGED_MANIFEST_FILE)).unwrap();
+        // Staged signature over the RENAMED manifest, live manifest still old.
+        assert!(matches!(gate(&hsm, &bank), Err(IvdError::SignatureInvalid)));
+        std::fs::write(bank.join(IVD_STAGED_SIGNATURE_FILE), b"garbage").unwrap();
+        assert!(gate(&hsm, &bank).is_err());
+        // Another key's signature over the very live manifest bytes.
+        let (other, other_keystore) = provisioned_sim("staged-foreign-other");
+        let live = std::fs::read(bank.join(IVD_MANIFEST_FILE)).unwrap();
+        let foreign = other.sign(KeyRole::IvdSigning.handle(), &live).unwrap();
+        std::fs::write(bank.join(IVD_STAGED_SIGNATURE_FILE), foreign).unwrap();
+        assert!(matches!(gate(&hsm, &bank), Err(IvdError::SignatureInvalid)));
+        for d in [&bank, &keystore, &other_keystore] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The staged pair and its temp files are records, not content: the walk
+    /// skips them, so a bank with a staged pair holds no unexpected file.
+    #[test]
+    fn build_manifest_skips_the_staged_pair() {
+        let bank = temp_bank("list-staged");
+        write(&bank.join("kernel"), b"kernel bytes");
+        for f in [
+            IVD_STAGED_MANIFEST_FILE,
+            IVD_STAGED_SIGNATURE_FILE,
+            IVD_STAGED_MANIFEST_TMP,
+            IVD_STAGED_SIGNATURE_TMP,
+        ] {
+            write(&bank.join(f), b"x");
+        }
+        let m = build_manifest(&bank, 1, sample_identity()).unwrap();
+        let paths: Vec<&str> = m.files.iter().map(|f| f.relative_path.as_str()).collect();
+        assert_eq!(paths, vec!["kernel"]);
+        let _ = std::fs::remove_dir_all(&bank);
     }
 
     /// `sign_bank_with_files` skips the dir walk. Mimics the OTA

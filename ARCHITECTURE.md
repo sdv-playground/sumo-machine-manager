@@ -623,6 +623,28 @@ is `Preparing` until sealed and `Prepared` after; once armed, the active bank's 
 commit or rollback nothing is held, and a record without an id (an abort cleared it) is a part
 cache.
 
+**In-place updates.** An update whose manifest declares exactly the parts the active bank's
+installed manifest lists — same names, same digests, nothing more or less — at the active bank's
+security version changes only the identity of what the bank holds (a rename). The manifest
+upload recognises it (`runs_in_place`, offered by a provider whose `supports_in_place` is true:
+the IVD provider of a two-bank component on disk) and leaves the other bank as it stands: no
+prune, no staging record. When it finalizes with no payload sent, the provider's
+`stage_in_place` signs the new identity over the active bank's installed inventory, at its gen,
+as a staged pair beside the live one in the same bank (`ivd-staged-manifest.cbor` +
+`ivd-staged-signature.bin`). Nothing is copied or activated; NV, the boot selector, the
+reboot-owed record and the other bank are not written. The transfer is `Activated`; the
+component is `in_trial` while the staged pair exists (across process and node restarts, with
+no timeout and no boot limit), owes no reset (`pending_reset` false, its activation state's
+`reset_kind` is `none`), serves the staged manifest as its installed manifest, and holds the
+update as `Executed`. A new flash is refused as during any trial. The node verdict commits it
+(`commit_in_place`: the staged pair replaces the live one) or rolls it back
+(`rollback_in_place`: the staged pair goes, the bank is not wiped); in a campaign with banked
+installs the same node verdict settles both. A payload sent after all, or a provider that
+answers `Unsupported`, settles the target bank at that point exactly as the manifest upload
+would have, and the update installs into the other bank as any other. The staged pair's write
+order and the launch gate's reading of every interrupted state are documented at
+`hsm::ivd::IVD_STAGED_MANIFEST_FILE`.
+
 ### Node update transaction
 
 One update transaction at a time per ECU, coordinated by `NodeCoordinator`

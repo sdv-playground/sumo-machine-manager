@@ -141,6 +141,7 @@ async fn payload_naming_an_undeclared_part_is_refused_with_415() {
         validated: CannedManifest.validate(&[], 0).unwrap(),
         parts: vec![0],
         present: BTreeSet::new(),
+        in_place: false,
     });
 
     let err = backend
