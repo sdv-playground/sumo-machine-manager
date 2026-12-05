@@ -203,6 +203,11 @@ pub(super) enum FlashSessionState {
         parts: Vec<usize>,
         /// Component indices whose payload the target bank holds.
         present: BTreeSet<usize>,
+        /// The manifest declares exactly what the active bank holds, under
+        /// a new identity: an update that may run in place. The target bank
+        /// was left as it stood — `settle_deferred_target` settles it the
+        /// moment the update turns out not to run in place.
+        in_place: bool,
     },
     /// All uploads received.
     Complete,

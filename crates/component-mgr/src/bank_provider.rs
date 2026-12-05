@@ -197,8 +197,14 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 .and_then(|nv| nv.read_boot_state())
                 .is_some_and(|s| !s.banks[self.bank_set.as_index()].committed),
         };
+        // A rename staged in place is a trial of its own, owing no reset.
+        let staged_in_place = self
+            .target_bank_dir(active.bank)
+            .is_some_and(|dir| matches!(staged_in_dir(&dir), Ok(Some(_))));
+        let in_trial = in_trial || staged_in_place;
         // Sealed in the boot the node still runs: the install's reset is owed.
-        let pending_reset = reset_kind == ResetKind::RequiresEcuReset
+        let pending_reset = !staged_in_place
+            && reset_kind == ResetKind::RequiresEcuReset
             && active.install_boot_id.is_some()
             && active.install_boot_id.as_deref() == self.node_boot_id.as_deref();
         Some(ComponentBanks {
@@ -207,6 +213,14 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             in_trial,
             pending_reset,
         })
+    }
+
+    /// The active bank's dir, where an update is staged in place;
+    /// `Unsupported` when this provider does not stage in place.
+    fn in_place_dir(&self) -> Result<PathBuf, BankError> {
+        self.target_bank_dir(self.active_bank())
+            .filter(|_| self.supports_in_place())
+            .ok_or_else(|| BankError::Unsupported("in-place updates".into()))
     }
 
     /// The node's current boot id, as given to [`with_node_boot_id`](Self::with_node_boot_id).
@@ -251,12 +265,13 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// HSM check, like [`read_installed`](BankProvider::read_installed), which
     /// carries no size). The disable record is not an image. Empty images and
     /// no boot id when the bank has no readable manifest (in-memory test
-    /// backends, a never-flashed bank).
+    /// backends, a never-flashed bank). A manifest staged in place is the one
+    /// read (see [`served_manifest`]).
     fn read_bank(&self, bank: Bank) -> BankContents {
         let manifest = self
             .target_bank_dir(bank)
             .ok_or_else(|| "no bank dir".to_string())
-            .and_then(|dir| hsm::ivd::read_manifest_unverified(&dir).map_err(|e| e.to_string()));
+            .and_then(|dir| served_manifest(&dir).map_err(|e| e.to_string()));
         match manifest {
             Ok(vm) => BankContents {
                 bank,
@@ -571,9 +586,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                     // sentinel, which must survive a flash that aborts before
                     // `seal` (a seal that signs rewrites both files anyway).
                     if self.single_bank
-                        && path.file_name().is_some_and(|n| {
-                            n == hsm::ivd::IVD_MANIFEST_FILE || n == hsm::ivd::IVD_SIGNATURE_FILE
-                        })
+                        && path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(hsm::ivd::is_ivd_record_file)
                     {
                         continue;
                     }
@@ -1036,32 +1052,10 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // deliberately never touches the HSM, so a diagnostic read keeps
         // working even when the live HSM verify is unavailable (e.g. the
         // IVD public key changed after a guest re-enroll) — the manifest
-        // bytes on disk are still intact.
-        match hsm::ivd::read_manifest_unverified(&bank_dir) {
-            Ok(vm) => {
-                let m = &vm.manifest;
-                let files = m
-                    .files
-                    .iter()
-                    .map(|f| {
-                        let mut sha = [0u8; 32];
-                        let n = f.sha256.len().min(32);
-                        sha[..n].copy_from_slice(&f.sha256[..n]);
-                        InstalledFile {
-                            name: f.relative_path.clone(),
-                            sha256: sha,
-                        }
-                    })
-                    .collect();
-                Ok(InstalledFirmware {
-                    bank,
-                    gen: m.gen,
-                    files,
-                    identity: ivd_identity_to_firmware(&m.identity),
-                    signature: Some(vm.signature.clone()),
-                    raw: Some(vm.manifest_bytes.clone()),
-                })
-            }
+        // bytes on disk are still intact. While an update is staged in place
+        // its manifest is the one served — what the bank runs under on trial.
+        match served_manifest(&bank_dir) {
+            Ok(vm) => Ok(installed_firmware(bank, &vm)),
             // Manifest / signature file absent → never flashed (or unsigned).
             Err(hsm::ivd::IvdError::Io(e, _)) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(BankError::NotInstalled)
@@ -1372,6 +1366,104 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     ) -> Result<(), BankError> {
         self.store_staging_record(bank, record)
     }
+
+    /// A bank dir on disk, two banks and a signer: the staged pair is a
+    /// signed manifest beside the live one in the active bank dir.
+    fn supports_in_place(&self) -> bool {
+        !self.single_bank && self.images_dir.is_some() && self.hsm_crypto.is_some()
+    }
+
+    /// Sign `identity` over the active bank's installed inventory, at its
+    /// gen, as the staged pair in that bank dir (`hsm::ivd::sign_staged_crypto`).
+    /// NV, the boot selector and the other bank are not touched; `required`
+    /// must name exactly the parts the bank's installed manifest lists.
+    fn stage_in_place(
+        &self,
+        identity: FirmwareIdentity,
+        required: &[String],
+        update_id: Option<&str>,
+    ) -> Result<(), BankError> {
+        let (Some(crypto), Some(dir)) = (
+            self.hsm_crypto
+                .as_ref()
+                .filter(|_| self.supports_in_place()),
+            self.target_bank_dir(self.active_bank()),
+        ) else {
+            return Err(BankError::Unsupported(
+                "staging in place needs two banks on disk and a signer".into(),
+            ));
+        };
+        let live = hsm::ivd::read_manifest_unverified(&dir)
+            .map_err(|e| BankError::Failed(format!("stage in place: {e}")))?;
+        let mut held: Vec<&str> = live
+            .manifest
+            .files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        let mut wanted: Vec<&str> = required.iter().map(String::as_str).collect();
+        held.sort_unstable();
+        wanted.sort_unstable();
+        if held != wanted {
+            return Err(BankError::Failed(format!(
+                "stage in place: the update declares {wanted:?}, the bank holds {held:?}"
+            )));
+        }
+        let staged = hsm::ivd::sign_staged_crypto(
+            crypto.as_ref(),
+            &dir,
+            firmware_to_ivd_identity(&identity),
+            update_id,
+        )
+        .map_err(|e| BankError::Failed(format!("stage in place {}: {e}", dir.display())))?;
+        tracing::info!(
+            component = %self.component_id,
+            bank_dir = %dir.display(),
+            gen = staged.gen,
+            "update staged in place — on trial, no restart owed",
+        );
+        Ok(())
+    }
+
+    fn commit_in_place(&self) -> Result<(), BankError> {
+        let dir = self.in_place_dir()?;
+        match hsm::ivd::commit_staged(&dir) {
+            Ok(true) => {
+                tracing::info!(component = %self.component_id, bank_dir = %dir.display(), "update staged in place committed");
+                Ok(())
+            }
+            Ok(false) => Err(BankError::Failed(
+                "commit in place: nothing staged in place".into(),
+            )),
+            Err(e) => Err(BankError::Failed(format!("commit in place: {e}"))),
+        }
+    }
+
+    /// Removes the staged pair only: the bank's content and live pair stay.
+    fn rollback_in_place(&self) -> Result<(), BankError> {
+        let dir = self.in_place_dir()?;
+        match hsm::ivd::discard_staged(&dir) {
+            Ok(true) => {
+                tracing::info!(component = %self.component_id, bank_dir = %dir.display(), "update staged in place rolled back");
+                Ok(())
+            }
+            Ok(false) => Err(BankError::Failed(
+                "roll back in place: nothing staged in place".into(),
+            )),
+            Err(e) => Err(BankError::Failed(format!("roll back in place: {e}"))),
+        }
+    }
+
+    fn staged_in_place(&self) -> Result<Option<InstalledFirmware>, BankError> {
+        if !self.supports_in_place() {
+            return Ok(None);
+        }
+        let bank = self.active_bank();
+        let dir = self.in_place_dir()?;
+        staged_in_dir(&dir)
+            .map(|staged| staged.map(|vm| installed_firmware(bank, &vm)))
+            .map_err(|e| BankError::Failed(format!("staged in place: {e}")))
+    }
 }
 
 /// On-disk dir name for a bank (`bank_a` / `bank_b`).
@@ -1432,12 +1524,64 @@ fn bank_dir_is_payload_empty(bank_dir: &Path) -> bool {
             Some(n) => n,
             None => continue,
         };
-        if name == hsm::ivd::IVD_MANIFEST_FILE || name == hsm::ivd::IVD_SIGNATURE_FILE {
+        if hsm::ivd::is_ivd_record_file(name) {
             continue;
         }
         return false;
     }
     true
+}
+
+/// The pair staged in place in `bank_dir`, report-only; a commit cut between
+/// its two renames is finished first (see `hsm::ivd::IVD_STAGED_MANIFEST_FILE`).
+fn staged_in_dir(
+    bank_dir: &Path,
+) -> Result<Option<hsm::ivd::VerifiedManifest>, hsm::ivd::IvdError> {
+    hsm::ivd::finish_interrupted_commit(bank_dir)?;
+    hsm::ivd::read_staged_manifest_unverified(bank_dir)
+}
+
+/// What `bank_dir` serves as its installed manifest, report-only: the
+/// manifest staged in place while there is one (the update on trial), else
+/// the live one. A staged pair that cannot be read is warned about and the
+/// live one served.
+fn served_manifest(bank_dir: &Path) -> Result<hsm::ivd::VerifiedManifest, hsm::ivd::IvdError> {
+    match staged_in_dir(bank_dir) {
+        Ok(Some(staged)) => return Ok(staged),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            bank_dir = %bank_dir.display(),
+            error = %e,
+            "manifest staged in place unreadable — serving the live one",
+        ),
+    }
+    hsm::ivd::read_manifest_unverified(bank_dir)
+}
+
+/// The report-only [`InstalledFirmware`] of `bank` from its manifest `vm`.
+fn installed_firmware(bank: Bank, vm: &hsm::ivd::VerifiedManifest) -> InstalledFirmware {
+    let m = &vm.manifest;
+    let files = m
+        .files
+        .iter()
+        .map(|f| {
+            let mut sha = [0u8; 32];
+            let n = f.sha256.len().min(32);
+            sha[..n].copy_from_slice(&f.sha256[..n]);
+            InstalledFile {
+                name: f.relative_path.clone(),
+                sha256: sha,
+            }
+        })
+        .collect();
+    InstalledFirmware {
+        bank,
+        gen: m.gen,
+        files,
+        identity: ivd_identity_to_firmware(&m.identity),
+        signature: Some(vm.signature.clone()),
+        raw: Some(vm.manifest_bytes.clone()),
+    }
 }
 
 #[cfg(test)]

@@ -573,6 +573,36 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         Ok(())
     }
 
+    /// Whether an update is staged in place on this component, awaiting its
+    /// verdict (`BankProvider::staged_in_place`).
+    pub(super) fn staged_in_place(&self) -> BackendResult<bool> {
+        self.bank_provider
+            .staged_in_place()
+            .map(|staged| staged.is_some())
+            .map_err(|e| BackendError::Internal(e.to_string()))
+    }
+
+    /// Apply a verdict to an update staged in place — `verdict` is the
+    /// provider's `commit_in_place` or `rollback_in_place` — then resolve the
+    /// node transaction and drop the served-manifest cache, like the banked
+    /// verdicts do.
+    pub(super) fn settle_in_place(
+        &self,
+        verdict: impl FnOnce(&dyn machine_mgr::BankProvider) -> Result<(), BankError>,
+    ) -> BackendResult<()> {
+        verdict(self.bank_provider.as_ref()).map_err(|e| BackendError::Internal(e.to_string()))?;
+        self.resolve_node_transaction()?;
+        {
+            let nv = self
+                .nv
+                .lock()
+                .map_err(|_| BackendError::Internal("nv lock poisoned".into()))?;
+            self.refresh_did_cache_locked(&nv);
+        }
+        *self.flash_transfer.lock().unwrap() = None;
+        Ok(())
+    }
+
     // =================================================================
     // Per-component administrative state (disable/enable)
     // =================================================================

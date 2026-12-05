@@ -157,7 +157,8 @@ pub struct ComponentBanks {
     /// The other bank, `None` for a single-bank component or when the other
     /// bank has neither a readable manifest nor a staging record.
     pub inactive: Option<BankContents>,
-    /// Whether the component runs a not-yet-committed install.
+    /// Whether the component runs a not-yet-committed install, including one
+    /// staged in place ([`BankProvider::stage_in_place`]).
     pub in_trial: bool,
     /// The newly installed content needs a node reset that has not happened
     /// yet: the component's reset kind is `RequiresEcuReset` and the active
@@ -228,6 +229,10 @@ impl From<std::io::Error> for BankError {
 /// `open_staging_writer` + `commit_staged`, or `open_payload_writer`, per part
 /// (each noted in the staging record) → `seal` (marks the record sealed) →
 /// `activate` (removes the record) → (trial reboot) → `commit` | `rollback`.
+///
+/// An update whose parts are exactly what the active bank holds, under a new
+/// identity, may instead run in place: `stage_in_place` → (trial, no restart)
+/// → `commit_in_place` | `rollback_in_place`.
 pub trait BankProvider: Send + Sync {
     /// The bank currently booted / active.
     fn active_bank(&self) -> Bank;
@@ -422,5 +427,56 @@ pub trait BankProvider: Send + Sync {
         _record: Option<&StagingRecord>,
     ) -> Result<(), BankError> {
         Ok(())
+    }
+
+    /// Whether this provider can stage an update in place
+    /// ([`Self::stage_in_place`]). The engine asks before it decides how to
+    /// treat a manifest, so a provider that answers `true` must not answer
+    /// `stage_in_place` with `Unsupported` without reason. Default `false`.
+    fn supports_in_place(&self) -> bool {
+        false
+    }
+
+    /// Stage an update that changes only the identity of what the active bank
+    /// already holds — `required` is exactly the active bank's installed parts
+    /// — beside the bank's installed firmware, in the same bank: nothing is
+    /// copied, nothing activated, no generation, security floor or boot
+    /// selection moves, the other bank is not touched. From `Ok` until
+    /// [`Self::commit_in_place`] or [`Self::rollback_in_place`],
+    /// [`Self::staged_in_place`] answers the staged firmware, the bank's
+    /// installed firmware reads as it ([`Self::read_installed`]), and the
+    /// component is in trial ([`Self::banks`]); this survives a restart.
+    /// `update_id` is the client's update, when known. Default `Unsupported`.
+    fn stage_in_place(
+        &self,
+        identity: FirmwareIdentity,
+        required: &[String],
+        update_id: Option<&str>,
+    ) -> Result<(), BankError> {
+        let _ = (identity, required, update_id);
+        Err(BankError::Unsupported("staging an update in place".into()))
+    }
+
+    /// Make the firmware staged in place the bank's installed firmware.
+    /// Default `Unsupported`.
+    fn commit_in_place(&self) -> Result<(), BankError> {
+        Err(BankError::Unsupported(
+            "committing an in-place update".into(),
+        ))
+    }
+
+    /// Drop the firmware staged in place; the bank's installed firmware and
+    /// content stay as they were. Default `Unsupported`.
+    fn rollback_in_place(&self) -> Result<(), BankError> {
+        Err(BankError::Unsupported(
+            "rolling back an in-place update".into(),
+        ))
+    }
+
+    /// The firmware staged in place and awaiting its verdict, `None` when
+    /// there is none. Its presence is the durable fact that the component is
+    /// in an in-place trial. Default `Ok(None)`.
+    fn staged_in_place(&self) -> Result<Option<InstalledFirmware>, BankError> {
+        Ok(None)
     }
 }

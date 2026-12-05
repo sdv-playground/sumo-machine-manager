@@ -361,6 +361,161 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             .map_err(|e| BackendError::Internal(format!("write staging record: {e}")))
     }
 
+    /// Whether the update `manifest` declares may run in place — staged beside
+    /// the active bank's installed firmware instead of installed into the
+    /// other bank: every part (`parts`) is exactly a part the active bank's
+    /// installed manifest lists, under the same name and digest, the bank
+    /// lists no other, the security version is the active bank's, and the
+    /// provider stages in place. Only the identity can differ.
+    pub(super) fn runs_in_place(
+        &self,
+        manifest: &sumo_onboard::manifest::Manifest,
+        parts: &[usize],
+        meta: &crate::ota::ImageMeta,
+    ) -> bool {
+        if parts.is_empty() || !self.bank_provider.supports_in_place() {
+            return false;
+        }
+        let active = self.bank_provider.active_bank();
+        let same_secver = self
+            .nv
+            .lock()
+            .ok()
+            .and_then(|nv| nv.read_fw_meta(self.bank_set, active))
+            .is_some_and(|m| m.fw_secver == meta.fw_secver);
+        let Ok(installed) = self.bank_provider.read_installed(active) else {
+            return false;
+        };
+        same_secver
+            && installed.files.len() == parts.len()
+            && parts.iter().all(|&i| {
+                let name = crate::bank_spec::payload_target_name_for_id(manifest.component_id(i));
+                let digest = manifest.image_digest(i);
+                installed.files.iter().any(|f| {
+                    name.as_ref().is_ok_and(|n| *n == f.name)
+                        && digest.is_some_and(|d| d.0.bytes.as_slice() == f.sha256.as_slice())
+                })
+            })
+    }
+
+    /// The update the session holds was taken as one that may run in place,
+    /// and it does not: settle the target bank exactly as the manifest upload
+    /// does for any other update (`reconcile_staging`, then the seal when the
+    /// bank holds every part already), before a payload streams into it or
+    /// finalize copies forward. No-op for any other session.
+    pub(super) fn settle_deferred_target(&self) -> BackendResult<()> {
+        let (manifest_bytes, parts) = match self.flash_session.lock().unwrap().as_ref() {
+            Some(FlashSessionState::AwaitingPayload {
+                manifest_bytes,
+                parts,
+                in_place: true,
+                ..
+            }) => (manifest_bytes.clone(), parts.clone()),
+            _ => return Ok(()),
+        };
+        let target = self.determine_target_bank()?;
+        let envelope = sumo_codec::decode::decode_envelope(&manifest_bytes)
+            .map_err(|e| BackendError::Internal(format!("decode manifest: {e:?}")))?;
+        let kept = self.reconcile_staging(
+            target,
+            &sumo_onboard::manifest::Manifest { envelope },
+            &parts,
+        )?;
+        let all_present = {
+            let mut session = self.flash_session.lock().unwrap();
+            let all_present = match session.as_mut() {
+                Some(FlashSessionState::AwaitingPayload {
+                    parts,
+                    present,
+                    in_place,
+                    ..
+                }) => {
+                    *in_place = false;
+                    present.extend(kept.iter().map(|(i, _)| *i));
+                    absent_parts(parts, present).is_empty()
+                }
+                _ => false,
+            };
+            if all_present {
+                *session = Some(FlashSessionState::Complete);
+            }
+            all_present
+        };
+        {
+            let mut ft = self.flash_transfer.lock().unwrap();
+            if let Some(ref mut t) = *ft {
+                t.streamed_files = kept.into_iter().map(|(_, f)| f).collect();
+                if all_present {
+                    t.state = FlashState::AwaitingActivation;
+                }
+            }
+        }
+        tracing::info!(target = ?target, "update does not run in place — target bank settled");
+        if all_present {
+            self.ivd_sign_staged_bank(target)?;
+        }
+        Ok(())
+    }
+
+    /// Finalize an update that may run in place and got no payload: stage it
+    /// in place (`BankProvider::stage_in_place`) — nothing copied, nothing
+    /// activated, no NV, boot-selector or reboot-owed write, the other bank
+    /// untouched — and leave it Activated: on trial, owing no restart, until
+    /// the verdict. `Ok(true)` when staged; `Ok(false)` for any other session,
+    /// and when the provider turns it down as `Unsupported`, after settling
+    /// the target bank so the install proceeds as any other.
+    pub(super) fn finalize_in_place(&self) -> BackendResult<bool> {
+        let (manifest_bytes, parts) = match self.flash_session.lock().unwrap().as_ref() {
+            Some(FlashSessionState::AwaitingPayload {
+                manifest_bytes,
+                parts,
+                in_place: true,
+                ..
+            }) => (manifest_bytes.clone(), parts.clone()),
+            _ => return Ok(false),
+        };
+        let envelope = sumo_codec::decode::decode_envelope(&manifest_bytes)
+            .map_err(|e| BackendError::Internal(format!("decode manifest: {e:?}")))?;
+        let manifest = sumo_onboard::manifest::Manifest { envelope };
+        let required = parts
+            .iter()
+            .map(|&i| crate::bank_spec::payload_target_name_for_id(manifest.component_id(i)))
+            .collect::<BackendResult<Vec<String>>>()?;
+        let update_id = self.update_id.lock().unwrap().clone();
+        match self.bank_provider.stage_in_place(
+            self.current_install_identity(),
+            &required,
+            update_id.as_deref(),
+        ) {
+            Ok(()) => {}
+            Err(BankError::Unsupported(why)) => {
+                tracing::info!(reason = %why, "update not staged in place — installing into the target bank");
+                self.settle_deferred_target()?;
+                return Ok(false);
+            }
+            Err(e) => return Err(BackendError::Internal(format!("stage in place: {e}"))),
+        }
+        *self.flash_session.lock().unwrap() = Some(FlashSessionState::Complete);
+        if let Some(ref mut t) = *self.flash_transfer.lock().unwrap() {
+            t.state = FlashState::Activated;
+        }
+        *self.install_source.lock().unwrap() = None;
+        // The served installed manifest is the staged one now.
+        {
+            let nv = self
+                .nv
+                .lock()
+                .map_err(|_| BackendError::Internal("nv lock".into()))?;
+            self.refresh_did_cache_locked(&nv);
+        }
+        tracing::info!(
+            bank_set = ?self.bank_set,
+            bank = ?self.bank_provider.active_bank(),
+            "update staged in place — on trial, awaiting the verdict, no restart owed",
+        );
+        Ok(true)
+    }
+
     /// Whether a flash session is currently in flight.
     ///
     /// Used by destructive ops (e.g. factory_reset) that must refuse rather
@@ -686,13 +841,25 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         // `start_flash`: the parts an earlier staging left and that still
         // verify against this manifest's digests are kept; the rest of the
         // bank is cleared. An integrated envelope carries its payloads inline,
-        // so it keeps nothing.
+        // so it keeps nothing. A manifest that may run in place leaves the
+        // target bank as it stands until it turns out not to
+        // (`settle_deferred_target`).
         let target_bank = self.determine_target_bank()?;
-        let kept = self.reconcile_staging(
-            target_bank,
-            &manifest,
-            if has_integrated { &[] } else { &parts },
-        )?;
+        let in_place =
+            !has_integrated && self.runs_in_place(&manifest, &parts, &validated.image_meta);
+        let kept = if in_place {
+            tracing::info!(
+                "manifest declares exactly what the active bank holds — may run in place, \
+                 target bank left as it stands"
+            );
+            Vec::new()
+        } else {
+            self.reconcile_staging(
+                target_bank,
+                &manifest,
+                if has_integrated { &[] } else { &parts },
+            )?
+        };
 
         let id = self.next_id();
 
@@ -836,6 +1003,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     validated,
                     parts,
                     present,
+                    in_place,
                 });
             }
         }
@@ -864,6 +1032,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         stream: PackageStream,
         addressed: Option<usize>,
     ) -> BackendResult<String> {
+        // A payload for an update that might have run in place: it does not.
+        // Settle the target bank before anything streams into it.
+        self.settle_deferred_target()?;
         // Extract session state
         let (manifest_bytes, parts, present) = {
             let session = self.flash_session.lock().unwrap();

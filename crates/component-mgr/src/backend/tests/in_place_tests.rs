@@ -1,0 +1,947 @@
+// ===========================================================================
+// In-place updates — an update that only renames what the active bank holds
+// is staged beside its installed manifest, on trial without a restart.
+// ===========================================================================
+use super::super::*;
+use crate::manifest_provider::ManifestError;
+use machine_mgr::bank_provider::{BankError, BankProvider, ComponentBanks, StagingHandle};
+use machine_mgr::node_update::{NodeCoordinator, NodePhase};
+use machine_mgr::system_bank_state::{
+    InMemorySelectorStore, SharedSystemBankState, SystemBankManager,
+};
+use machine_mgr::Component as _;
+use nv_store::block::MemBlockDevice;
+use nv_store::slots;
+use nv_store::store::MIN_NV_DEVICE_SIZE;
+use sha2::{Digest, Sha256};
+use std::sync::RwLock;
+use sumo_offboard::image_builder::{ComponentSpec as SuitComponentSpec, MultiComponentBuilder};
+use sumo_offboard::keygen;
+
+/// What vm1's active bank holds, part by part.
+const VM1_PARTS: &[(&str, &[u8])] = &[
+    ("kernel", b"vm1 kernel bytes"),
+    ("rootfs.img", b"vm1 rootfs bytes"),
+];
+/// vm1's NV generation and security version for its active bank.
+const VM1_GEN: u64 = 3;
+const SECVER: u32 = 1;
+
+/// Validates anything, as an update of `release` at security version
+/// `secver` — what happens after the SUIT check is under test here.
+struct Canned {
+    secver: u32,
+    release: &'static str,
+}
+impl ManifestProvider for Canned {
+    fn validate(&self, _d: &[u8], _m: u32) -> Result<ValidatedFirmware, ManifestError> {
+        let mut image_meta = crate::ota::ImageMeta {
+            fw_secver: self.secver,
+            ..Default::default()
+        };
+        image_meta.fw_version[..self.release.len()].copy_from_slice(self.release.as_bytes());
+        Ok(ValidatedFirmware {
+            component_name: "vm1".into(),
+            manifest_type: ManifestType::Firmware,
+            image_meta,
+            image_data: Vec::new(),
+            version_display: self.release.into(),
+            release_version: Some(self.release.into()),
+            image_sha256: None,
+            image_size: None,
+            raw_envelope: None,
+            streamed_files: Vec::new(),
+            signing_time_secs: None,
+            disable_target: None,
+        })
+    }
+}
+
+/// A detached manifest for `component` declaring one payload per part.
+fn manifest_for(component: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let mut builder = MultiComponentBuilder::new()
+        .signing_time(1_700_000_000)
+        .sequence_number(2);
+    for (name, content) in parts {
+        builder = builder.add_component(SuitComponentSpec {
+            id: vec![component.into(), (*name).into()],
+            digest: Sha256::digest(content).to_vec(),
+            size: content.len() as u64,
+            uri: format!("#{name}"),
+            encryption_info: None,
+        });
+    }
+    builder.build(&key).unwrap()
+}
+
+fn stream_of(data: Vec<u8>) -> PackageStream {
+    Box::pin(futures::stream::iter(vec![Ok::<
+        bytes::Bytes,
+        Box<dyn std::error::Error + Send + Sync>,
+    >(bytes::Bytes::from(data))]))
+}
+
+fn write_bank(dir: &Path, parts: &[(&str, &[u8])]) {
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, content) in parts {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+}
+
+/// Every file of `dir`, by name.
+fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// One node: vm1 committed on bank A at gen 3 (bank B holds its previous,
+/// signed release), vm2 committed on bank A with unsigned content, a boot
+/// vector naming both, a provisioned HSM.
+struct Node {
+    tmp: tempfile::TempDir,
+    nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
+    store: InMemorySelectorStore,
+    selector: SharedSystemBankState,
+    hsm: Arc<Mutex<dyn hsm::HsmProvider>>,
+    crypto: Arc<dyn hsm::HsmCryptoProvider>,
+    keystore: PathBuf,
+    coord: Arc<NodeCoordinator>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.keystore);
+    }
+}
+
+impl Node {
+    fn new(tag: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let (hsm, crypto, keystore) = provisioned_hsm(tag);
+
+        let mut nv = NvStore::new(MemBlockDevice::new(MIN_NV_DEVICE_SIZE as usize));
+        let mut boot = NvBootState::default();
+        for set in [slots::VM1, slots::VM2] {
+            boot.banks[set.as_index()].active_bank = Bank::A;
+            boot.banks[set.as_index()].committed = true;
+        }
+        nv.write_boot_state(&mut boot).unwrap();
+        for (set, bank, gen) in [
+            (slots::VM1, Bank::A, VM1_GEN),
+            (slots::VM1, Bank::B, VM1_GEN - 1),
+            (slots::VM2, Bank::A, 1),
+        ] {
+            let mut meta = NvFwMeta {
+                fw_secver: SECVER,
+                min_security_ver: SECVER,
+                gen,
+                ..Default::default()
+            };
+            nv.write_fw_meta(set, bank, &mut meta).unwrap();
+        }
+
+        let images = tmp.path();
+        let identity = |release: &str| hsm::ivd::IvdIdentity {
+            release_version: Some(release.into()),
+            ..Default::default()
+        };
+        write_bank(&images.join("vm1/bank_a"), VM1_PARTS);
+        hsm::ivd::sign_bank_crypto_at(
+            crypto.as_ref(),
+            &images.join("vm1/bank_a"),
+            VM1_GEN,
+            identity("1.0"),
+            None,
+            Some("u-installed"),
+        )
+        .unwrap();
+        write_bank(
+            &images.join("vm1/bank_b"),
+            &[
+                ("kernel", b"previous kernel"),
+                ("rootfs.img", b"previous rootfs"),
+            ],
+        );
+        hsm::ivd::sign_bank_crypto(
+            crypto.as_ref(),
+            &images.join("vm1/bank_b"),
+            VM1_GEN - 1,
+            identity("0.9"),
+        )
+        .unwrap();
+        write_bank(&images.join("vm2/bank_a"), &[("rootfs.img", b"vm2 rootfs")]);
+
+        let store = InMemorySelectorStore::new();
+        let selector: SharedSystemBankState = Arc::new(RwLock::new(
+            SystemBankManager::load(Box::new(store.clone())).unwrap(),
+        ));
+        {
+            let mut g = selector.write().unwrap();
+            g.stage("vm1", Bank::A, BTreeMap::new());
+            g.stage("vm2", Bank::A, BTreeMap::new());
+            assert!(g.seal(None).unwrap());
+            g.commit().unwrap();
+            assert!(!g.is_trial());
+        }
+        Self {
+            tmp,
+            nv: Arc::new(Mutex::new(nv)),
+            store,
+            selector,
+            hsm,
+            crypto,
+            keystore,
+            coord: Arc::new(NodeCoordinator::new()),
+        }
+    }
+
+    fn images(&self) -> PathBuf {
+        self.tmp.path().to_path_buf()
+    }
+
+    /// The node restarted: the boot vector reloads from its store, the node
+    /// coordinator starts empty. NV and the bank dirs are what they were.
+    fn restart(&mut self) {
+        self.selector = Arc::new(RwLock::new(
+            SystemBankManager::load(Box::new(self.store.clone())).unwrap(),
+        ));
+        self.coord = Arc::new(NodeCoordinator::new());
+    }
+
+    /// The IVD provider the factory wires for `id`: on the boot vector.
+    fn provider(&self, set: BankSet, id: &str) -> IvdBankProvider<MemBlockDevice> {
+        IvdBankProvider::new(
+            self.nv.clone(),
+            set,
+            false,
+            Some(self.images()),
+            id.into(),
+            Some(self.hsm.clone()),
+            None,
+            Some(self.selector.clone()),
+        )
+        .with_hsm_crypto(self.crypto.clone())
+        .with_component_id(id)
+    }
+
+    /// A component backend for `id` (as at process start) whose manifests
+    /// validate as `release` at `secver`, over `provider`, registered with
+    /// the node coordinator.
+    fn backend_with(
+        &self,
+        set: BankSet,
+        id: &str,
+        manifest: Canned,
+        provider: Arc<dyn BankProvider>,
+    ) -> Arc<ComponentBackend<MemBlockDevice>> {
+        let backend = Arc::new(
+            ComponentBackend::with_options(
+                set,
+                self.nv.clone(),
+                Arc::new(manifest),
+                ComponentConfig::default(),
+                None,
+                Some(self.images()),
+                Some(self.hsm.clone()),
+            )
+            .with_id(id.into())
+            .with_bank_spec(crate::bank_spec::BankSetSpec {
+                dir_name: id.into(),
+            })
+            .with_hsm_crypto(self.crypto.clone())
+            .with_node_coordinator(self.coord.clone())
+            .with_bank_provider(provider),
+        );
+        crate::component_adapter::ComponentAdapter::new(backend.clone());
+        backend
+    }
+
+    fn backend(
+        &self,
+        set: BankSet,
+        id: &str,
+        secver: u32,
+        release: &'static str,
+    ) -> Arc<ComponentBackend<MemBlockDevice>> {
+        let provider = Arc::new(self.provider(set, id));
+        self.backend_with(set, id, Canned { secver, release }, provider)
+    }
+
+    fn nv_bytes(&self) -> Vec<u8> {
+        let nv = self.nv.lock().unwrap();
+        let mut buf = vec![0u8; MIN_NV_DEVICE_SIZE as usize];
+        nv.device().read(0, &mut buf).unwrap();
+        buf
+    }
+
+    /// The boot vector's cells and its write count.
+    fn selector_state(&self) -> String {
+        format!("{:?}", self.store)
+    }
+
+    /// The launch gate on vm1's active bank, with both pins as NV holds them.
+    fn launch_gate(&self) -> hsm::ivd::IvdManifest {
+        let (install_gen, committed_gen) = {
+            let nv = self.nv.lock().unwrap();
+            let state = nv.read_boot_state().unwrap();
+            let active = state.banks[slots::VM1.as_index()].active_bank;
+            (
+                nv.read_fw_meta(slots::VM1, active).unwrap().gen,
+                nv.read_fw_meta(slots::VM1, Bank::A).unwrap().gen,
+            )
+        };
+        hsm::ivd::verify_bank_crypto(
+            self.crypto.as_ref(),
+            &self.images().join("vm1/bank_a"),
+            hsm::ivd::VerifyPins {
+                expected_install_gen: Some(install_gen),
+                min_committed_gen: Some(committed_gen),
+            },
+        )
+        .expect("launch gate")
+    }
+}
+
+fn provisioned_hsm(
+    tag: &str,
+) -> (
+    Arc<Mutex<dyn hsm::HsmProvider>>,
+    Arc<dyn hsm::HsmCryptoProvider>,
+    PathBuf,
+) {
+    use hsm::payload::*;
+    use hsm_sim_backend::SimHsm;
+    let keystore = std::env::temp_dir().join(format!("component-mgr-in-place-ks-{tag}"));
+    let _ = std::fs::remove_dir_all(&keystore);
+    std::fs::create_dir_all(&keystore).unwrap();
+    let hsm = SimHsm::new(keystore.clone());
+    let ks = HsmKeystore {
+        schema_version: SCHEMA_VERSION,
+        security_version: 1,
+        identities: vec![],
+        slots: vec![KeySlot {
+            key_id: hsm::ivd::IVD_KEY_ID.to_string(),
+            key_kind: KEY_TYPE_EC_P256,
+            anchor_public_key: None,
+            allowed_guests: None,
+            allowed_ops: Some(vec![OP_SIGN, OP_VERIFY, OP_GET_PUBKEY]),
+        }],
+        certificates: Vec::new(),
+        trust_anchors: Vec::new(),
+    };
+    hsm.write_keystore(&ks).unwrap();
+    hsm.ensure_device_keys().unwrap();
+    std::fs::write(keystore.join("provision_state"), b"1\n").unwrap();
+    let crypto: Arc<dyn hsm::HsmCryptoProvider> = Arc::new(SimHsm::new(keystore.clone()));
+    (Arc::new(Mutex::new(hsm)), crypto, keystore)
+}
+
+/// Register `update_id`, open a session and upload `manifest`.
+async fn push_manifest(b: &ComponentBackend<MemBlockDevice>, update_id: &str, manifest: Vec<u8>) {
+    DiagnosticBackend::note_update_id(b, update_id)
+        .await
+        .unwrap();
+    DiagnosticBackend::start_flash(b).await.unwrap();
+    DiagnosticBackend::receive_package_stream(b, stream_of(manifest), None)
+        .await
+        .unwrap();
+}
+
+/// Push a rename of vm1 (its parts as they are, released as `2.0`) and
+/// finalize it.
+async fn rename_vm1(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    DiagnosticBackend::finalize_flash(&*vm1)
+        .await
+        .expect("a rename finalizes in place");
+    vm1
+}
+
+fn served(b: &ComponentBackend<MemBlockDevice>) -> Option<String> {
+    b.serving_release_version().unwrap()
+}
+
+fn staged_files_exist(node: &Node) -> bool {
+    let bank = node.images().join("vm1/bank_a");
+    bank.join(hsm::ivd::IVD_STAGED_MANIFEST_FILE).exists()
+        || bank.join(hsm::ivd::IVD_STAGED_SIGNATURE_FILE).exists()
+}
+
+/// The rename is staged in the active bank, served, and on trial owing no
+/// restart: nothing else on the node moved — not NV, not the boot vector,
+/// not the other bank (nor a staging record beside it), not the active
+/// bank's content or live manifest.
+#[tokio::test]
+async fn a_rename_is_staged_in_place_and_on_trial_without_a_restart() {
+    let node = Node::new("staged");
+    let images = node.images();
+    let other_before = snapshot(&images.join("vm1/bank_b"));
+    let active_before = snapshot(&images.join("vm1/bank_a"));
+    let nv_before = node.nv_bytes();
+    let selector_before = node.selector_state();
+
+    let vm1 = rename_vm1(&node).await;
+
+    assert_eq!(
+        served(&vm1).as_deref(),
+        Some("2.0"),
+        "the staged name is served"
+    );
+    assert_eq!(
+        vm1.verified_bank_identity(Bank::A)
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("2.0"),
+        "…and the identity data items follow it"
+    );
+    assert_eq!(
+        snapshot(&images.join("vm1/bank_b")),
+        other_before,
+        "other bank untouched"
+    );
+    assert!(
+        !images.join("vm1/staging-bank_b.cbor").exists(),
+        "no staging record written"
+    );
+    let mut active_after = snapshot(&images.join("vm1/bank_a"));
+    assert!(active_after
+        .remove(hsm::ivd::IVD_STAGED_MANIFEST_FILE)
+        .is_some());
+    assert!(active_after
+        .remove(hsm::ivd::IVD_STAGED_SIGNATURE_FILE)
+        .is_some());
+    assert_eq!(
+        active_after, active_before,
+        "active bank content and live pair untouched"
+    );
+    assert_eq!(node.nv_bytes(), nv_before, "NV untouched");
+    assert_eq!(
+        node.selector_state(),
+        selector_before,
+        "boot vector untouched"
+    );
+
+    let banks = vm1.bank_provider.banks().unwrap();
+    assert!(banks.in_trial && !banks.pending_reset);
+    let state = DiagnosticBackend::get_activation_state(&*vm1)
+        .await
+        .unwrap();
+    assert_eq!(state.state, FlashState::Activated);
+    assert_eq!(
+        format!("{:?}", state.reset_kind),
+        format!(
+            "{:?}",
+            machine_mgr::reset_kind_to_sovd(machine_mgr::ResetKind::None)
+        ),
+        "this update needs no reset"
+    );
+    let node_state = node.coord.node_update_state();
+    assert_eq!(node_state.phase, NodePhase::Trial);
+    assert!(node_state.reboot_owed.is_empty());
+    assert!(!super::bank_provider_injection_tests::nv_owes(&*vm1));
+
+    let held = DiagnosticBackend::held_updates(&*vm1).await.unwrap();
+    assert_eq!(held.len(), 1, "exactly one held update: {held:?}");
+    assert_eq!(held[0].id, "u-rename");
+    assert_eq!(held[0].bank, "A");
+    assert!(matches!(held[0].state, HeldState::Executed));
+
+    // A new flash is refused as during any trial.
+    let err = DiagnosticBackend::start_flash(&*vm1)
+        .await
+        .expect_err("a new flash is refused during the in-place trial");
+    assert!(
+        matches!(err, BackendError::Busy(ref m) if m.contains("in trial")),
+        "{err:?}"
+    );
+}
+
+/// Commit: the staged manifest becomes the live one; the launch gate with
+/// both pins passes before and after, NV and the boot vector never moved.
+#[tokio::test]
+async fn commit_makes_the_rename_live() {
+    let node = Node::new("commit");
+    let nv_before = node.nv_bytes();
+    let selector_before = node.selector_state();
+    let vm1 = rename_vm1(&node).await;
+    assert_eq!(
+        node.launch_gate().identity.release_version.as_deref(),
+        Some("1.0")
+    );
+
+    let adapter = crate::component_adapter::ComponentAdapter::new(vm1.clone());
+    adapter.preflight_commit().await.unwrap();
+    adapter
+        .commit_install(&machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+
+    assert_eq!(served(&vm1).as_deref(), Some("2.0"));
+    assert!(!staged_files_exist(&node));
+    let live = node.launch_gate();
+    assert_eq!(live.identity.release_version.as_deref(), Some("2.0"));
+    assert_eq!(live.update_id.as_deref(), Some("u-rename"));
+    assert_eq!(live.gen, VM1_GEN);
+    assert!(!vm1.bank_provider.banks().unwrap().in_trial);
+    assert_eq!(node.coord.node_update_state().phase, NodePhase::Idle);
+    assert_eq!(node.nv_bytes(), nv_before);
+    assert_eq!(node.selector_state(), selector_before);
+}
+
+/// Rollback: the staged manifest goes; the old name is served and the active
+/// bank is exactly what it was — nothing wiped, nothing pruned.
+#[tokio::test]
+async fn rollback_drops_the_rename_and_keeps_the_bank() {
+    let node = Node::new("rollback");
+    let images = node.images();
+    let active_before = snapshot(&images.join("vm1/bank_a"));
+    let other_before = snapshot(&images.join("vm1/bank_b"));
+    let vm1 = rename_vm1(&node).await;
+
+    crate::component_adapter::ComponentAdapter::new(vm1.clone())
+        .rollback_install(&machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+
+    assert_eq!(served(&vm1).as_deref(), Some("1.0"));
+    assert_eq!(snapshot(&images.join("vm1/bank_a")), active_before);
+    assert_eq!(snapshot(&images.join("vm1/bank_b")), other_before);
+    assert!(!vm1.bank_provider.banks().unwrap().in_trial);
+    assert_eq!(
+        node.launch_gate().identity.release_version.as_deref(),
+        Some("1.0")
+    );
+}
+
+/// The trial is a fact on disk: a process restart and a node restart both
+/// find vm1 still on trial, serving the staged name, awaiting its verdict.
+#[tokio::test]
+async fn a_restart_keeps_the_in_place_trial() {
+    let mut node = Node::new("restart");
+    drop(rename_vm1(&node).await);
+
+    for restart in ["process", "node"] {
+        if restart == "node" {
+            node.restart();
+        }
+        let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+        assert_eq!(served(&vm1).as_deref(), Some("2.0"), "{restart} restart");
+        assert!(
+            vm1.bank_provider.banks().unwrap().in_trial,
+            "{restart} restart"
+        );
+        let state = DiagnosticBackend::get_activation_state(&*vm1)
+            .await
+            .unwrap();
+        assert_eq!(state.state, FlashState::Activated, "{restart} restart");
+        assert_eq!(node.coord.node_update_state().phase, NodePhase::Trial);
+        assert!(DiagnosticBackend::start_flash(&*vm1).await.is_err());
+    }
+
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    DiagnosticBackend::commit_flash(&*vm1).await.unwrap();
+    assert_eq!(
+        node.launch_gate().identity.release_version.as_deref(),
+        Some("2.0")
+    );
+}
+
+/// A commit cut between its two renames: the bank still passes the launch
+/// gate (as the new name), and the next start finishes the commit — out of
+/// trial, nothing staged left.
+#[tokio::test]
+async fn a_commit_cut_between_its_renames_leaves_a_verifiable_bank() {
+    let node = Node::new("cut-commit");
+    let nv_before = node.nv_bytes();
+    drop(rename_vm1(&node).await);
+    let bank = node.images().join("vm1/bank_a");
+    // The first rename of the commit, then the power goes.
+    std::fs::rename(
+        bank.join(hsm::ivd::IVD_STAGED_MANIFEST_FILE),
+        bank.join(hsm::ivd::IVD_MANIFEST_FILE),
+    )
+    .unwrap();
+    assert_eq!(
+        node.launch_gate().identity.release_version.as_deref(),
+        Some("2.0")
+    );
+
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    assert!(!vm1.bank_provider.banks().unwrap().in_trial);
+    assert!(!staged_files_exist(&node), "the commit was finished");
+    assert_eq!(served(&vm1).as_deref(), Some("2.0"));
+    assert_eq!(
+        node.launch_gate().identity.release_version.as_deref(),
+        Some("2.0")
+    );
+    assert_eq!(node.nv_bytes(), nv_before);
+}
+
+/// A rename of vm1 and a real install of vm2 in one campaign: vm2 owes its
+/// restart, the staged rename persists across it, and one node verdict —
+/// every candidate preflighted, then each settled — settles both.
+async fn mixed_campaign(tag: &str, commit: bool) {
+    let mut node = Node::new(tag);
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    push_manifest(
+        &vm2,
+        "u-vm2",
+        manifest_for("vm2", &[("rootfs.img", b"vm2 rootfs")]),
+    )
+    .await;
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    DiagnosticBackend::finalize_flash(&*vm2).await.unwrap();
+    assert!(!node.images().join("vm1/staging-bank_b.cbor").exists());
+    assert_eq!(
+        crate::ota::status(&node.nv.lock().unwrap(), slots::VM2)
+            .unwrap()
+            .active_bank,
+        Bank::B,
+        "vm2 installed into its other bank"
+    );
+
+    // The node restarts for vm2.
+    drop((vm1, vm2));
+    node.restart();
+    let comps: Vec<Arc<dyn machine_mgr::Component>> = [
+        node.backend(slots::VM1, "vm1", SECVER, "2.0"),
+        node.backend(slots::VM2, "vm2", SECVER, "5.0"),
+    ]
+    .into_iter()
+    .map(|b| Arc::new(crate::component_adapter::ComponentAdapter::new(b)) as _)
+    .collect();
+    assert_eq!(
+        node.coord.node_update_state().components,
+        vec!["vm1".to_string(), "vm2".to_string()],
+        "both on trial after the restart"
+    );
+    for c in &comps {
+        let st = c
+            .activation_state()
+            .await
+            .unwrap()
+            .expect("activation state");
+        assert_eq!(
+            st.state,
+            FlashState::Activated,
+            "{} is a verdict candidate",
+            c.id()
+        );
+    }
+    let id = machine_mgr::FlashId::new("");
+    if commit {
+        for c in &comps {
+            c.preflight_commit().await.unwrap();
+        }
+        for c in &comps {
+            c.commit_install(&id).await.unwrap();
+        }
+    } else {
+        for c in &comps {
+            c.rollback_install(&id).await.unwrap();
+        }
+    }
+
+    assert!(!staged_files_exist(&node));
+    let vm1_live = node.launch_gate().identity.release_version;
+    let vm2 = crate::ota::status(&node.nv.lock().unwrap(), slots::VM2).unwrap();
+    if commit {
+        assert_eq!(vm1_live.as_deref(), Some("2.0"));
+        assert_eq!((vm2.active_bank, vm2.committed), (Bank::B, true));
+    } else {
+        assert_eq!(vm1_live.as_deref(), Some("1.0"));
+        assert_eq!((vm2.active_bank, vm2.committed), (Bank::A, true));
+    }
+    assert!(!node.selector.read().unwrap().is_trial());
+    assert_eq!(node.coord.node_update_state().phase, NodePhase::Idle);
+}
+
+#[tokio::test]
+async fn one_node_verdict_commits_a_rename_and_a_banked_install() {
+    mixed_campaign("mixed-commit", true).await;
+}
+
+#[tokio::test]
+async fn one_node_verdict_rolls_back_a_rename_and_a_banked_install() {
+    mixed_campaign("mixed-rollback", false).await;
+}
+
+/// vm1's IVD provider, with in-place staging as `supports` says and
+/// `stage_in_place` left at its `Unsupported` default — a provider that does
+/// not offer it (`supports == false`), or one that turns it down.
+struct NoInPlace {
+    inner: IvdBankProvider<MemBlockDevice>,
+    supports: bool,
+}
+impl BankProvider for NoInPlace {
+    fn active_bank(&self) -> Bank {
+        self.inner.active_bank()
+    }
+    fn selected_bank(&self) -> Option<Bank> {
+        self.inner.selected_bank()
+    }
+    fn target_bank(&self) -> Bank {
+        self.inner.target_bank()
+    }
+    fn pending_reboot(&self) -> bool {
+        self.inner.pending_reboot()
+    }
+    fn prepare_target(&self, bank: Bank) -> Result<(), BankError> {
+        self.inner.prepare_target(bank)
+    }
+    fn prune_target(&self, bank: Bank, keep: &[String]) -> Result<(), BankError> {
+        self.inner.prune_target(bank, keep)
+    }
+    fn open_staging_writer(
+        &self,
+        bank: Bank,
+    ) -> Result<(Box<dyn std::io::Write + Send>, StagingHandle), BankError> {
+        self.inner.open_staging_writer(bank)
+    }
+    fn commit_staged(&self, bank: Bank, h: StagingHandle, name: &str) -> Result<(), BankError> {
+        self.inner.commit_staged(bank, h, name)
+    }
+    fn discard_staged(&self, bank: Bank, h: StagingHandle) -> Result<(), BankError> {
+        self.inner.discard_staged(bank, h)
+    }
+    fn open_payload_writer(
+        &self,
+        bank: Bank,
+        name: &str,
+    ) -> Result<Box<dyn std::io::Write + Send>, BankError> {
+        self.inner.open_payload_writer(bank, name)
+    }
+    fn seal(
+        &self,
+        bank: Bank,
+        identity: FirmwareIdentity,
+        gen: u64,
+        required: &[String],
+    ) -> Result<(), BankError> {
+        self.inner.seal(bank, identity, gen, required)
+    }
+    fn read_installed(&self, bank: Bank) -> Result<InstalledFirmware, BankError> {
+        self.inner.read_installed(bank)
+    }
+    fn verify_payload(&self, bank: Bank, name: &str, sha: &[u8; 32]) -> Result<(), BankError> {
+        self.inner.verify_payload(bank, name, sha)
+    }
+    fn activate(&self, bank: Bank) -> Result<machine_mgr::ResetKind, BankError> {
+        self.inner.activate(bank)
+    }
+    fn commit(&self) -> Result<(), BankError> {
+        self.inner.commit()
+    }
+    fn rollback(&self) -> Result<(), BankError> {
+        self.inner.rollback()
+    }
+    fn can_persist_disabled_record(&self) -> Result<(), BankError> {
+        self.inner.can_persist_disabled_record()
+    }
+    fn write_disabled_record(&self, bank: Bank, gen: u64) -> Result<(), BankError> {
+        self.inner.write_disabled_record(bank, gen)
+    }
+    fn disabled_record(&self, bank: Bank) -> Result<Option<u64>, BankError> {
+        self.inner.disabled_record(bank)
+    }
+    fn banks(&self) -> Option<ComponentBanks> {
+        self.inner.banks()
+    }
+    fn staging_record(&self, bank: Bank) -> Result<Option<StagingRecord>, BankError> {
+        self.inner.staging_record(bank)
+    }
+    fn write_staging_record(
+        &self,
+        bank: Bank,
+        record: Option<&StagingRecord>,
+    ) -> Result<(), BankError> {
+        self.inner.write_staging_record(bank, record)
+    }
+    fn supports_in_place(&self) -> bool {
+        self.supports
+    }
+}
+
+/// The existing install of a manifest-only push of vm1: the other bank is
+/// settled (its old files pruned), the parts copied forward and sealed, NV
+/// armed on bank B, the transfer awaiting its reboot — and nothing staged in
+/// place.
+fn assert_installed_into_the_other_bank(node: &Node, vm1: &ComponentBackend<MemBlockDevice>) {
+    let images = node.images();
+    let other = snapshot(&images.join("vm1/bank_b"));
+    for (name, content) in VM1_PARTS {
+        assert_eq!(
+            other.get(*name).map(Vec::as_slice),
+            Some(*content),
+            "{name} copied forward"
+        );
+    }
+    assert!(
+        other.contains_key(hsm::ivd::IVD_MANIFEST_FILE),
+        "other bank sealed"
+    );
+    let s = crate::ota::status(&node.nv.lock().unwrap(), slots::VM1).unwrap();
+    assert_eq!((s.active_bank, s.committed), (Bank::B, false));
+    assert_eq!(
+        vm1.flash_transfer.lock().unwrap().as_ref().map(|t| t.state),
+        Some(FlashState::AwaitingReboot)
+    );
+    assert!(!staged_files_exist(node));
+}
+
+/// A provider that does not stage in place: the rename installs into the
+/// other bank exactly as before.
+#[tokio::test]
+async fn without_in_place_support_a_rename_installs_as_before() {
+    let node = Node::new("no-support");
+    let provider = Arc::new(NoInPlace {
+        inner: node.provider(slots::VM1, "vm1"),
+        supports: false,
+    });
+    let vm1 = node.backend_with(
+        slots::VM1,
+        "vm1",
+        Canned {
+            secver: SECVER,
+            release: "2.0",
+        },
+        provider,
+    );
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    assert!(
+        !snapshot(&node.images().join("vm1/bank_b")).contains_key(hsm::ivd::IVD_MANIFEST_FILE),
+        "the manifest upload settled the other bank, as before"
+    );
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    assert_installed_into_the_other_bank(&node, &vm1);
+}
+
+/// A provider that offers in-place staging and then turns it down
+/// (`Unsupported`): the other bank is settled at finalize and the update
+/// installs into it — the seal signs no leftover of the previous release.
+#[tokio::test]
+async fn a_provider_turning_the_stage_down_falls_through_to_the_install() {
+    let node = Node::new("turned-down");
+    let other_before = snapshot(&node.images().join("vm1/bank_b"));
+    let provider = Arc::new(NoInPlace {
+        inner: node.provider(slots::VM1, "vm1"),
+        supports: true,
+    });
+    let vm1 = node.backend_with(
+        slots::VM1,
+        "vm1",
+        Canned {
+            secver: SECVER,
+            release: "2.0",
+        },
+        provider,
+    );
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    assert_eq!(
+        snapshot(&node.images().join("vm1/bank_b")),
+        other_before,
+        "a candidate leaves the other bank as it stands until finalize"
+    );
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    assert_installed_into_the_other_bank(&node, &vm1);
+    let sealed = hsm::ivd::read_manifest_unverified(&node.images().join("vm1/bank_b")).unwrap();
+    assert_eq!(
+        sealed.manifest.files.len(),
+        VM1_PARTS.len(),
+        "no leftover signed"
+    );
+}
+
+/// A payload sent after all: the update does not run in place. The other
+/// bank is settled before the payload streams into it, and the update
+/// installs there.
+#[tokio::test]
+async fn a_payload_sent_after_all_installs_into_the_other_bank() {
+    let node = Node::new("payload-sent");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    DiagnosticBackend::receive_package_part(
+        &*vm1,
+        "kernel",
+        stream_of(VM1_PARTS[0].1.to_vec()),
+        None,
+    )
+    .await
+    .expect("the payload is taken");
+    assert!(
+        !snapshot(&node.images().join("vm1/bank_b")).contains_key(hsm::ivd::IVD_MANIFEST_FILE),
+        "the other bank was settled before the payload streamed in"
+    );
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    assert_installed_into_the_other_bank(&node, &vm1);
+}
+
+/// A different security version: not a rename — the manifest upload settles
+/// the other bank and finalize installs into it, as before.
+#[tokio::test]
+async fn a_different_security_version_installs_as_before() {
+    let node = Node::new("secver");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER + 1, "2.0");
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    assert!(!snapshot(&node.images().join("vm1/bank_b")).contains_key(hsm::ivd::IVD_MANIFEST_FILE));
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    assert_installed_into_the_other_bank(&node, &vm1);
+}
+
+/// One part's digest differs from what the active bank holds: not a rename.
+/// The existing path stands — the manifest upload settles the other bank and
+/// finalize refuses the part it cannot copy forward or fetch.
+#[tokio::test]
+async fn one_differing_digest_takes_the_existing_path() {
+    let node = Node::new("digest");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    let parts: &[(&str, &[u8])] = &[("kernel", b"a new kernel"), VM1_PARTS[1]];
+    push_manifest(&vm1, "u-new", manifest_for("vm1", parts)).await;
+    assert!(!snapshot(&node.images().join("vm1/bank_b")).contains_key(hsm::ivd::IVD_MANIFEST_FILE));
+    let err = DiagnosticBackend::finalize_flash(&*vm1)
+        .await
+        .expect_err("the differing part has no source");
+    assert!(
+        matches!(err, BackendError::Internal(ref m) if m.contains("reconcile refused")),
+        "{err:?}"
+    );
+    assert!(!staged_files_exist(&node));
+}
+
+/// A single-bank component never runs an update in place.
+#[tokio::test]
+async fn a_single_bank_provider_does_not_stage_in_place() {
+    let node = Node::new("single-bank");
+    let provider = IvdBankProvider::new(
+        node.nv.clone(),
+        slots::VM1,
+        true,
+        Some(node.images()),
+        "vm1".into(),
+        Some(node.hsm.clone()),
+        None,
+        None,
+    )
+    .with_hsm_crypto(node.crypto.clone());
+    assert!(!provider.supports_in_place());
+    assert!(matches!(
+        provider.stage_in_place(FirmwareIdentity::default(), &[], None),
+        Err(BankError::Unsupported(_))
+    ));
+    assert!(provider.staged_in_place().unwrap().is_none());
+    assert!(!staged_files_exist(&node));
+}
