@@ -812,7 +812,10 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
             // (which doesn't exist) → notReady, and the flash health gate fails even
             // on a healthy node. (Regression when host moved from HostBankActivator
             // in bank_activators to partition_parts — it lost its "not a VM" marker.)
-            let vm_service = if deps.bank_activators.contains_key(&spec.id)
+            // An `hsm` component is never a VM either, and has neither marker, so
+            // its type excludes it.
+            let vm_service = if spec.component_type == "hsm"
+                || deps.bank_activators.contains_key(&spec.id)
                 || deps.partition_parts.contains_key(&spec.id)
             {
                 None
@@ -1434,6 +1437,37 @@ parts:
         spec.component_type = "bank".to_string();
         let built = build_component(&spec, &deps).unwrap();
         assert!(built.component.capabilities().hsm.is_none());
+    }
+
+    /// An `hsm` component is never a vm-service guest: on a node with a
+    /// vm-service it gets no address, so its status does not wait on a guest
+    /// that never exists. A plain `bank` in the same factory is a guest and
+    /// still asks vm-service (unreachable here → `notReady`).
+    #[tokio::test]
+    async fn an_hsm_component_is_ready_on_a_node_with_a_vm_service() {
+        use sovd_core::EntityStatus;
+        let mut deps = ten_slot_deps();
+        deps.vm_service_addr = Some("127.0.0.1:1".to_string());
+
+        let mut spec = spec_on_slot("keystore", 0);
+        spec.component_type = "hsm".to_string();
+        spec.single_bank = true;
+        let hsm = build_component(&spec, &deps).unwrap().diag_backend.unwrap();
+        assert_eq!(
+            hsm.read_entity_status().await.unwrap().status,
+            EntityStatus::Ready
+        );
+        assert!(hsm.supports_restart(), "the hsm keeps its restart");
+
+        let guest = build_component(&spec_on_slot("vm1", 4), &deps)
+            .unwrap()
+            .diag_backend
+            .unwrap();
+        assert_eq!(
+            guest.read_entity_status().await.unwrap().status,
+            EntityStatus::NotReady,
+            "a bank guest still asks vm-service"
+        );
     }
 
     /// The node binary late-binds its admin gates (vm-mgr's start gate, the

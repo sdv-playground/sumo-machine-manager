@@ -8,6 +8,13 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **An `hsm` component reports `ready` on a node with a vm-service.** The factory gave it the
+  node's vm-service address, so its status asked vm-service for a guest of its name, found none,
+  and stayed `notReady`. An `hsm` component is never a guest: it now gets no vm-service address,
+  like a component with a bank activator or a raw-partition map, and reads `ready` as it already
+  did on a node without a vm-service. Its `restart` is still advertised and accepted; it now
+  completes in place instead of asking vm-service to relaunch a guest that does not exist.
+
 - **Every component is settled by the node operation.** A verdict settles the node's whole open
   transaction, so commit and rollback are node operations, never per-update ones: `verdict_scope`
   is now `node` for every component. It was derived (`node` only for a component that needs an ECU
