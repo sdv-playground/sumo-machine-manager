@@ -27,6 +27,8 @@ serde_yaml = "0.9"
 # The ended-trial test builds a boot selector over the in-memory store; the
 # re-declaration enables the seam for test builds only.
 machine-mgr = { path = "../machine-mgr", features = ["test-seams"] }
+# Entity status is read through the async `DiagnosticBackend`.
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [features]
 default = ["legacy-tree"]
