@@ -1084,3 +1084,144 @@ async fn the_plain_http_restart_client_is_plain_http_without_scopes() {
     assert_eq!(client.subject, "plain-http");
     assert!(client.scopes.is_empty());
 }
+
+/// Answers `allow` and counts the requests it was asked to authorize; open
+/// when `open`.
+struct Counting {
+    calls: std::sync::atomic::AtomicUsize,
+    allow: bool,
+    open: bool,
+}
+
+impl Counting {
+    fn new(allow: bool, open: bool) -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            allow,
+            open,
+        })
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[async_trait::async_trait]
+impl sovd_api::Authorizer for Counting {
+    async fn authorize(
+        &self,
+        _: &sovd_api::AccessRequest<'_>,
+    ) -> Result<sovd_api::ClientContext, sovd_api::AuthError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.allow {
+            Ok(sovd_api::ClientContext {
+                subject: "tester".into(),
+                scopes: Vec::new(),
+            })
+        } else {
+            Err("test: denied".into())
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+/// A write to the node's restart, with or without a bearer.
+fn restart_request(bearer: Option<&'static str>) -> sovd_api::AccessRequest<'static> {
+    sovd_api::AccessRequest {
+        bearer,
+        method: &axum::http::Method::PUT,
+        path: "/v1/status/restart",
+        component: None,
+        capability: sovd_api::Capability::ResetExecute,
+    }
+}
+
+/// Awaiting HTTPS, a request carrying a token is refused as forbidden before
+/// the node's authorizer sees it, even one that allows everything.
+#[tokio::test]
+async fn awaiting_https_a_request_with_a_token_is_refused_unseen() {
+    let inner = Counting::new(true, false);
+    let authz = node_shell::plain_http_authorizer(inner.clone(), true);
+    let Err(sovd_api::AuthError::Forbidden(msg)) =
+        authz.authorize(&restart_request(Some("Bearer x"))).await
+    else {
+        panic!("a token over plain HTTP was not refused as forbidden");
+    };
+    assert!(msg.contains("plain HTTP"), "{msg}");
+    assert_eq!(inner.calls(), 0);
+}
+
+/// Awaiting HTTPS, a request without a token gets the node's authorizer's
+/// answer, allow or deny.
+#[tokio::test]
+async fn awaiting_https_a_request_without_a_token_is_the_nodes_to_decide() {
+    let allow = Counting::new(true, false);
+    let authz = node_shell::plain_http_authorizer(allow.clone(), true);
+    let Ok(client) = authz.authorize(&restart_request(None)).await else {
+        panic!("the node's allow was not passed through");
+    };
+    assert_eq!(client.subject, "tester");
+    assert_eq!(allow.calls(), 1);
+
+    let deny = Counting::new(false, false);
+    let authz = node_shell::plain_http_authorizer(deny.clone(), true);
+    assert_eq!(
+        authz.authorize(&restart_request(None)).await.unwrap_err(),
+        sovd_api::AuthError::Unauthenticated("test: denied".into())
+    );
+    assert_eq!(deny.calls(), 1);
+}
+
+/// Awaiting HTTPS, the surface is open exactly when the node's authorizer is.
+#[test]
+fn awaiting_https_the_surface_is_open_as_the_nodes_authorizer() {
+    for open in [true, false] {
+        let authz = node_shell::plain_http_authorizer(Counting::new(false, open), true);
+        assert_eq!(authz.is_open(), open);
+    }
+}
+
+/// Not awaiting HTTPS, the node's authorizer is used as it is.
+#[test]
+fn not_awaiting_https_the_nodes_authorizer_is_kept() {
+    let general: Arc<dyn sovd_api::Authorizer> = Counting::new(true, false);
+    let authz = node_shell::plain_http_authorizer(general.clone(), false);
+    assert!(Arc::ptr_eq(&authz, &general));
+}
+
+/// Through the auth layer, awaiting HTTPS: a protected write carrying a token
+/// is 403 on `/v1` although the node's authorizer allows it; the same write
+/// without a token is the node's to allow, and passes the auth layer.
+#[tokio::test]
+async fn awaiting_https_a_write_with_a_token_is_403_on_v1() {
+    let inner = Counting::new(true, false);
+    let state = sovd_state(HashMap::new(), None)
+        .unwrap()
+        .with_authorizer(node_shell::plain_http_authorizer(inner.clone(), true));
+    let router = sovd_router(
+        &state,
+        axum::Router::new(),
+        BOOT_ID,
+        no_factory_reset(),
+        restart,
+    );
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/components/x/data/y")
+        .header(header::AUTHORIZATION, "Bearer x")
+        .body(Body::empty())
+        .unwrap();
+    let status = router.clone().oneshot(req).await.unwrap().status();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(inner.calls(), 0);
+
+    let (status, _, body) = send(&router, "PUT", "/v1/components/x/data/y").await;
+    assert!(
+        status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+        "{status}: {body}"
+    );
+    assert_eq!(inner.calls(), 1);
+}

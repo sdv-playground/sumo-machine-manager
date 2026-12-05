@@ -343,6 +343,56 @@ impl sovd_api::Authorizer for OpenRestart {
     }
 }
 
+/// The node's general authorizer, refusing every token while the node serves
+/// plain HTTP although TLS is configured (`awaits_https`); `general` itself
+/// otherwise.
+///
+/// A node with TLS configured serves plain HTTP while it is not provisioned
+/// yet, or when it has just installed its keystore and switches to HTTPS only
+/// at its next start. A bearer sent over plain HTTP is readable on the wire, so
+/// no request that carries one is accepted there: it is refused before the
+/// token is looked at. A request without a token is decided by `general` as
+/// before, so an open node stays open and a closed one still denies tokenless
+/// writes. The node restart stays reachable without a token through
+/// [`restart_authorizer`]. A node configured without TLS is not affected.
+pub fn plain_http_authorizer(
+    general: Arc<dyn sovd_api::Authorizer>,
+    awaits_https: bool,
+) -> Arc<dyn sovd_api::Authorizer> {
+    if awaits_https {
+        tracing::info!(
+            "serving plain HTTP until the switch to HTTPS: no request carrying a token is accepted"
+        );
+        Arc::new(NoTokenOverPlainHttp(general))
+    } else {
+        general
+    }
+}
+
+/// Refuses every request that carries a token and hands the rest to the inner
+/// authorizer (see [`plain_http_authorizer`]).
+struct NoTokenOverPlainHttp(Arc<dyn sovd_api::Authorizer>);
+
+#[async_trait::async_trait]
+impl sovd_api::Authorizer for NoTokenOverPlainHttp {
+    async fn authorize(
+        &self,
+        req: &sovd_api::AccessRequest<'_>,
+    ) -> Result<sovd_api::ClientContext, sovd_api::AuthError> {
+        if req.bearer.is_some() {
+            return Err(sovd_api::AuthError::Forbidden(
+                "no token is accepted over plain HTTP: restart the node so it serves HTTPS"
+                    .to_string(),
+            ));
+        }
+        self.0.authorize(req).await
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+}
+
 #[cfg(test)]
 mod restart_tests {
     #[cfg(feature = "legacy-tree")]

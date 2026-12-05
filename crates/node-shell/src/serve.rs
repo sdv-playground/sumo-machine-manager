@@ -83,6 +83,8 @@ pub struct SovdListener {
     transport: Transport,
     bind: String,
     mdns: Advertisement,
+    /// `sovd_tls` was on when the listener was bound.
+    tls_configured: bool,
 }
 
 /// A [`SovdListener`]'s mDNS advertisement, shared between its `serve` and the
@@ -191,6 +193,7 @@ impl SovdListener {
             transport,
             bind: cfg.bind.clone(),
             mdns: Advertisement(Arc::new(Mutex::new(mdns))),
+            tls_configured: cfg.sovd_tls,
         })
     }
 
@@ -204,6 +207,14 @@ impl SovdListener {
     /// Serving HTTPS (the tls-identity leaf is provisioned and `sovd_tls` on).
     pub fn is_tls(&self) -> bool {
         matches!(self.transport, Transport::Https(_))
+    }
+
+    /// Serving plain HTTP although `sovd_tls` is on: the tls-identity leaf is
+    /// not provisioned yet, or it was just installed and HTTPS starts with the
+    /// node's next start. False on HTTPS, and false for a node configured
+    /// without TLS, which serves plain HTTP by design.
+    pub fn awaits_https(&self) -> bool {
+        self.tls_configured && !self.is_tls()
     }
 
     /// Serve `router` until `shutdown` is notified, then drain in-flight
@@ -427,6 +438,7 @@ mod tests {
             )),
             bind: addr.to_string(),
             mdns: Advertisement(Arc::new(Mutex::new(None))),
+            tls_configured: true,
         };
         let shutdown = Arc::new(Notify::new());
         let task = tokio::spawn(listener.serve(axum::Router::new(), shutdown.clone()));
@@ -467,6 +479,50 @@ mod tests {
         let took = shutdown_time(&shutdown, task).await;
         assert!(took < Duration::from_secs(1), "{took:?}");
         advertisement.withdraw();
+    }
+
+    /// With `sovd_tls` on (the default) and no leaf, the plain-HTTP listener
+    /// awaits HTTPS.
+    #[tokio::test]
+    async fn with_sovd_tls_and_no_leaf_plain_http_awaits_https() {
+        let crypto: Arc<dyn hsm::HsmCryptoProvider> = Arc::new(NoLeaf);
+        let listener = SovdListener::bind(&cfg("127.0.0.1:0"), &crypto, None)
+            .await
+            .unwrap();
+        assert!(!listener.is_tls());
+        assert!(listener.awaits_https());
+    }
+
+    /// Serving HTTPS is not awaiting it. The listener is built as
+    /// `a_held_tls_connection_is_cut_after_the_grace` builds it: a leaf-less
+    /// config, never served.
+    #[test]
+    fn serving_https_does_not_await_https() {
+        let tls_cfg =
+            hsm_rustls::server_config_no_client_auth(Vec::new(), |_| Err("no key".to_string()));
+        let listener = SovdListener {
+            transport: Transport::Https(axum_server::tls_rustls::RustlsConfig::from_config(
+                Arc::new(tls_cfg),
+            )),
+            bind: "127.0.0.1:0".to_string(),
+            mdns: Advertisement(Arc::new(Mutex::new(None))),
+            tls_configured: true,
+        };
+        assert!(listener.is_tls());
+        assert!(!listener.awaits_https());
+    }
+
+    /// A node configured without TLS serves plain HTTP by design: it does not
+    /// await HTTPS.
+    #[tokio::test]
+    async fn without_sovd_tls_plain_http_does_not_await_https() {
+        let crypto: Arc<dyn hsm::HsmCryptoProvider> = Arc::new(NoLeaf);
+        let cfg: ShellConfig =
+            serde_yaml::from_str("bind: \"127.0.0.1:0\"\nsovd_mdns: false\nsovd_tls: false\n")
+                .unwrap();
+        let listener = SovdListener::bind(&cfg, &crypto, None).await.unwrap();
+        assert!(!listener.is_tls());
+        assert!(!listener.awaits_https());
     }
 
     #[tokio::test]
