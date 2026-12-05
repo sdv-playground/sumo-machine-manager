@@ -680,6 +680,175 @@ async fn one_node_verdict_rolls_back_a_rename_and_a_banked_install() {
     mixed_campaign("mixed-rollback", false).await;
 }
 
+/// The states SOVDd's prepare takes as a settled transfer — copied from
+/// `await_flash_settled` in sovd-api `src/handlers/updates.rs` (tag v0.1.19).
+const SETTLED: &[FlashState] = &[
+    FlashState::AwaitingActivation,
+    FlashState::Validated,
+    FlashState::AwaitingReboot,
+    FlashState::Activated,
+    FlashState::Complete,
+    FlashState::Committed,
+];
+
+/// The transfer state the `/updates` wire polls.
+fn flash_state(b: &ComponentBackend<MemBlockDevice>) -> Option<FlashState> {
+    b.flash_transfer.lock().unwrap().as_ref().map(|t| t.state)
+}
+
+/// Status and JSON body of `method uri`, sending `body`.
+async fn call(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: axum::body::Body,
+) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Poll the update's status until `done` holds for it.
+async fn status_until(
+    router: &axum::Router,
+    uri: &str,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    for _ in 0..2000 {
+        let (status, body) = call(router, "GET", uri, axum::body::Body::empty()).await;
+        assert_eq!(status, 200, "{body}");
+        if done(&body) || body["status"] == "failed" {
+            return body;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{uri} never settled")
+}
+
+/// A rename over the server's own `/updates` wire, as a tester drives it:
+/// register, upload the manifest, prepare (the transfer settles — nothing is
+/// owed), execute (staged in place, awaiting the verdict), one node verdict
+/// commits it and the new name is the live one.
+#[tokio::test]
+async fn a_rename_passes_prepare_and_commits_over_the_updates_wire() {
+    let node = Node::new("wire");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    let state = sovd_api::AppState::new(HashMap::from([(
+        "vm1".to_string(),
+        vm1.clone() as Arc<dyn DiagnosticBackend>,
+    )]));
+    let machine = machine_mgr::MachineRegistry::builder(machine_mgr::EntityInfo {
+        id: "node".into(),
+        name: "node".into(),
+        entity_type: "node".into(),
+        description: None,
+        href: "/v1".into(),
+        status: None,
+    })
+    .with(crate::component_adapter::ComponentAdapter::new(vm1.clone()))
+    .build()
+    .unwrap();
+    let router = sovd_api::create_router(state.clone()).merge(
+        crate::sovd::routes::node_verdict_router(Arc::new(machine), state),
+    );
+    let update = "/v1/components/vm1/updates/u-rename";
+    let status = format!("{update}/status");
+
+    let (code, body) = call(
+        &router,
+        "POST",
+        "/v1/components/vm1/updates",
+        axum::body::Body::from(r#"{"id":"u-rename"}"#),
+    )
+    .await;
+    assert_eq!(code, 201, "register: {body}");
+    let (code, body) = call(
+        &router,
+        "PUT",
+        &format!("{update}/bulk-data/manifest"),
+        axum::body::Body::from(manifest_for("vm1", VM1_PARTS)),
+    )
+    .await;
+    assert_eq!(code, 201, "manifest upload: {body}");
+
+    // A rename owes no transfer: prepare finds it settled at once.
+    let (code, body) = call(
+        &router,
+        "PUT",
+        &format!("{update}/prepare"),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(code, 202, "prepare: {body}");
+    let prepared = status_until(&router, &status, |b| b["status"] == "completed").await;
+    assert_eq!(
+        (&prepared["phase"], &prepared["status"]),
+        (&"prepare".into(), &"completed".into()),
+        "prepare: {prepared}"
+    );
+
+    let (code, body) = call(
+        &router,
+        "PUT",
+        &format!("{update}/execute"),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(code, 202, "execute: {body}");
+    let paused = status_until(&router, &status, |b| {
+        b["x-ota-substate"] == "awaiting-verdict"
+    })
+    .await;
+    assert_eq!(
+        paused["x-ota-substate"], "awaiting-verdict",
+        "execute: {paused}"
+    );
+    assert_eq!(flash_state(&vm1), Some(FlashState::Activated));
+    assert_eq!(served(&vm1).as_deref(), Some("2.0"));
+
+    let (code, body) = call(
+        &router,
+        "POST",
+        "/v1/operations/x-update-commit/executions",
+        axum::body::Body::from("{}"),
+    )
+    .await;
+    assert_eq!(code, 200, "node verdict: {body}");
+    assert_eq!(body["result"]["committed"], serde_json::json!(["vm1"]));
+    let done = status_until(&router, &status, |b| b["status"] == "completed").await;
+    assert_eq!(
+        (&done["phase"], &done["status"]),
+        (&"execute".into(), &"completed".into()),
+        "verdict: {done}"
+    );
+
+    assert!(!vm1.bank_provider.banks().unwrap().in_trial);
+    assert!(!staged_files_exist(&node));
+    let live = node.launch_gate();
+    assert_eq!(live.identity.release_version.as_deref(), Some("2.0"));
+    assert_eq!(live.update_id.as_deref(), Some("u-rename"));
+    assert_eq!(served(&vm1).as_deref(), Some("2.0"));
+}
+
 /// A provider (vm1's IVD one, the host's partition one), with in-place
 /// staging as `supports` says and `stage_in_place` left at its `Unsupported`
 /// default — a provider that does not offer it (`supports == false`), or one
@@ -827,6 +996,11 @@ async fn without_in_place_support_a_rename_installs_as_before() {
         !snapshot(&node.images().join("vm1/bank_b")).contains_key(hsm::ivd::IVD_MANIFEST_FILE),
         "the manifest upload settled the other bank, as before"
     );
+    assert_eq!(
+        flash_state(&vm1),
+        Some(FlashState::Transferring),
+        "a manifest-only push owing its parts reports them owed, as before"
+    );
     DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
     assert_installed_into_the_other_bank(&node, &vm1);
 }
@@ -856,6 +1030,11 @@ async fn a_provider_turning_the_stage_down_falls_through_to_the_install() {
         snapshot(&node.images().join("vm1/bank_b")),
         other_before,
         "a candidate leaves the other bank as it stands until finalize"
+    );
+    let state = flash_state(&vm1).expect("a transfer");
+    assert!(
+        SETTLED.contains(&state),
+        "a candidate owes no transfer: {state:?}"
     );
     DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
     assert_installed_into_the_other_bank(&node, &vm1);
@@ -891,6 +1070,71 @@ async fn a_payload_sent_after_all_installs_into_the_other_bank() {
     assert_installed_into_the_other_bank(&node, &vm1);
 }
 
+/// A payload sent after all, part by part: once the first payload settles
+/// the target bank, the candidate's transfer reports exactly what an ordinary
+/// update's does in the same place — its parts owed until the last arrives,
+/// settled after it. And an ordinary manifest-only push still settles at the
+/// upload only when every part is staged already.
+#[tokio::test]
+async fn a_payload_sent_after_all_reports_what_an_ordinary_update_does() {
+    let candidate_node = Node::new("states-candidate");
+    let ordinary_node = Node::new("states-ordinary");
+    let candidate = candidate_node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    let ordinary_backend = |node: &Node| {
+        let provider = Arc::new(NoInPlace {
+            inner: node.provider(slots::VM1, "vm1"),
+            supports: false,
+        });
+        let manifest = Canned {
+            secver: SECVER,
+            release: "2.0",
+        };
+        node.backend_with(slots::VM1, "vm1", manifest, provider)
+    };
+    let ordinary = ordinary_backend(&ordinary_node);
+    push_manifest(&candidate, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    push_manifest(&ordinary, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    let state = flash_state(&candidate).expect("a transfer");
+    assert!(
+        SETTLED.contains(&state),
+        "the candidate owes no transfer: {state:?}"
+    );
+    assert_eq!(flash_state(&ordinary), Some(FlashState::Transferring));
+
+    for (i, (name, content)) in VM1_PARTS.iter().enumerate() {
+        for b in [&candidate, &ordinary] {
+            DiagnosticBackend::receive_package_part(&**b, name, stream_of(content.to_vec()), None)
+                .await
+                .expect("the payload is taken");
+        }
+        let expected = if i + 1 < VM1_PARTS.len() {
+            FlashState::Transferring
+        } else {
+            FlashState::AwaitingActivation
+        };
+        assert_eq!(flash_state(&ordinary), Some(expected), "after {name}");
+        assert_eq!(
+            flash_state(&candidate),
+            flash_state(&ordinary),
+            "after {name}"
+        );
+    }
+
+    // The ordinary push again after a process restart: every part is staged
+    // already, so the manifest upload settles the transfer, as before.
+    drop(ordinary);
+    let again = ordinary_backend(&ordinary_node);
+    push_manifest(&again, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    assert_eq!(flash_state(&again), Some(FlashState::AwaitingActivation));
+
+    DiagnosticBackend::finalize_flash(&*candidate)
+        .await
+        .unwrap();
+    assert_installed_into_the_other_bank(&candidate_node, &candidate);
+    DiagnosticBackend::finalize_flash(&*again).await.unwrap();
+    assert_installed_into_the_other_bank(&ordinary_node, &again);
+}
+
 /// A different security version: not a rename — the manifest upload settles
 /// the other bank and finalize installs into it, as before.
 #[tokio::test]
@@ -899,6 +1143,7 @@ async fn a_different_security_version_installs_as_before() {
     let vm1 = node.backend(slots::VM1, "vm1", SECVER + 1, "2.0");
     push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
     assert!(!snapshot(&node.images().join("vm1/bank_b")).contains_key(hsm::ivd::IVD_MANIFEST_FILE));
+    assert_eq!(flash_state(&vm1), Some(FlashState::Transferring));
     DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
     assert_installed_into_the_other_bank(&node, &vm1);
 }
