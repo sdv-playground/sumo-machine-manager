@@ -301,6 +301,29 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
     ) -> Result<(), BankError> {
         self.inner.write_staging_record(bank, record)
     }
+    // An update staged in place is a signed pair beside the live one in the
+    // active bank's metadata dir, over the live pair's file list: no partition
+    // is read or written, so no record is routed or told of a seal.
+    fn supports_in_place(&self) -> bool {
+        self.inner.supports_in_place()
+    }
+    fn stage_in_place(
+        &self,
+        identity: FirmwareIdentity,
+        required: &[String],
+        update_id: Option<&str>,
+    ) -> Result<(), BankError> {
+        self.inner.stage_in_place(identity, required, update_id)
+    }
+    fn commit_in_place(&self) -> Result<(), BankError> {
+        self.inner.commit_in_place()
+    }
+    fn rollback_in_place(&self) -> Result<(), BankError> {
+        self.inner.rollback_in_place()
+    }
+    fn staged_in_place(&self) -> Result<Option<InstalledFirmware>, BankError> {
+        self.inner.staged_in_place()
+    }
 
     // --- device-facing overrides ----------------------------------------------
 

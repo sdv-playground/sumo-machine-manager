@@ -27,6 +27,14 @@ what a consumer has to touch when it moves its pin.
   Host-facing: nothing to change. An out-of-tree `BankProvider` keeps the defaults and never
   runs an update in place.
 
+- **A partition-backed component runs a rename in place too.** `PartitionBankProvider` hands the
+  five in-place methods to its inner provider: the staged pair sits beside the live one in the
+  active bank's metadata dir, over the live inventory; no partition is read or written, and the
+  other bank's metadata dir, NV and the boot selector are not touched. A payload sent after all
+  streams onto the other bank's partitions as before.
+
+  Host-facing: nothing to change.
+
 - **No token is accepted over plain HTTP while the node awaits HTTPS.** `node-shell` gains
   `SovdListener::awaits_https()` (plain HTTP although `sovd_tls` is on: the tls-identity leaf is
   not provisioned yet, or was just installed and HTTPS starts with the node's next start) and
