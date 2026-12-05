@@ -824,6 +824,13 @@ async fn a_rename_passes_prepare_and_commits_over_the_updates_wire() {
     );
     assert_eq!(flash_state(&vm1), Some(FlashState::Activated));
     assert_eq!(served(&vm1).as_deref(), Some("2.0"));
+    // The status states what the staged update owes, not what the component
+    // declared when the update was registered: a client restarts nothing.
+    assert_eq!(paused["x-ota-reset-kind"], "none", "execute: {paused}");
+    assert_eq!(
+        paused["x-update"]["reset_kind"], "none",
+        "execute: {paused}"
+    );
 
     let (code, body) = call(
         &router,
