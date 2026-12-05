@@ -8,6 +8,20 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **No token is accepted over plain HTTP while the node awaits HTTPS.** `node-shell` gains
+  `SovdListener::awaits_https()` (plain HTTP although `sovd_tls` is on: the tls-identity leaf is
+  not provisioned yet, or was just installed and HTTPS starts with the node's next start) and
+  `plain_http_authorizer(general, awaits_https)`: while the node awaits HTTPS it refuses every
+  request that carries an `Authorization` header (403 on `/v1`, 401 on `/vehicle/v1`) without
+  looking at the token, since a bearer on plain HTTP is readable on the wire; a request without
+  a token is decided by `general` as before, and the surface is open exactly when `general` is.
+  Otherwise it returns `general` itself. The node restart stays reachable without a token through
+  `restart_authorizer`. A node configured without TLS is not affected.
+
+  Host-facing: a binary wraps its general authorizer with
+  `plain_http_authorizer(general, listener.awaits_https())` to take this behaviour; nothing
+  changes until it does.
+
 - **An `hsm` component reports `ready` on a node with a vm-service.** The factory gave it the
   node's vm-service address, so its status asked vm-service for a guest of its name, found none,
   and stayed `notReady`. An `hsm` component is never a guest: it now gets no vm-service address,

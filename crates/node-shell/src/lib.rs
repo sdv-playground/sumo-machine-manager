@@ -23,6 +23,8 @@
 //!   response and the node stays up.
 //! - [`restart_authorizer`] — the restart's authorizer: the node's own on
 //!   HTTPS, open while the node serves plain HTTP.
+//! - [`plain_http_authorizer`] — the node's authorizer, refusing every token
+//!   while the node serves plain HTTP with TLS configured.
 //! - [`SovdListener`] — HTTPS from the HSM-held tls-identity leaf (else HTTP),
 //!   the mDNS advertisement on either transport, and serving until the
 //!   binary's shutdown [`Notify`](tokio::sync::Notify) fires, then a drain
@@ -97,7 +99,7 @@ pub use identity::{
     configured_identification, node_topology, prefixed_identification, read_ecu_id, sovd_state,
 };
 pub use router::{
-    auth_error_message, capability_extensions, restart_authorizer, restart_response, restart_route,
-    restart_route_prepared, sovd_router, RestartPrepare,
+    auth_error_message, capability_extensions, plain_http_authorizer, restart_authorizer,
+    restart_response, restart_route, restart_route_prepared, sovd_router, RestartPrepare,
 };
 pub use serve::{shutdown_on_signals, Advertisement, SovdListener};
