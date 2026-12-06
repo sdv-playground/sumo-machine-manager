@@ -50,9 +50,9 @@ const PARTS: [(&str, usize, u8); 3] = [
 ];
 
 /// One declared part: its payload and its two "devices" — temp files
-/// pre-sized to the payload length. `seal` hashes a device to EOF, so a
-/// device's size must equal its payload's size for the read-back verify to
-/// match (mirrors `partition_bank_provider`'s own unit tests).
+/// pre-sized to the payload length (partition-exact). `seal` and the
+/// read-back verify hash the first `size` bytes of a device, `size` being the
+/// delivered length.
 struct PartFixture {
     name: &'static str,
     payload: Vec<u8>,

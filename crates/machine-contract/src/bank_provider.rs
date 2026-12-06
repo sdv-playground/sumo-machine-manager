@@ -147,6 +147,16 @@ pub struct StagedPart {
     pub sha256: String,
 }
 
+/// One part an install delivered, as the engine received it: its on-medium
+/// name and the size and SHA-256 of the bytes delivered for it. What
+/// [`BankProvider::seal`] attests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredPart {
+    pub name: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
 /// Installed contents of each bank of one component, plus whether it is in a
 /// trial. See [`BankProvider::banks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,18 +332,22 @@ pub trait BankProvider: Send + Sync {
     /// installed-firmware record (IVD: hash the files, sign the CBOR with the
     /// `ivd-signing` key; raw kinds: write the selector/SHA sectors).
     ///
-    /// `required` is the part names this install's manifest DECLARES — the
-    /// complete inventory the sealed bank must hold. A provider that stages
-    /// into a bank dir uses it to settle each declared part Ship-or-Reuse
+    /// `required` is the parts this install's manifest DECLARES — the
+    /// complete inventory the sealed bank must hold — each with the size and
+    /// SHA-256 the install delivered for it. A provider that stages into a
+    /// bank dir uses the names to settle each declared part Ship-or-Reuse
     /// (already streamed in, else copied from the active bank); parts outside
-    /// it are never copied, since they belong to a different manifest. Empty
-    /// when the install declares no payloads (CRL / disable / HSM keystore).
+    /// it are never copied, since they belong to a different manifest. A
+    /// provider that cannot tell a part's length from its medium (a raw
+    /// partition) attests the delivered `size` bytes and refuses a digest that
+    /// differs. Empty when the install declares no payloads (CRL / disable /
+    /// HSM keystore).
     fn seal(
         &self,
         bank: Bank,
         identity: FirmwareIdentity,
         gen: u64,
-        required: &[String],
+        required: &[RequiredPart],
     ) -> Result<(), BankError>;
 
     /// Read + verify the installed firmware for `bank`. `Err(NotInstalled)` when
@@ -341,15 +355,17 @@ pub trait BankProvider: Send + Sync {
     fn read_installed(&self, bank: Bank) -> Result<InstalledFirmware, BankError>;
 
     /// Re-read a single staged payload `name` in `bank` and confirm its content
-    /// hashes to `expected_sha256` — catches on-disk corruption between the
-    /// `open_payload_writer` write and finalize (the SOVD per-part verify). The
-    /// provider knows where the bytes landed (a file in the bank dir for IVD, a
-    /// region of a raw partition for other kinds); the engine only holds the
-    /// `(bank, name)` it streamed and the digest the pipeline captured.
+    /// is `size` bytes hashing to `expected_sha256` — catches on-disk
+    /// corruption between the `open_payload_writer` write and finalize (the
+    /// SOVD per-part verify). The provider knows where the bytes landed (a file
+    /// in the bank dir for IVD, the first `size` bytes of a raw partition for
+    /// other kinds); the engine only holds the `(bank, name)` it streamed and
+    /// the size and digest the pipeline captured.
     fn verify_payload(
         &self,
         bank: Bank,
         name: &str,
+        size: u64,
         expected_sha256: &[u8; 32],
     ) -> Result<(), BankError>;
 

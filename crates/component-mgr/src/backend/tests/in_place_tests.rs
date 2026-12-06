@@ -939,15 +939,21 @@ impl<P: BankProvider> BankProvider for NoInPlace<P> {
         bank: Bank,
         identity: FirmwareIdentity,
         gen: u64,
-        required: &[String],
+        required: &[machine_mgr::RequiredPart],
     ) -> Result<(), BankError> {
         self.inner.seal(bank, identity, gen, required)
     }
     fn read_installed(&self, bank: Bank) -> Result<InstalledFirmware, BankError> {
         self.inner.read_installed(bank)
     }
-    fn verify_payload(&self, bank: Bank, name: &str, sha: &[u8; 32]) -> Result<(), BankError> {
-        self.inner.verify_payload(bank, name, sha)
+    fn verify_payload(
+        &self,
+        bank: Bank,
+        name: &str,
+        size: u64,
+        sha: &[u8; 32],
+    ) -> Result<(), BankError> {
+        self.inner.verify_payload(bank, name, size, sha)
     }
     fn activate(&self, bank: Bank) -> Result<machine_mgr::ResetKind, BankError> {
         self.inner.activate(bank)
@@ -1266,23 +1272,28 @@ impl Node {
             }
         }
         std::fs::create_dir_all(node.images().join("dev")).unwrap();
-        let names: Vec<String> = HOST_PARTS.iter().map(|(n, _)| (*n).into()).collect();
         let provider = node.host_provider();
         for (bank, gen, release) in [(Bank::A, HOST_GEN, "1.0"), (Bank::B, HOST_GEN - 1, "0.9")] {
+            let mut parts = Vec::new();
             for (name, content) in HOST_PARTS {
-                let bytes = match bank {
+                let bytes: Vec<u8> = match bank {
                     Bank::A => content.to_vec(),
                     // Partition-exact: the previous image has the size of
-                    // the current one (hash-to-EOF is the image digest).
+                    // the current one.
                     Bank::B => content.iter().map(|b| !b).collect(),
                 };
+                parts.push(machine_mgr::RequiredPart {
+                    name: (*name).into(),
+                    size: bytes.len() as u64,
+                    sha256: Sha256::digest(&bytes).into(),
+                });
                 std::fs::write(node.device(name, bank), bytes).unwrap();
             }
             let identity = FirmwareIdentity {
                 release_version: Some(release.into()),
                 ..Default::default()
             };
-            provider.seal(bank, identity, gen, &names).unwrap();
+            provider.seal(bank, identity, gen, &parts).unwrap();
         }
         {
             let mut g = node.selector.write().unwrap();

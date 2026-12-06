@@ -2,14 +2,22 @@
 //! A/B banks** that stream straight to the eMMC partition (no staging file).
 //!
 //! This is the reusable pattern behind the host OS bank today, and RT/M7 + the
-//! future bootloader bank tomorrow: a raw eMMC partition holding a
-//! **partition-exact** image (built to EXACTLY the partition size — mandatory for
-//! the raw qnx6 mount: `fs-qnx6.so` needs `num_sectors == medium size`), with no
-//! filesystem "bank dir" to boot from. The OTA payload is written ONCE, straight
-//! to the partition; the IVD manifest is computed by **hashing the partition back**
-//! (so it attests the real boot medium, catching a bad/short write), and the tiny
-//! IVD manifest + signature live in a small side dir (they can't sit in the
-//! full image or on the full partition).
+//! future bootloader bank tomorrow: a raw eMMC partition holding an image, with
+//! no filesystem "bank dir" to boot from. The OTA payload is written ONCE,
+//! straight to the partition; the seal **hashes the partition back** over the
+//! delivered length (so it attests the real boot medium, catching a bad/short
+//! write), and the tiny IVD manifest + signature live in a small side dir (they
+//! can't sit in the full image or on the full partition).
+//!
+//! # What a part's digest covers
+//! A part is attested by the SHA-256 of the **first `size` bytes** of its
+//! partition, `size` being the length the install delivered — the same check
+//! the boot stage makes. A filesystem image is normally **partition-exact**
+//! (built to EXACTLY the partition size — mandatory for the raw qnx6 mount:
+//! `fs-qnx6.so` needs `num_sectors == medium size`), so its digest covers the
+//! whole partition, as it always did. A shorter image (a bootloader on a larger
+//! partition) is attested over its own length; whatever lies beyond it on the
+//! partition is NOT covered, by the seal, the verify or the boot stage.
 //!
 //! Contrast with the file path ([`IvdBankProvider`]): that streams to
 //! `target_bank_dir/<name>` and boots the bank dir. The old host path ALSO staged
@@ -26,9 +34,10 @@
 //! - [`open_payload_writer`](PartitionBankProvider::open_payload_writer) → opens the
 //!   A/B partition device as the write sink (not a staging file).
 //! - [`seal`](PartitionBankProvider::seal) → hashes back exactly the partitions the
-//!   install DELIVERED and signs an IVD manifest over those digests (no dir-walk).
+//!   install DELIVERED, over the delivered sizes, refuses any that differ from
+//!   the delivered digests, and signs an IVD manifest over them (no dir-walk).
 //! - [`verify_payload`](PartitionBankProvider::verify_payload) → re-hashes the
-//!   partition device (partition-exact ⇒ hash-to-EOF == image hash).
+//!   first `size` bytes of the partition device.
 //!
 //! All three are **fail-closed on the part map**: a name it does not hold is
 //! refused ([`BankError::UnknownPart`]), never staged as a file. And the seal
@@ -48,7 +57,8 @@ use nv_store::block::BlockDevice;
 use nv_store::types::Bank;
 
 use machine_mgr::bank_provider::{
-    BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFirmware, StagingRecord,
+    BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFirmware, RequiredPart,
+    StagingRecord,
 };
 use machine_mgr::{ImageRecord, ResetKind};
 
@@ -201,13 +211,15 @@ impl<D: BlockDevice + Send + 'static> PartitionBankProvider<D> {
         Ok(())
     }
 
-    /// Hash a device path to EOF, streamed (never slurps the whole image). For a
-    /// partition-exact image, hash-to-EOF == the image sha256.
-    fn hash_device(path: &str) -> Result<(u64, [u8; 32]), BankError> {
+    /// Hash the first `size` bytes of a device path, streamed (never slurps the
+    /// whole image). `None` when the device holds fewer than `size` bytes.
+    fn hash_device(path: &str, size: u64) -> Result<Option<[u8; 32]>, BankError> {
+        use std::io::Read;
         let file = std::fs::File::open(path)
             .map_err(|e| BankError::Failed(format!("open {path} for hashing: {e}")))?;
-        crate::streaming::hash_reader(std::io::BufReader::new(file))
-            .map_err(|e| BankError::Failed(format!("hash {path}: {e}")))
+        let (len, sha) = crate::streaming::hash_reader(std::io::BufReader::new(file).take(size))
+            .map_err(|e| BankError::Failed(format!("hash {path}: {e}")))?;
+        Ok((len == size).then_some(sha))
     }
 }
 
@@ -372,9 +384,12 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
     }
 
     /// Seal by hashing BACK exactly the partitions `required` names — the part
-    /// inventory this install's manifest declared — and signing an IVD manifest
-    /// over those digests. No dir-walk (there are no staged files); the manifest
-    /// and its signature are written into the small metadata dir.
+    /// inventory this install's manifest declared — over each part's delivered
+    /// `size`, refusing a part whose bytes there differ from its delivered
+    /// digest, and signing an IVD manifest over the delivered `(size, sha256)`.
+    /// The seal verifies; it does not discover. No dir-walk (there are no
+    /// staged files); the manifest and its signature are written into the
+    /// small metadata dir.
     ///
     /// `required` IS the inventory, not a filter over `self.parts`: a raw
     /// partition has no Ship-or-Reuse seam (nothing copies an unchanged part
@@ -385,14 +400,14 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
         bank: Bank,
         identity: FirmwareIdentity,
         gen: u64,
-        required: &[String],
+        required: &[RequiredPart],
     ) -> Result<(), BankError> {
         // The engine's list may name a part twice (a manifest can declare the
         // same part in two components); the IVD names each part once.
-        let mut inventory: Vec<&String> = Vec::with_capacity(required.len());
-        for name in required {
-            if !inventory.contains(&name) {
-                inventory.push(name);
+        let mut inventory: Vec<&RequiredPart> = Vec::with_capacity(required.len());
+        for part in required {
+            if !inventory.iter().any(|p| p.name == part.name) {
+                inventory.push(part);
             }
         }
         if inventory.is_empty() {
@@ -414,12 +429,13 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
         // install claimed to deliver it, so a missing map entry or absent
         // device is a hard failure, not something to skip past.
         let mut files = Vec::with_capacity(inventory.len());
-        for name in &inventory {
+        for delivered in &inventory {
+            let name = &delivered.name;
             let part = self
                 .parts
                 .iter()
-                .find(|p| &p.file == *name)
-                .ok_or_else(|| BankError::UnknownPart((*name).clone()))?;
+                .find(|p| &p.file == name)
+                .ok_or_else(|| BankError::UnknownPart(name.clone()))?;
             let device = part.device(bank);
             if !std::path::Path::new(device).exists() {
                 return Err(BankError::Failed(format!(
@@ -439,16 +455,30 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
                     residue.display()
                 )));
             }
-            let (size, sha) = Self::hash_device(device)?;
+            let (size, sha) = (delivered.size, delivered.sha256);
+            let Some(on_medium) = Self::hash_device(device, size)? else {
+                return Err(BankError::Failed(format!(
+                    "partition bank seal: part '{name}': {device} holds fewer than the {size} \
+                     bytes delivered"
+                )));
+            };
+            if on_medium != sha {
+                return Err(BankError::Failed(format!(
+                    "partition bank seal: part '{name}': the first {size} bytes of {device} hash \
+                     to {} — delivered {}",
+                    hex::encode(on_medium),
+                    hex::encode(sha)
+                )));
+            }
             tracing::info!(part = %name, device = %device, size, "partition bank: hashed partition for IVD");
-            // The record learns the image from the medium BEFORE the bank is
-            // signed: a refusal aborts here, with no IvdFile pushed for the
-            // parts after this one and nothing signed below.
+            // The record learns the image BEFORE the bank is signed: a refusal
+            // aborts here, with no IvdFile pushed for the parts after this one
+            // and nothing signed below.
             if let Some(r) = &part.record {
                 r.sealed(bank, size, &sha)?;
             }
             files.push(hsm::ivd::IvdFile {
-                relative_path: (*name).clone(),
+                relative_path: name.clone(),
                 sha256: sha.to_vec(),
                 size,
             });
@@ -460,7 +490,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
             .parts
             .iter()
             .map(|p| p.file.as_str())
-            .filter(|f| !inventory.iter().any(|n| n.as_str() == *f))
+            .filter(|f| !inventory.iter().any(|p| p.name == *f))
             .collect();
         if !unattested.is_empty() {
             tracing::warn!(
@@ -517,20 +547,25 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
         Ok(())
     }
 
-    /// Verify a part by re-hashing its partition device (partition-exact ⇒
-    /// hash-to-EOF == the image hash). A name not in the part map is refused,
-    /// for the same reason the sink refuses it: there is no such part here.
+    /// Verify a part by re-hashing the first `size` bytes of its partition
+    /// device. A name not in the part map is refused, for the same reason the
+    /// sink refuses it: there is no such part here.
     fn verify_payload(
         &self,
         bank: Bank,
         name: &str,
+        size: u64,
         expected_sha256: &[u8; 32],
     ) -> Result<(), BankError> {
         let Some(part) = self.parts.iter().find(|p| p.file == name) else {
             return Err(BankError::UnknownPart(name.into()));
         };
         let device = part.device(bank);
-        let (_len, recomputed) = Self::hash_device(device)?;
+        let Some(recomputed) = Self::hash_device(device, size)? else {
+            return Err(BankError::Unverifiable(format!(
+                "{name}: partition {device} holds fewer than the {size} bytes delivered"
+            )));
+        };
         if &recomputed == expected_sha256 {
             Ok(())
         } else {
@@ -565,6 +600,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// The part `name` as the install delivered it: `bytes`.
+    fn delivered(name: &str, bytes: &[u8]) -> RequiredPart {
+        use sha2::{Digest, Sha256};
+        RequiredPart {
+            name: name.into(),
+            size: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+
+    /// The part `name` as delivered when `device` holds exactly it
+    /// (partition-exact).
+    fn delivered_as_on(name: &str, device: &std::path::Path) -> RequiredPart {
+        delivered(name, &std::fs::read(device).unwrap())
     }
 
     fn nv() -> Arc<Mutex<NvStore<MemBlockDevice>>> {
@@ -699,7 +750,7 @@ mod tests {
             Bank::A,
             FirmwareIdentity::default(),
             1,
-            &["application.img".to_string()],
+            &[delivered("application.img", payload)],
         )
         .unwrap();
 
@@ -726,13 +777,14 @@ mod tests {
             let d: [u8; 32] = h.finalize().into();
             d
         };
-        p.verify_payload(Bank::A, "application.img", &expected)
+        let size = payload.len() as u64;
+        p.verify_payload(Bank::A, "application.img", size, &expected)
             .unwrap();
 
         // A wrong digest is rejected.
         let bad = [0u8; 32];
         assert!(matches!(
-            p.verify_payload(Bank::A, "application.img", &bad),
+            p.verify_payload(Bank::A, "application.img", size, &bad),
             Err(BankError::Unverifiable(_))
         ));
     }
@@ -758,7 +810,7 @@ mod tests {
             Some(BankError::UnknownPart(name)) => assert_eq!(name, "ifs"),
             other => panic!("an unmapped part must be refused, got {other:?}"),
         }
-        match p.verify_payload(Bank::A, "ifs", &[0u8; 32]) {
+        match p.verify_payload(Bank::A, "ifs", 0, &[0u8; 32]) {
             Err(BankError::UnknownPart(name)) => assert_eq!(name, "ifs"),
             other => panic!("an unmapped part must be refused, got {other:?}"),
         }
@@ -789,7 +841,7 @@ mod tests {
             Bank::A,
             FirmwareIdentity::default(),
             1,
-            &["application.img".to_string()],
+            &[delivered_as_on("application.img", &appl)],
         )
         .unwrap();
 
@@ -831,7 +883,7 @@ mod tests {
             Bank::B,
             FirmwareIdentity::default(),
             1,
-            &["application.img".to_string()],
+            &[delivered_as_on("application.img", &appl)],
         )
         .unwrap();
         let b = p.banks().expect("banks");
@@ -857,7 +909,7 @@ mod tests {
             Bank::A,
             FirmwareIdentity::default(),
             1,
-            &["ifs".to_string()],
+            &[delivered("ifs", b"ifs image")],
         ) {
             Err(BankError::UnknownPart(name)) => assert_eq!(name, "ifs"),
             other => panic!("a required part with no mapping must be refused, got {other:?}"),
@@ -884,7 +936,7 @@ mod tests {
             Bank::A,
             FirmwareIdentity::default(),
             1,
-            &["application.img".to_string()],
+            &[delivered("application.img", b"application image")],
         ) {
             Err(BankError::Failed(msg)) => assert!(
                 msg.contains("absent-a"),
@@ -931,7 +983,10 @@ mod tests {
             Bank::A,
             FirmwareIdentity::default(),
             1,
-            &["application.img".to_string()],
+            &[delivered(
+                "application.img",
+                b"the payload, staged as a file",
+            )],
         ) {
             Err(BankError::Failed(msg)) => assert!(
                 msg.contains("staging-file residue"),
@@ -1003,9 +1058,9 @@ mod tests {
         // Models the RDB3 failure: the streaming pipeline computed the hash of the
         // FULL image, but a node reset raced the flush and only part of it landed
         // on the medium. verify_payload re-hashes what is actually on the device
-        // and must reject it — so the staged/finalized ack fails loudly (both
-        // hashes in the error) instead of sealing a partition the post-reset boot
-        // can't mount.
+        // and must reject it — so the staged/finalized ack fails loudly instead of
+        // sealing a partition the post-reset boot can't mount. The device holds
+        // fewer bytes than were delivered, so there is nothing to hash.
         let base = tmp("truncated");
         let dev_a = base.join("bankA.img");
         let full_image = vec![0xABu8; 4096];
@@ -1024,11 +1079,11 @@ mod tests {
         }];
         let p = build(base.join("images"), parts, "truncated");
 
-        match p.verify_payload(Bank::A, "application.img", &expected_full) {
+        match p.verify_payload(Bank::A, "application.img", 4096, &expected_full) {
             Err(BankError::Unverifiable(msg)) => {
                 assert!(
-                    msg.contains(&hex::encode(expected_full)),
-                    "loud failure must carry the expected hash: {msg}"
+                    msg.contains("fewer than the 4096 bytes"),
+                    "loud failure must name the delivered size: {msg}"
                 );
             }
             other => panic!("truncated partition must fail verify, got {other:?}"),
@@ -1171,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn sealed_called_once_per_part_with_hash_device_values() {
+    fn sealed_called_once_per_part_with_the_delivered_values() {
         let base = tmp("rec-sealed");
         let appl = base.join("bankA-appl.img");
         let ifs = base.join("bankA-ifs.img");
@@ -1191,7 +1246,10 @@ mod tests {
             Bank::A,
             FirmwareIdentity::default(),
             1,
-            &["application.img".to_string(), "ifs".to_string()],
+            &[
+                delivered_as_on("application.img", &appl),
+                delivered_as_on("ifs", &ifs),
+            ],
         )
         .unwrap();
 
@@ -1201,8 +1259,8 @@ mod tests {
             2,
             "one `sealed` per DELIVERED part (the undelivered one stays untouched): {calls:?}"
         );
-        // The values are what an independent read+hash of the partition gives —
-        // i.e. what came BACK off the medium, not what the wire claimed.
+        // The values are the delivered ones, which the seal confirmed against
+        // an independent read+hash of the partition.
         assert_eq!(
             calls[0],
             (
@@ -1243,7 +1301,10 @@ mod tests {
                 Bank::A,
                 FirmwareIdentity::default(),
                 1,
-                &["application.img".to_string(), "ifs".to_string()],
+                &[
+                    delivered_as_on("application.img", &appl),
+                    delivered_as_on("ifs", &ifs),
+                ],
             ),
             Err(BankError::Failed(_))
         ));
@@ -1260,6 +1321,133 @@ mod tests {
             !md.join(hsm::ivd::IVD_SIGNATURE_FILE).exists(),
             "no signature written"
         );
+        assert!(matches!(
+            p.read_installed(Bank::A),
+            Err(BankError::NotInstalled)
+        ));
+    }
+
+    /// A part shorter than its partition (a bootloader image on a larger
+    /// partition) is attested over its own length: the IVD and the record carry
+    /// the delivered `(size, sha256)`, whatever lies beyond it on the device.
+    #[test]
+    fn shorter_part_seals_with_the_delivered_size_and_digest() {
+        let base = tmp("short-part");
+        let dev_a = base.join("bankA-boot.img");
+        let image = vec![0x42u8; 3000];
+        let mut on_device = image.clone();
+        on_device.extend(vec![0xEEu8; 5192]); // stale bytes beyond the image
+        std::fs::write(&dev_a, &on_device).unwrap();
+        let rec = Arc::new(Rec::default());
+        let parts =
+            vec![part("boot.img", &dev_a, &base.join("bankB-boot.img")).with_record(rec.clone())];
+        let p = build(base.join("images"), parts, "short-part");
+
+        p.seal(
+            Bank::A,
+            FirmwareIdentity::default(),
+            1,
+            &[delivered("boot.img", &image)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            rec.calls.lock().unwrap().clone(),
+            vec![("sealed", Bank::A, Some(sha_of(&image)))],
+            "the record learns the delivered image, not the whole partition"
+        );
+        let files = p.read_installed(Bank::A).unwrap().files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "boot.img");
+        assert_eq!(
+            files[0].sha256,
+            sha_of(&image).1,
+            "the IVD attests the image"
+        );
+        p.verify_payload(Bank::A, "boot.img", 3000, &sha_of(&image).1)
+            .expect("the first 3000 bytes are the image");
+    }
+
+    /// A partition-exact image attests exactly as before: the digest of the
+    /// whole device.
+    #[test]
+    fn partition_exact_part_seals_with_the_whole_device_digest() {
+        let base = tmp("exact-part");
+        let dev_a = base.join("bankA-appl.img");
+        let image = vec![0x17u8; 4096];
+        std::fs::write(&dev_a, &image).unwrap();
+        let parts = vec![part(
+            "application.img",
+            &dev_a,
+            &base.join("bankB-appl.img"),
+        )];
+        let p = build(base.join("images"), parts, "exact-part");
+
+        p.seal(
+            Bank::A,
+            FirmwareIdentity::default(),
+            1,
+            &[delivered("application.img", &image)],
+        )
+        .unwrap();
+
+        let whole_device = sha_of(&std::fs::read(&dev_a).unwrap()).1;
+        let files = p.read_installed(Bank::A).unwrap().files;
+        assert_eq!(files[0].sha256, whole_device);
+    }
+
+    /// The seal verifies, it does not discover: when the first `size` bytes on
+    /// the device are not the delivered image, nothing is recorded or signed.
+    #[test]
+    fn seal_refuses_a_part_whose_device_differs_from_the_delivered_digest() {
+        let base = tmp("seal-mismatch");
+        let dev_a = base.join("bankA-appl.img");
+        std::fs::write(&dev_a, vec![0x01u8; 4096]).unwrap();
+        let rec = Arc::new(Rec::default());
+        let parts = vec![
+            part("application.img", &dev_a, &base.join("bankB-appl.img")).with_record(rec.clone()),
+        ];
+        let p = build(base.join("images"), parts, "seal-mismatch");
+
+        match p.seal(
+            Bank::A,
+            FirmwareIdentity::default(),
+            1,
+            &[delivered("application.img", &[0x02u8; 4096])],
+        ) {
+            Err(BankError::Failed(msg)) => assert!(msg.contains("hash"), "{msg}"),
+            other => panic!("a digest mismatch must fail the seal, got {other:?}"),
+        }
+        assert!(rec.ops().is_empty(), "nothing recorded");
+        assert!(matches!(
+            p.read_installed(Bank::A),
+            Err(BankError::NotInstalled)
+        ));
+    }
+
+    /// A device shorter than the delivered size cannot hold the image: refused.
+    #[test]
+    fn seal_refuses_a_device_shorter_than_the_delivered_size() {
+        let base = tmp("seal-short-device");
+        let dev_a = base.join("bankA-appl.img");
+        let image = vec![0x33u8; 4096];
+        std::fs::write(&dev_a, &image[..1024]).unwrap();
+        let parts = vec![part(
+            "application.img",
+            &dev_a,
+            &base.join("bankB-appl.img"),
+        )];
+        let p = build(base.join("images"), parts, "seal-short-device");
+
+        match p.seal(
+            Bank::A,
+            FirmwareIdentity::default(),
+            1,
+            &[delivered("application.img", &image)],
+        ) {
+            Err(BankError::Failed(msg)) => assert!(msg.contains("fewer than"), "{msg}"),
+            other => panic!("a short device must fail the seal, got {other:?}"),
+        }
         assert!(matches!(
             p.read_installed(Bank::A),
             Err(BankError::NotInstalled)
@@ -1413,7 +1601,7 @@ mod tests {
             Bank::A,
             FirmwareIdentity::default(),
             1,
-            &["application.img".to_string()],
+            &[delivered_as_on("application.img", &dev_a)],
         )
         .unwrap();
         p.activate(Bank::A).unwrap();

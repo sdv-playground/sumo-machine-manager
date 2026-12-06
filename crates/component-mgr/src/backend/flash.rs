@@ -298,7 +298,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             };
             match self
                 .bank_provider
-                .verify_payload(bank, &staged.name, &digest)
+                .verify_payload(bank, &staged.name, staged.size, &digest)
             {
                 Ok(()) => {
                     tracing::info!(component = i, part = %staged.name, "staged part kept — re-verified by digest");
@@ -1085,12 +1085,25 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
          -> BackendResult<String> {
             let name = crate::bank_spec::payload_target_name_for_id(manifest.component_id(i))?;
             tracing::info!(component = i, part = %name, "payload is a part already staged — accepted, discarded");
+            // A present part is in the transfer's inventory, with the size
+            // it was staged at: kept from the staging record or streamed in.
+            let size = self
+                .flash_transfer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|t| t.streamed_files.iter().find(|f| f.relative_path == name))
+                .map(|f| f.size)
+                .ok_or_else(|| {
+                    BackendError::Internal(format!("staged part {name} has no recorded size"))
+                })?;
             let id = self.next_id();
             self.uploaded_parts.lock().unwrap().insert(
                 id.clone(),
                 UploadedPartLocation::OnDisk {
                     bank: target_bank,
                     name,
+                    size,
                     inner_sha256: image_hash,
                     as_received,
                 },
@@ -1255,7 +1268,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         // belongs at ONE point before the reset, not interleaved per file here —
         // see tasks/vm-flash-durability-and-commit-witness.md.
         self.bank_provider
-            .verify_payload(target_bank, &target_name, &image_hash)
+            .verify_payload(target_bank, &target_name, image_size as u64, &image_hash)
             .map_err(|e| sink_error(&format!("staging verify {target_name}"), e))?;
 
         // Note the part beside the bank BEFORE the upload is acked, then
@@ -1337,6 +1350,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             UploadedPartLocation::OnDisk {
                 bank: target_bank,
                 name: target_name.clone(),
+                size: image_size as u64,
                 inner_sha256: image_hash,
                 as_received,
             },

@@ -253,8 +253,8 @@ pub(super) fn resolve_part(
 ///   (multi-MB; the streaming pipeline writes the decrypted +
 ///   decompressed *inner* content straight through the bank provider to
 ///   avoid doubling flash I/O).  So re-verification asks the provider to
-///   re-read the staged `(bank, name)` and compare against the inner
-///   SHA-256 the streaming pipeline captured at write time — which is
+///   re-read the staged `(bank, name)` and compare against the size and
+///   inner SHA-256 the streaming pipeline captured at write time — which is
 ///   itself the manifest's declared `image_digest`, already verified
 ///   against ciphertext during upload.  Catches on-disk corruption
 ///   between upload and finalize; doesn't and can't re-verify the
@@ -272,6 +272,7 @@ pub(super) enum UploadedPartLocation {
     OnDisk {
         bank: Bank,
         name: String,
+        size: u64,
         inner_sha256: [u8; 32],
         as_received: bool,
     },

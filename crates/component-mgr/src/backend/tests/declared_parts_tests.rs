@@ -59,14 +59,20 @@ impl BankProvider for UnknownPartProvider {
         _b: Bank,
         _i: FirmwareIdentity,
         _g: u64,
-        _r: &[String],
+        _r: &[machine_mgr::RequiredPart],
     ) -> Result<(), BankError> {
         Ok(())
     }
     fn read_installed(&self, _bank: Bank) -> Result<InstalledFirmware, BankError> {
         Err(BankError::NotInstalled)
     }
-    fn verify_payload(&self, _b: Bank, name: &str, _s: &[u8; 32]) -> Result<(), BankError> {
+    fn verify_payload(
+        &self,
+        _b: Bank,
+        name: &str,
+        _z: u64,
+        _s: &[u8; 32],
+    ) -> Result<(), BankError> {
         Err(BankError::UnknownPart(name.into()))
     }
     fn activate(&self, _bank: Bank) -> Result<ResetKind, BankError> {

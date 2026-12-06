@@ -16,7 +16,8 @@ use nv_store::slots;
 use nv_store::store::{NvStore, MIN_NV_DEVICE_SIZE};
 use nv_store::types::{Bank, NvBootState};
 
-use machine_mgr::bank_provider::{BankError, BankProvider, FirmwareIdentity};
+use machine_mgr::bank_provider::{BankError, BankProvider, FirmwareIdentity, RequiredPart};
+use sha2::Digest;
 
 use component_mgr::bank_provider::{bank_dir_name, IvdBankProvider};
 
@@ -87,8 +88,12 @@ fn identity() -> FirmwareIdentity {
 fn seal_real_bank(p: &IvdBankProvider<MemBlockDevice>, bank_dir: &Path, bank: Bank, gen: u64) {
     std::fs::create_dir_all(bank_dir).unwrap();
     std::fs::write(bank_dir.join("kernel"), b"kernel bytes").unwrap();
-    p.seal(bank, identity(), gen, &["kernel".to_string()])
-        .unwrap();
+    let kernel = RequiredPart {
+        name: "kernel".into(),
+        size: 12,
+        sha256: sha2::Sha256::digest(b"kernel bytes").into(),
+    };
+    p.seal(bank, identity(), gen, &[kernel]).unwrap();
     assert!(
         bank_dir.join(hsm::ivd::IVD_SIGNATURE_FILE).exists(),
         "precondition: the bank is sealed"
