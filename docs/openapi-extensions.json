@@ -783,7 +783,7 @@
         "properties": {
           "bank": {
             "type": "string",
-            "description": "`\"A\"` or `\"B\"`."
+            "description": "The bank's letter, `\"A\"` or `\"B\"`: a storage location on the unit. It\nsays nothing about which release the bank holds; `images` and\n`update_id` do."
           },
           "images": {
             "type": "object",
@@ -834,7 +834,7 @@
       },
       "ComponentBanksResponse": {
         "type": "object",
-        "description": "One component's entry in the `banks` member: the active bank\nand, for a two-bank component whose other bank holds an installed manifest\nor the verified parts of an update still being staged, the inactive one; `in_trial` = the component runs a not-yet-committed\ninstall. An orchestrator compares `inactive` with its intent and downloads\nonly the images that differ.",
+        "description": "One component's entry in the `banks` member: the active bank\nand, for a two-bank component whose other bank holds an installed manifest\nor the verified parts of an update still being staged, the inactive one; `in_trial` = the component runs a not-yet-committed\ninstall.\n\n\"Active\" is the bank selected for the next boot, with that bank's own\ncontent: not necessarily the bank the node is running from. The two differ\nwhile a restart is owed, for example after a rollback that has not been\nfollowed by its restart: `active` is then already the restored bank. An orchestrator compares `inactive` with its intent and downloads\nonly the images that differ.",
         "required": [
           "id",
           "active",
