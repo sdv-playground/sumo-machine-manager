@@ -219,9 +219,10 @@ pub trait Component: Send + Sync {
         Err(MachineError::NotSupported("list_keys"))
     }
 
-    /// The ECU's self-sovereign id — a thumbprint of its HSM device key, used as
-    /// the token `aud`. `None` for non-HSM components or before the device key
-    /// exists. See `component_mgr::sovd::identity`.
+    /// The ECU id, used as the token `aud`: the id the host supplies, or by
+    /// default the thumbprint of the device-decrypt key. `None` for non-HSM
+    /// components and for a unit whose id cannot be determined (served as 503).
+    /// See `component_mgr::sovd::identity`.
     async fn get_device_id(&self) -> MachineResult<Option<String>> {
         Ok(None)
     }

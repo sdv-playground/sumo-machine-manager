@@ -857,18 +857,23 @@ mod tests {
     /// first, then the anchor) is trusted with the empty audience, for the
     /// factory reset and nothing else, and a token for the thumbprint is refused
     /// (the thumbprint does not stand in). Without a recovery anchor nothing is
-    /// accepted.
+    /// accepted. Whether the device key is present or absent changes nothing.
     #[tokio::test]
     async fn an_unavailable_id_takes_the_no_id_rule() {
         let extra = recovery_extra();
         let (ks, rec) = (keystore_issuer(), recovery_issuer());
-        for (issuer_slot, clears) in [(Slot::Absent, &rec), (Slot::Has, &ks)] {
-            let hsm = FakeHsm::new(Slot::Has, issuer_slot);
+        for (device, issuer_slot, clears) in [
+            (Slot::Has, Slot::Absent, &rec),
+            (Slot::Has, Slot::Has, &ks),
+            (Slot::Absent, Slot::Absent, &rec),
+            (Slot::Absent, Slot::Has, &ks),
+        ] {
+            let hsm = FakeHsm::new(device, issuer_slot);
             let authz = build_with_id(&hsm, Some(&extra), &EcuId::Unavailable);
             let reset = token(clears, "", "factory-reset reset:execute");
             assert!(
                 accepts(authz.as_ref(), &reset, Capability::FactoryReset).await,
-                "keystore issuer {issuer_slot:?}"
+                "device key {device:?}, keystore issuer {issuer_slot:?}"
             );
             assert!(!accepts(authz.as_ref(), &reset, Capability::ResetExecute).await);
             for bearer in [
@@ -886,7 +891,48 @@ mod tests {
             ] {
                 assert!(
                     !accepts(authz.as_ref(), &bearer, Capability::FactoryReset).await,
-                    "no recovery anchor, keystore issuer {issuer_slot:?}"
+                    "no recovery anchor, device key {device:?}, keystore issuer {issuer_slot:?}"
+                );
+            }
+        }
+    }
+
+    /// An injected id with a recovery anchor is a unit with an id: the empty
+    /// audience is refused, and the recovery-anchor token for the injected id
+    /// may do exactly what it may for the thumbprint on a unit without an
+    /// injected id (the factory reset), whatever the device key.
+    #[tokio::test]
+    async fn an_injected_id_with_a_recovery_anchor() {
+        let extra = recovery_extra();
+        let rec = recovery_issuer();
+        let injected = injected_id();
+        let aud = injected.resolve(|_| None).unwrap();
+        let scope = "factory-reset reset:execute data:write";
+        let capabilities = [
+            Capability::FactoryReset,
+            Capability::ResetExecute,
+            Capability::DataWrite,
+        ];
+        let reference = build_for(&FakeHsm::new(Slot::Has, Slot::Absent), Some(&extra));
+        let for_thumbprint = token(&rec, &ecu_id(), scope);
+        for device in [Slot::Has, Slot::Absent, Slot::Unreadable] {
+            let hsm = FakeHsm::new(device, Slot::Absent);
+            let authz = build_with_id(&hsm, Some(&extra), &injected);
+            let empty = token(&rec, "", scope);
+            let for_injected = token(&rec, &aud, scope);
+            assert!(
+                accepts(authz.as_ref(), &for_injected, Capability::FactoryReset).await,
+                "device key {device:?}"
+            );
+            for capability in capabilities {
+                assert!(
+                    !accepts(authz.as_ref(), &empty, capability).await,
+                    "device key {device:?}: aud \"\" for {capability:?}"
+                );
+                assert_eq!(
+                    accepts(authz.as_ref(), &for_injected, capability).await,
+                    accepts(reference.as_ref(), &for_thumbprint, capability).await,
+                    "device key {device:?}: {capability:?}"
                 );
             }
         }
