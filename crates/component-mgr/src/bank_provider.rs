@@ -30,7 +30,7 @@ use nv_store::types::{Bank, BankSet};
 
 use machine_mgr::bank_provider::{
     BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
-    InstalledFirmware, StagedPart, StagingHandle, StagingRecord,
+    InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
 };
 use machine_mgr::{ImageEntry, ResetKind};
 
@@ -975,14 +975,16 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         bank: Bank,
         identity: FirmwareIdentity,
         gen: u64,
-        required: &[String],
+        required: &[RequiredPart],
     ) -> Result<(), BankError> {
         // Settle the declared parts the stream didn't ship, from the active
         // bank, so the signature below covers a complete bank, not a partial
         // one. No-op for full updates / single-bank / factory. This is the seed
         // step that used to sit right before `ivd_sign_staged_bank` at every
-        // engine call site.
-        self.seed_target_from_active(bank, required)?;
+        // engine call site. A file bank's sizes come from its files, so the
+        // names are all the seal reads here.
+        let names: Vec<String> = required.iter().map(|p| p.name.clone()).collect();
+        self.seed_target_from_active(bank, &names)?;
 
         // (1) Test-mode / legitimate no-op skips first — independent of HSM
         //     state (mirrors `ivd_sign_staged_bank`).
@@ -1100,6 +1102,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         &self,
         bank: Bank,
         name: &str,
+        size: u64,
         expected_sha256: &[u8; 32],
     ) -> Result<(), BankError> {
         let bank_dir = self
@@ -1115,10 +1118,15 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         let file = std::fs::File::open(&path).map_err(|e| {
             BankError::Failed(format!("verify_payload read {}: {e}", path.display()))
         })?;
-        let (_len, recomputed) = crate::streaming::hash_reader(std::io::BufReader::new(file))
+        let (len, recomputed) = crate::streaming::hash_reader(std::io::BufReader::new(file))
             .map_err(|e| {
                 BankError::Failed(format!("verify_payload read {}: {e}", path.display()))
             })?;
+        if len != size {
+            return Err(BankError::Unverifiable(format!(
+                "{name}: {len} bytes on disk vs {size} delivered"
+            )));
+        }
         if &recomputed == expected_sha256 {
             Ok(())
         } else {
@@ -2414,8 +2422,30 @@ mod tests {
         let expected: [u8; 32] = Sha256::digest(&payload).into();
 
         let p = disk_provider_no_hsm(images_dir.clone());
-        p.verify_payload(Bank::B, "rootfs.img", &expected)
+        p.verify_payload(Bank::B, "rootfs.img", payload.len() as u64, &expected)
             .expect("streamed hash of matching bytes must verify");
+
+        let _ = std::fs::remove_dir_all(&images_dir);
+    }
+
+    /// A file whose length is not the delivered size → Unverifiable, even
+    /// when its digest is the one captured.
+    #[test]
+    fn verify_payload_size_mismatch_is_unverifiable() {
+        use sha2::{Digest, Sha256};
+        let images_dir = std::env::temp_dir().join("component-mgr-verify-size");
+        let _ = std::fs::remove_dir_all(&images_dir);
+        let bank_dir = images_dir.join("vm1").join("bank_b");
+        std::fs::create_dir_all(&bank_dir).unwrap();
+        let payload = vec![0x22u8; 4096];
+        std::fs::write(bank_dir.join("rootfs.img"), &payload).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&payload).into();
+
+        let p = disk_provider_no_hsm(images_dir.clone());
+        match p.verify_payload(Bank::B, "rootfs.img", 4095, &expected) {
+            Err(BankError::Unverifiable(_)) => {}
+            other => panic!("expected Unverifiable on size mismatch, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&images_dir);
     }
@@ -2434,7 +2464,7 @@ mod tests {
         let wrong: [u8; 32] = Sha256::digest(b"not the payload").into();
 
         let p = disk_provider_no_hsm(images_dir.clone());
-        match p.verify_payload(Bank::B, "rootfs.img", &wrong) {
+        match p.verify_payload(Bank::B, "rootfs.img", payload.len() as u64, &wrong) {
             Err(BankError::Unverifiable(_)) => {}
             other => panic!("expected Unverifiable on digest mismatch, got {other:?}"),
         }
@@ -2452,7 +2482,7 @@ mod tests {
         std::fs::create_dir_all(images_dir.join("vm1").join("bank_b")).unwrap();
 
         let p = disk_provider_no_hsm(images_dir.clone());
-        match p.verify_payload(Bank::B, "absent.img", &[0u8; 32]) {
+        match p.verify_payload(Bank::B, "absent.img", 0, &[0u8; 32]) {
             Err(BankError::Failed(msg)) => {
                 assert!(msg.contains("verify_payload read"), "got: {msg}");
             }

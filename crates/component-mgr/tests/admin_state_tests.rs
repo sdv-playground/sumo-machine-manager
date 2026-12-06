@@ -15,7 +15,7 @@ use nv_store::slots;
 use nv_store::store::{NvStore, MIN_NV_DEVICE_SIZE};
 use nv_store::types::*;
 
-use machine_mgr::bank_provider::{BankProvider, FirmwareIdentity};
+use machine_mgr::bank_provider::{BankProvider, FirmwareIdentity, RequiredPart};
 use machine_mgr::{
     DeactivateError, DeactivateOutcome, Deactivator, InMemorySelectorStore, SharedSystemBankState,
     SystemBankManager,
@@ -1494,7 +1494,7 @@ async fn enact_ratchets_gen_so_the_old_ivd_pair_fails_gen_mismatch() {
             Bank::A,
             FirmwareIdentity::default(),
             old_gen,
-            &["kernel".to_string()],
+            &[kernel_part()],
         )
         .unwrap();
     let old_manifest = std::fs::read(bank_dir.join(hsm::ivd::IVD_MANIFEST_FILE)).unwrap();
@@ -1721,7 +1721,7 @@ async fn installed_manifest_shows_sentinel_when_disabled() {
                 ..Default::default()
             },
             gen,
-            &["kernel".to_string()],
+            &[kernel_part()],
         )
         .unwrap();
 
@@ -1826,4 +1826,13 @@ async fn single_bank_rt_disable_then_reenable() {
         1,
         "re-enable must not run the deactivator again"
     );
+}
+
+/// The `kernel` part as delivered: the bytes the tests above stage.
+fn kernel_part() -> RequiredPart {
+    RequiredPart {
+        name: "kernel".into(),
+        size: 12,
+        sha256: Sha256::digest(b"kernel bytes").into(),
+    }
 }

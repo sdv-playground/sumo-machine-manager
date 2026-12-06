@@ -218,17 +218,19 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         // inventory this install's manifest declares.
         let gen = self.install_gen_for(target)?;
         let identity = self.current_install_identity();
-        let required = self.declared_bank_parts();
+        let required = self.declared_bank_parts()?;
         self.bank_provider
             .seal(target, identity, gen, &required)
             .map_err(|e| BackendError::Internal(e.to_string()))
     }
 
-    /// The part names the bank being sealed must hold: the inventory this
-    /// install's manifest declares. That is exactly the flash transfer's
-    /// accumulated file list — every declared component reaches it either by
-    /// being streamed in (`handle_payload_upload`) or by being reconciled from
-    /// the active bank / CAS (`reconcile_unpushed`, folded in at transferexit).
+    /// The parts the bank being sealed must hold: the inventory this install's
+    /// manifest declares, each with the size and SHA-256 delivered for it. That
+    /// is exactly the flash transfer's accumulated file list — every declared
+    /// component reaches it either by being streamed in (`handle_payload_upload`,
+    /// the integrated envelope), by being kept from an earlier staging
+    /// (`reconcile_staging`) or by being reconciled from the active bank / CAS
+    /// (`reconcile_unpushed`, folded in at transferexit).
     ///
     /// The provider's seed uses it as the REQUIRED set: anything the active
     /// bank holds outside it belongs to a different manifest (a cross-channel
@@ -236,17 +238,29 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// may hold it through devb-loopback. Empty when the install declares no
     /// payloads (CRL / disable / HSM keystore / buffered no-transfer paths),
     /// which makes the seed a no-op.
-    pub(super) fn declared_bank_parts(&self) -> Vec<String> {
+    pub(super) fn declared_bank_parts(&self) -> BackendResult<Vec<RequiredPart>> {
         let ft = self.flash_transfer.lock().ok();
         ft.and_then(|g| {
             g.as_ref().map(|t| {
                 t.streamed_files
                     .iter()
-                    .map(|f| f.relative_path.clone())
+                    .map(|f| {
+                        let sha256 = <[u8; 32]>::try_from(f.sha256.as_slice()).map_err(|_| {
+                            BackendError::Internal(format!(
+                                "part {}: digest is not a SHA-256",
+                                f.relative_path
+                            ))
+                        })?;
+                        Ok(RequiredPart {
+                            name: f.relative_path.clone(),
+                            size: f.size,
+                            sha256,
+                        })
+                    })
                     .collect()
             })
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| Ok(Vec::new()))
     }
 
     /// Compute the install-time generation counter (`gen`) directly from NV

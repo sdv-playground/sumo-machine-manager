@@ -8,6 +8,23 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **A raw-partition part is attested over its delivered length.** `PartitionBankProvider` hashes
+  the first `size` bytes of a part's partition, `size` being the length the install delivered,
+  where it hashed the whole device. A partition-exact image (the normal filesystem case) digests
+  as before; a shorter image (e.g. a 2,814,464-byte image on a 20 MiB partition) now seals with
+  its own `(size, sha256)` — the check the boot stage makes. Bytes beyond `size` are not attested.
+  The seal verifies, it no longer discovers: a part whose first `size` bytes differ from the
+  delivered digest, or whose device is shorter, fails the seal with nothing recorded or signed;
+  the verify refuses the same. `IvdBankProvider::verify_payload` also refuses a file whose
+  length is not the delivered size. Legacy tree and `/v1` bodies are unchanged. Host-facing (the
+  trait is public — every out-of-tree `BankProvider` implementor and caller adapts at its next
+  pin bump):
+  - `BankProvider::seal(bank, identity, gen, required: &[RequiredPart])` — was `&[String]`; the
+    new `machine_contract::RequiredPart { name, size, sha256: [u8; 32] }` (re-exported by
+    `machine_mgr`) carries each declared part with its delivered size and digest.
+  - `BankProvider::verify_payload(bank, name, size: u64, expected_sha256)` — gains the
+    delivered `size`.
+
 - **A node states its update target.** A node configured with `update_target: { device,
   architecture }` serves the `identData` item `x-ota-update-target` on `/v1`
   (`GET /v1/components/{node}/data/x-ota-update-target` →

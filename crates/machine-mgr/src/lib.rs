@@ -81,7 +81,8 @@ mod tests;
 pub use bank_activator::{BankActivator, BankActivatorError};
 pub use bank_provider::{
     BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
-    InstalledFirmware, StagedPart, StagingHandle, StagingRecord, DISABLED_RECORD_PATH,
+    InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
+    DISABLED_RECORD_PATH,
 };
 pub use component::Component;
 pub use deactivator::{DeactivateError, DeactivateOutcome, Deactivator};

@@ -1671,6 +1671,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             UploadedPartLocation::OnDisk {
                 bank,
                 name,
+                size,
                 inner_sha256,
                 ..
             } => {
@@ -1680,7 +1681,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 // version used: a hash mismatch is a bad request (the data on
                 // disk is wrong), a read failure is our-fault internal.
                 self.bank_provider
-                    .verify_payload(bank, &name, &inner_sha256)
+                    .verify_payload(bank, &name, size, &inner_sha256)
                     .map_err(|e| sink_error(&format!("verify_part {file_id}"), e))
             }
         }
