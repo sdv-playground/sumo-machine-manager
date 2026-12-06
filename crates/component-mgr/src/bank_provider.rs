@@ -2031,6 +2031,212 @@ mod tests {
         assert!(!p.pending_reboot());
     }
 
+    /// A provider for `rt` over `images_dir`, running in node boot `boot-a`.
+    fn rt_provider(
+        nv: &Arc<Mutex<NvStore<MemBlockDevice>>>,
+        images_dir: &Path,
+        selector: &SharedSystemBankState,
+    ) -> IvdBankProvider<MemBlockDevice> {
+        IvdBankProvider::new(
+            Arc::clone(nv),
+            slots::RT,
+            false,
+            Some(images_dir.to_path_buf()),
+            "rt".into(),
+            None,
+            None,
+            Some(Arc::clone(selector)),
+        )
+        .with_node_boot_id(Some("boot-a".into()))
+    }
+
+    /// NV + a boot record routing `os` and `rt`, with `os` committed on A and
+    /// `rt` never installed; then a first install of `rt` (bank B signed in
+    /// `images_dir`) installed into NV and activated in boot `boot-a`, its
+    /// restart owed in the update session armed in that boot — as finalize
+    /// leaves a component that resets the node. Returns NV and the keystore
+    /// (to clean up); `name` keys the keystore.
+    fn first_install_armed_on_b(
+        name: &str,
+        record: &nv_store::InMemoryBootRecord,
+        dir: &Path,
+        images_dir: &Path,
+    ) -> (Arc<Mutex<NvStore<MemBlockDevice>>>, PathBuf) {
+        let set = slots::RT;
+        let nv = nv_with_active(set, Bank::A);
+        let selector = record_selector(record, dir);
+        {
+            let mut g = selector.write().unwrap();
+            g.stage("os", Bank::A, BTreeMap::new());
+            assert!(g.seal(None).unwrap());
+            g.commit().unwrap();
+        }
+        assert_eq!(selector.read().unwrap().active_bank("rt"), None);
+        let (_hsm, keystore) = sign_bank_dir(name, &images_dir.join("rt").join("bank_b"), 1);
+        let p = rt_provider(&nv, images_dir, &selector);
+        let installed = ota::install(
+            &mut nv.lock().unwrap(),
+            set,
+            b"img",
+            &ota::ImageMeta::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(installed.target_bank, Bank::B);
+        p.activate(Bank::B).expect("activate B");
+        assert!(selector.read().unwrap().component_in_trial("rt"));
+        assert_eq!(nv_bank_state(&nv, set), (Bank::B, false));
+        {
+            let mut nv = nv.lock().unwrap();
+            let mut s = nv.read_update_session().unwrap_or_default();
+            s.set_owed(set, true);
+            s.record_armed_boot_id(Some("boot-a"));
+            nv.write_update_session(&mut s).unwrap();
+        }
+        (nv, keystore)
+    }
+
+    fn owes(nv: &Arc<Mutex<NvStore<MemBlockDevice>>>, set: BankSet) -> bool {
+        nv.lock()
+            .unwrap()
+            .read_update_session()
+            .is_some_and(|s| s.owes(set))
+    }
+
+    #[test]
+    fn a_first_install_the_boot_stage_rolled_back_is_settled_in_nv_at_start() {
+        let set = slots::RT;
+        let dir = tempfile::tempdir().unwrap();
+        let images = tempfile::tempdir().unwrap();
+        let record = nv_store::InMemoryBootRecord::routing(["os", "rt"]);
+        let (nv, keystore) = first_install_armed_on_b(
+            "first-install-boot-stage",
+            &record,
+            dir.path(),
+            images.path(),
+        );
+
+        // The boot stage restores the committed copy, which has no rt row.
+        record.boot_stage_rollback();
+        let selector = record_selector(&record, dir.path());
+        assert_eq!(
+            selector.read().unwrap().transaction().unwrap().resolution,
+            Some(nv_store::Resolution {
+                outcome: nv_store::Outcome::RolledBack,
+                reason: nv_store::Reason::BootStage,
+            })
+        );
+        assert_eq!(selector.read().unwrap().active_bank("rt"), None);
+        assert_eq!(settle(&nv, set, &selector, "rt"), Some(Bank::A));
+        let p = rt_provider(&nv, images.path(), &selector);
+
+        assert_eq!(nv_bank_state(&nv, set), (Bank::A, true));
+        assert!(!owes(&nv, set), "the boot stage's reset was the restart");
+        assert_eq!(p.active_bank(), Bank::A);
+        assert!(!p.banks().unwrap().in_trial);
+        assert!(!p.pending_reboot());
+        assert!(matches!(
+            p.read_installed(p.active_bank()),
+            Err(BankError::NotInstalled)
+        ));
+        // The trial's content stays on B until the next flash prepares it.
+        assert!(p.read_installed(Bank::B).is_ok());
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    #[test]
+    fn a_missing_entry_without_a_header_is_left_in_nv_at_start() {
+        let set = slots::RT;
+        let dir = tempfile::tempdir().unwrap();
+        let record = nv_store::InMemoryBootRecord::routing(["os", "rt"]);
+        let nv = nv_with_active(set, Bank::A);
+        nv_enter_trial(&nv, set, Bank::B);
+        let before = nv.lock().unwrap().read_boot_state();
+        let selector = record_selector(&record, dir.path());
+        assert!(selector.read().unwrap().transaction().is_none());
+
+        assert_eq!(settle(&nv, set, &selector, "rt"), None);
+        assert_eq!(nv.lock().unwrap().read_boot_state(), before);
+        assert!(nv.lock().unwrap().read_update_session().is_none());
+    }
+
+    #[test]
+    fn a_missing_entry_after_a_verdict_rollback_is_left_in_nv_at_start() {
+        let set = slots::RT;
+        let dir = tempfile::tempdir().unwrap();
+        let images = tempfile::tempdir().unwrap();
+        let record = nv_store::InMemoryBootRecord::routing(["os", "rt"]);
+        let (nv, keystore) =
+            first_install_armed_on_b("first-install-verdict", &record, dir.path(), images.path());
+        // The vector step of a verdict rollback landed; the NV step did not.
+        {
+            let selector = record_selector(&record, dir.path());
+            selector
+                .write()
+                .unwrap()
+                .rollback(nv_store::Reason::Verdict)
+                .unwrap();
+        }
+        let selector = record_selector(&record, dir.path());
+        assert_eq!(selector.read().unwrap().active_bank("rt"), None);
+
+        assert_eq!(settle(&nv, set, &selector, "rt"), None);
+        assert_eq!(nv_bank_state(&nv, set), (Bank::B, false));
+        assert!(owes(&nv, set));
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    #[test]
+    fn a_boot_stage_rollback_of_another_trial_leaves_a_missing_entry_in_nv() {
+        let set = slots::RT;
+        let dir = tempfile::tempdir().unwrap();
+        let images = tempfile::tempdir().unwrap();
+        let record = nv_store::InMemoryBootRecord::routing(["os", "rt"]);
+        let (nv, keystore) = first_install_armed_on_b(
+            "first-install-other-trial",
+            &record,
+            dir.path(),
+            images.path(),
+        );
+        // The session was armed in another boot than the rolled-back trial.
+        {
+            let mut nv = nv.lock().unwrap();
+            let mut s = nv.read_update_session().unwrap();
+            s.record_armed_boot_id(Some("boot-older"));
+            nv.write_update_session(&mut s).unwrap();
+        }
+        record.boot_stage_rollback();
+        let selector = record_selector(&record, dir.path());
+
+        assert_eq!(settle(&nv, set, &selector, "rt"), None);
+        assert_eq!(nv_bank_state(&nv, set), (Bank::B, false));
+        assert!(owes(&nv, set));
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    #[test]
+    fn a_standing_first_install_is_left_in_nv_at_start() {
+        let set = slots::RT;
+        let dir = tempfile::tempdir().unwrap();
+        let images = tempfile::tempdir().unwrap();
+        let record = nv_store::InMemoryBootRecord::routing(["os", "rt"]);
+        let (nv, keystore) =
+            first_install_armed_on_b("first-install-standing", &record, dir.path(), images.path());
+
+        let selector = record_selector(&record, dir.path());
+        assert!(selector
+            .read()
+            .unwrap()
+            .transaction()
+            .unwrap()
+            .resolution
+            .is_none());
+        assert_eq!(settle(&nv, set, &selector, "rt"), None);
+        assert_eq!(nv_bank_state(&nv, set), (Bank::B, false));
+        assert!(owes(&nv, set));
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
     #[test]
     fn the_start_up_repair_is_keyed_by_the_component_id_not_the_dir_name() {
         let set = slots::VM1;

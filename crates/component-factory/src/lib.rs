@@ -1199,6 +1199,119 @@ mod tests {
         assert!(!banks.in_trial);
     }
 
+    /// `deps` with a first install of `vm1` armed in boot `boot-a`: NV slot 4
+    /// in trial on B, the update session owing slot 4's restart armed in that
+    /// boot (as finalize leaves it), and a boot selector over the returned
+    /// store holding `os` committed and `vm1` sealed on B in that boot — the
+    /// committed copy has no `vm1` entry. The selector is not yet in `deps`.
+    fn first_install_armed_deps() -> (
+        FactoryDeps<MemBlockDevice>,
+        machine_mgr::system_bank_state::InMemorySelectorStore,
+    ) {
+        use machine_mgr::system_bank_state::{InMemorySelectorStore, SystemBankManager};
+        let deps = ended_trial_deps();
+        {
+            let mut nv = deps.nv.lock().unwrap();
+            let mut s = nv_store::types::NvUpdateSession::default();
+            s.set_owed(BankSet(4), true);
+            s.record_armed_boot_id(Some("boot-a"));
+            nv.write_update_session(&mut s).unwrap();
+        }
+        let store = InMemorySelectorStore::new();
+        let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+        m.stage("os", Bank::A, Default::default());
+        assert!(m.seal(None).unwrap());
+        m.commit().unwrap();
+        m.stage("vm1", Bank::B, Default::default());
+        assert!(m.seal(Some("boot-a")).unwrap());
+        (deps, store)
+    }
+
+    /// The node starts over `store`: the selector is loaded and handed to the
+    /// factory, as the host does at start.
+    fn start_over(
+        deps: &mut FactoryDeps<MemBlockDevice>,
+        store: &machine_mgr::system_bank_state::InMemorySelectorStore,
+        boot_id: &str,
+    ) -> machine_mgr::SharedSystemBankState {
+        let m = machine_mgr::system_bank_state::SystemBankManager::load(Box::new(store.clone()))
+            .unwrap();
+        let selector = Arc::new(std::sync::RwLock::new(m));
+        deps.boot_selector = Some(Arc::clone(&selector));
+        deps.node_boot_id = Some(boot_id.to_string());
+        selector
+    }
+
+    fn slot_4_owed(deps: &FactoryDeps<MemBlockDevice>) -> bool {
+        deps.nv
+            .lock()
+            .unwrap()
+            .read_update_session()
+            .is_some_and(|s| s.owes(BankSet(4)))
+    }
+
+    /// The boot stage restored the committed copy — which has no `vm1` entry —
+    /// before the manager ever ran in the trial.
+    #[test]
+    fn the_factory_settles_a_first_install_the_boot_stage_rolled_back_before_building() {
+        let (mut deps, store) = first_install_armed_deps();
+        store.boot_stage_rollback();
+        let selector = start_over(&mut deps, &store, "boot-c");
+        assert_eq!(selector.read().unwrap().active_bank("vm1"), None);
+
+        let built = build_component(&spec_on_slot("vm1", 4), &deps).unwrap();
+
+        assert_eq!(slot_4_row(&deps), (Bank::A, true));
+        assert!(!slot_4_owed(&deps));
+        assert_eq!(running_bank_tag(&built), b'A', "the backend runs on A");
+        let banks = built.component.banks().unwrap();
+        assert_eq!(banks.active.bank, Bank::A);
+        assert!(!banks.in_trial);
+    }
+
+    /// The ordinary case: the node restarts into the trial and the manager
+    /// starts in it — the boot is counted and the component built with the
+    /// start-up steps the factory runs — before the boot stage ends the trial
+    /// on a later boot. Nothing in that start releases the restart owed for
+    /// the trial, so the repair at the next start still finds it.
+    #[test]
+    fn the_factory_settles_a_first_install_rolled_back_after_a_trial_boot() {
+        let (mut deps, store) = first_install_armed_deps();
+
+        // Trial boot `boot-b`: the manager starts in it.
+        let selector = start_over(&mut deps, &store, "boot-b");
+        assert!(matches!(
+            selector
+                .write()
+                .unwrap()
+                .observe_node_boot("boot-b")
+                .unwrap(),
+            machine_mgr::system_bank_state::BootObservation::Counted { trial_boots: 1 }
+        ));
+        let built = build_component(&spec_on_slot("vm1", 4), &deps).unwrap();
+        assert_eq!(slot_4_row(&deps), (Bank::B, false), "a standing trial");
+        assert!(
+            slot_4_owed(&deps),
+            "the trial boot's start releases nothing"
+        );
+        assert!(built.component.banks().unwrap().in_trial);
+        drop(built);
+
+        // The boot stage ends the trial; the manager starts in `boot-c`.
+        store.boot_stage_rollback();
+        let selector = start_over(&mut deps, &store, "boot-c");
+        assert_eq!(selector.read().unwrap().active_bank("vm1"), None);
+
+        let built = build_component(&spec_on_slot("vm1", 4), &deps).unwrap();
+
+        assert_eq!(slot_4_row(&deps), (Bank::A, true));
+        assert!(!slot_4_owed(&deps));
+        assert_eq!(running_bank_tag(&built), b'A', "the backend runs on A");
+        let banks = built.component.banks().unwrap();
+        assert_eq!(banks.active.bank, Bank::A);
+        assert!(!banks.in_trial);
+    }
+
     #[test]
     fn the_factory_leaves_a_single_bank_component_row_alone() {
         let deps = ended_trial_deps();

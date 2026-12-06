@@ -402,11 +402,23 @@ pub fn rollback<D: BlockDevice>(nv: &mut NvStore<D>, set: BankSet) -> Result<Ban
 /// bank will not boot: the row is rolled back with [`rollback`], leaving
 /// exactly what that rollback would have left.
 ///
+/// A first install has no committed entry to be restored: when the boot stage
+/// ends its trial, the selector holds no entry for the component at all. The
+/// row is rolled back then too, but only when the trial is provably this
+/// set's: the selector's header records the trial rolled back by the boot
+/// stage, and the update session still owes this set's restart and was armed
+/// in the header's boot (non-zero ids, equal) — the bit outlives the trial
+/// boots, since only a verdict or an abort clears it. The boot stage's reset
+/// was that restart, so the set's reboot-owed bit is cleared after the row. A
+/// bare missing entry never repairs — a fresh unit, a pre-seed state or a
+/// component the selector does not route has none either.
+///
 /// Returns `Ok(Some(bank))` when the row was repaired (`bank` = the committed
 /// bank it now holds), `Ok(None)` when nothing applied — NV committed or
-/// without a boot state, no selector entry for `component_id`, the selector
-/// in trial for it (a standing trial is the verdict's to settle), or the
-/// selector on X. Nothing is written then.
+/// without a boot state, no selector entry for `component_id` and no
+/// boot-stage rollback of this set's trial, the selector in trial for it (a
+/// standing trial is the verdict's to settle), or the selector on X. Nothing
+/// is written then.
 ///
 /// A start-up step: it must run before the component's backend and bank
 /// provider are constructed, because both seed their running-bank view from
@@ -422,15 +434,50 @@ pub fn settle_ended_trial<D: BlockDevice>(
         return Ok(None);
     };
     let row = &state.banks[set.as_index()];
+    if row.committed {
+        return Ok(None);
+    }
+    if selector.active_bank(component_id).is_none() {
+        return settle_ended_first_install(nv, set, selector);
+    }
     // `component_in_trial` counts an absent committed entry as a trial, so a
     // selector without a committed entry for the id never repairs.
-    if row.committed
-        || selector.active_bank(component_id) != Some(row.active_bank.other())
+    if selector.active_bank(component_id) != Some(row.active_bank.other())
         || selector.component_in_trial(component_id)
     {
         return Ok(None);
     }
     rollback(nv, set).map(Some)
+}
+
+/// [`settle_ended_trial`] for a set the selector holds no entry for: the NV
+/// row is in trial and must be attributed to a trial the boot stage rolled
+/// back before it is touched.
+fn settle_ended_first_install<D: BlockDevice>(
+    nv: &mut NvStore<D>,
+    set: BankSet,
+    selector: &machine_mgr::system_bank_state::SystemBankManager,
+) -> Result<Option<Bank>, OtaError> {
+    use machine_mgr::system_bank_state::{Outcome, Reason, Resolution};
+    let (Some(mut session), Some(t)) = (nv.read_update_session(), selector.transaction()) else {
+        return Ok(None);
+    };
+    let boot_stage_rollback = t.resolution
+        == Some(Resolution {
+            outcome: Outcome::RolledBack,
+            reason: Reason::BootStage,
+        });
+    if !session.owes(set)
+        || session.armed_boot_id == [0; 16]
+        || session.armed_boot_id != t.armed_boot_id
+        || !boot_stage_rollback
+    {
+        return Ok(None);
+    }
+    let bank = rollback(nv, set)?;
+    session.set_owed(set, false);
+    nv.write_update_session(&mut session)?;
+    Ok(Some(bank))
 }
 
 /// Start-up release of a node restart a verdict rollback left owed.
