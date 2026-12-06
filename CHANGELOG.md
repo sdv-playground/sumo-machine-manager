@@ -8,6 +8,17 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **A first install the boot stage rolled back is no longer stated as installed.** When the boot
+  stage ended the trial of a component the committed boot vector had no entry for, the restored
+  vector held none for it and `ota::settle_ended_trial` left its NV row in trial: the unit served
+  the discarded content as installed and reported no trial. The row is now rolled back at start —
+  leaving what a rollback of a first install leaves: the sibling bank, committed, nothing
+  installed — and the component's reboot-owed bit is released (the boot stage's reset was the
+  restart). Only when the trial is provably the component's: the vector's header records a
+  rollback by the boot stage and the update session owes the component's restart, armed in the
+  header's boot. A missing entry alone never repairs.
+
+  Host-facing: nothing to change.
 - **A raw-partition part is attested over its delivered length.** `PartitionBankProvider` hashes
   the first `size` bytes of a part's partition, `size` being the length the install delivered,
   where it hashed the whole device. A partition-exact image (the normal filesystem case) digests
