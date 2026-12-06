@@ -26,9 +26,6 @@ pub const NODE_ID: &str = "node";
 pub enum Kind {
     /// Two banks; an update that only renames what the active bank holds is
     /// staged in place. Activation needs a node restart.
-    BankedRenameInPlace,
-    /// Two banks; every update installs into the other bank. Activation needs
-    /// a node restart.
     Banked,
     /// One bank, written through.
     Singleshot,
@@ -54,13 +51,13 @@ pub const MEMBERS: &[Member] = &[
     Member {
         id: "alpha",
         slot: 1,
-        kind: Kind::BankedRenameInPlace,
+        kind: Kind::Banked,
         parts: &["image-1", "image-2"],
     },
     Member {
         id: "beta",
         slot: 2,
-        kind: Kind::BankedRenameInPlace,
+        kind: Kind::Banked,
         parts: &["image-1", "image-2"],
     },
     Member {

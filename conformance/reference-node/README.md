@@ -61,11 +61,13 @@ The node is `node` (`/v1/components/node`); its members are its subcomponents.
 |---------|-------------|-----------------|------------------|-------|
 | `alpha` | banked      | yes             | node restart     | |
 | `beta`  | banked      | yes             | node restart     | |
-| `gamma` | banked      | no              | node restart     | built without the HSM crypto handle (it seals through the HSM provider); a bank provider offers a rename in place only with that handle |
+| `gamma` | banked      | yes             | node restart     | |
 | `delta` | singleshot  | no              | nothing (`local`) | one bank, written through |
 | `hsm`   | singleshot  | no              | node restart     | the node's key store; provisioning installs it |
 
-`x-ota-update-mode` on each member states the same.
+`x-ota-update-mode` on each member states the same. Every banked member takes
+a rename in place; the members without one are those with a single bank
+(`delta`, `hsm`).
 
 The node states the fixed update target `device: reference`, `architecture: any`
 (`GET /v1/components/node/data/x-ota-update-target`).

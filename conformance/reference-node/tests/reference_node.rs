@@ -213,7 +213,7 @@ fn a_fresh_node_serves_its_members_and_their_factory_content() {
     for (member, expected) in [
         ("alpha", mode("banked", true, true, "requires_ecu_reset")),
         ("beta", mode("banked", true, true, "requires_ecu_reset")),
-        ("gamma", mode("banked", true, false, "requires_ecu_reset")),
+        ("gamma", mode("banked", true, true, "requires_ecu_reset")),
         ("delta", mode("singleshot", false, false, "local")),
     ] {
         assert_eq!(node.data(member, "x-ota-update-mode"), expected, "{member}");

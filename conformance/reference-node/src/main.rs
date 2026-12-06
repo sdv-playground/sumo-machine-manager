@@ -144,19 +144,21 @@ async fn run(cli: Cli) -> Result<(), String> {
     );
 
     let node_restart: Arc<dyn BankActivator> = Arc::new(NodeRestartActivator);
-    let deps = |hsm_crypto: Option<Arc<dyn HsmCryptoProvider>>| FactoryDeps {
+    let deps = FactoryDeps {
         nv: nv.clone(),
         manifest_provider: manifest_provider.clone(),
         vm_service_addr: None,
         hsm_provider: Some(hsm_provider.clone()),
-        hsm_crypto,
+        // The handle every bank seal signs with; a bank provider that holds
+        // it also stages a rename in place, so every banked member takes one.
+        hsm_crypto: Some(crypto.clone()),
         hsm_keystore: Some(keystore.clone()),
         hsm_port: 0,
         bank_activators: MEMBERS
             .iter()
             .filter_map(|m| {
                 let activator = match m.kind {
-                    Kind::BankedRenameInPlace | Kind::Banked => node_restart.clone(),
+                    Kind::Banked => node_restart.clone(),
                     Kind::Hsm => component_factory::builtin_activator("hsm-keystore")?,
                     Kind::Singleshot => return None,
                 };
@@ -184,11 +186,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     })
     .with_shared_selector(selector.clone());
     for member in MEMBERS {
-        // A rename runs in place only where the bank provider holds the HSM's
-        // crypto handle; without it the provider seals through the HSM
-        // provider instead and every update installs into the other bank.
-        let hsm_crypto = (member.kind != Kind::Banked).then(|| crypto.clone());
-        let built = build_component(&component_spec(member, &layout), &deps(hsm_crypto))
+        let built = build_component(&component_spec(member, &layout), &deps)
             .map_err(|e| format!("member '{}': {e}", member.id))?;
         builder = builder.with_arc(built.component);
         if let Some(diag) = built.diag_backend {
@@ -288,7 +286,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 /// banks under the state directory.
 fn component_spec(member: &state::Member, layout: &Layout) -> ComponentSpec {
     let (component_type, single_bank, activator) = match member.kind {
-        Kind::BankedRenameInPlace | Kind::Banked => ("bank", false, Some("node-restart")),
+        Kind::Banked => ("bank", false, Some("node-restart")),
         Kind::Singleshot => ("bank", true, None),
         Kind::Hsm => ("hsm", true, Some("hsm-keystore")),
     };
