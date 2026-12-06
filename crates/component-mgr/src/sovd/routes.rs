@@ -684,9 +684,10 @@ pub(crate) async fn hsm_csr_execute(
 
 /// Build the `x-ecu-id` route.
 ///
-/// `GET /vehicle/v1/components/hsm/x-ecu-id` → 200, body = the ECU's id (its
-/// HSM device-key thumbprint, lowercase hex) — the token `aud`. Unlike the CSR
-/// this is read-only identity, served whether or not the device is provisioned.
+/// `GET /vehicle/v1/components/hsm/x-ecu-id` → 200, body = the ECU id
+/// (lowercase hex) — the token `aud`: the id the host supplies, or by default
+/// the thumbprint of the device-decrypt key. A unit whose id cannot be
+/// determined serves none (503). Unlike the CSR this is read-only identity.
 /// Vendor extension per ISO 17978-3 §5.3.6.
 pub fn device_id_router(machine: Arc<dyn Machine>) -> Router {
     both_trees([(
@@ -705,7 +706,7 @@ pub fn device_id_router(machine: Arc<dyn Machine>) -> Router {
     path = "/components/hsm/x-ecu-id",
     tag = "x-extensions",
     responses(
-        (status = 200, description = "The ECU's id — its HSM device-key thumbprint (lowercase hex), the token `aud`. Served whether or not the device is provisioned.", content_type = "text/plain", body = String),
+        (status = 200, description = "The ECU id (lowercase hex), the token `aud`: the id the host supplies, or by default the thumbprint of the device-decrypt key. A unit whose id cannot be determined serves none (503).", content_type = "text/plain", body = String),
         (status = 503, description = "No HSM component, or the device id is unavailable.", body = String),
         (status = 500, description = "Device id read failed.", body = String),
     ),

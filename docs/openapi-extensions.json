@@ -97,7 +97,7 @@
         "operationId": "device_id",
         "responses": {
           "200": {
-            "description": "The ECU's id — its HSM device-key thumbprint (lowercase hex), the token `aud`. Served whether or not the device is provisioned.",
+            "description": "The ECU id (lowercase hex), the token `aud`: the id the host supplies, or by default the thumbprint of the device-decrypt key. A unit whose id cannot be determined serves none (503).",
             "content": {
               "text/plain": {
                 "schema": {
