@@ -119,6 +119,12 @@ members = [
     "tools/crates/policy-build",
     # Dev factory-reset capability-token minter (well-known dev key).
     "tools/crates/sumo-factory-reset-mint",
+
+    # --- conformance/ — CONFORMANCE TOOLING (not product code) ---------------
+    # The reference node a conformance suite runs update campaigns against: a
+    # SOVD node with updatable members on a plain Linux host, no hardware. It
+    # depends on the product crates; no product crate depends on it.
+    "conformance/reference-node",
 ]
 
 [workspace.package]

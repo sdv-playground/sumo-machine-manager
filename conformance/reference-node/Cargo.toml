@@ -1,0 +1,41 @@
+[package]
+name = "reference-node"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Conformance tooling: a SOVD node with updatable members that runs on a plain Linux host, without hardware, for update-campaign suites. Not a product, not for vehicles."
+publish = false
+
+[[bin]]
+name = "reference-node"
+path = "src/main.rs"
+
+# The product crates the node is built from. Each is taken with
+# `default-features = false`: the node serves `/v1` only, so no crate turns
+# the legacy tree on (see component-mgr's `legacy-tree` comment).
+[dependencies]
+component-factory = { path = "../../crates/component-factory", default-features = false }
+component-mgr = { path = "../../crates/component-mgr", default-features = false }
+machine-mgr = { path = "../../crates/machine-mgr" }
+node-shell = { path = "../../crates/node-shell", default-features = false }
+nv-store = { path = "../../crates/nv-store" }
+hsm = { path = "../../crates/hsm", features = ["crypto"] }
+# The repo's simulated HSM, in process: the node's device keys and key store
+# live in the state directory.
+hsm-sim-backend = { path = "../../tools/crates/hsm-sim-backend" }
+sovd-api = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.22", default-features = false }
+sovd-core = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.22" }
+# The content-key unwrap the update manifests' decryptor takes.
+sumo-onboard = { git = "https://github.com/tr-sdv-sandbox/sumo-rs.git", tag = "v0.1.3" }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
