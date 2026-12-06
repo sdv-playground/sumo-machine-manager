@@ -28,6 +28,10 @@ target/debug/reference-node --state /tmp/reference-node --bind 127.0.0.1:4000
   (NV store, HSM key store, banks, boot vector). Created on the first start,
   reused afterwards. Delete it to get a factory-fresh node.
 - `--bind <addr:port>` — default `127.0.0.1:4000`.
+- `--identification <id>` — the identification the node states, verbatim
+  (`x-identification` on `GET /v1/components/node`). Without it the node
+  states `reference-<first 16 hex of the ECU id>`; a factory-fresh node
+  already has its ECU id, so it always states one.
 
 It serves `/v1` in node form over plain HTTP; no token is required. Logs go to
 stderr (`RUST_LOG` filters them); the start line names the address, the state

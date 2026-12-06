@@ -20,23 +20,32 @@ struct Node {
     state: PathBuf,
     base: String,
     bind: String,
+    /// The arguments after `--state` and `--bind`.
+    args: Vec<String>,
     http: reqwest::blocking::Client,
 }
 
 impl Node {
     /// Start the node on `state` at a free port and wait until it answers.
     fn start(state: &Path) -> Self {
+        Self::start_with(state, &[])
+    }
+
+    /// [`Self::start`] with `args` added to the command line.
+    fn start_with(state: &Path, args: &[&str]) -> Self {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
         let bind = format!("127.0.0.1:{port}");
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let mut node = Self {
-            child: spawn(state, &bind),
+            child: spawn(state, &bind, &args),
             state: state.to_path_buf(),
             base: format!("http://{bind}"),
             bind,
+            args,
             http: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -75,7 +84,7 @@ impl Node {
     fn power_cycle(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        self.child = spawn(&self.state, &self.bind);
+        self.child = spawn(&self.state, &self.bind, &self.args);
     }
 
     fn boot_id(&self) -> String {
@@ -106,6 +115,23 @@ impl Node {
         self.get(&format!("/subcomponents/{member}/data/{item}"))["data"].clone()
     }
 
+    /// The node document's `x-identification`.
+    fn identification(&self) -> Value {
+        self.get("")["x-identification"].clone()
+    }
+
+    /// Restart over SOVD and wait for the new boot.
+    fn restart(&mut self) {
+        let before = self.boot_id();
+        let resp = self
+            .http
+            .put(format!("{}{NODE}/status/restart", self.base))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 202);
+        self.await_boot(Some(&before));
+    }
+
     fn installed_manifests(&self) -> Vec<Value> {
         UPDATABLE
             .iter()
@@ -121,12 +147,13 @@ impl Drop for Node {
     }
 }
 
-fn spawn(state: &Path, bind: &str) -> Child {
+fn spawn(state: &Path, bind: &str, args: &[String]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_reference-node"))
         .arg("--state")
         .arg(state)
         .arg("--bind")
         .arg(bind)
+        .args(args)
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -330,4 +357,46 @@ fn a_fresh_node_answers_the_provisioning_reads() {
             .is_empty(),
         "{body}"
     );
+}
+
+/// `--identification` is stated verbatim on the node document, and stays
+/// across a restart and a power loss.
+#[test]
+fn the_node_states_the_identification_it_is_given() {
+    let (_tmp, state) = fresh_state();
+    let mut node = Node::start_with(&state, &["--identification", "unit-7"]);
+    assert_eq!(node.identification(), "unit-7");
+
+    node.restart();
+    assert_eq!(node.identification(), "unit-7");
+
+    let before = node.boot_id();
+    node.power_cycle();
+    node.await_boot(Some(&before));
+    assert_eq!(node.identification(), "unit-7");
+}
+
+/// Without `--identification` a fresh node states `reference-<first 16 hex of
+/// its ECU id>`, the same across a restart and a power loss.
+#[test]
+fn a_fresh_node_states_an_identification_from_its_ecu_id() {
+    let (_tmp, state) = fresh_state();
+    let mut node = Node::start(&state);
+    let resp = node
+        .http
+        .get(format!("{}{NODE}/subcomponents/hsm/x-ecu-id", node.base))
+        .send()
+        .unwrap();
+    assert!(resp.status().is_success(), "x-ecu-id: {}", resp.status());
+    let ecu_id = resp.text().unwrap();
+    let expected = format!("reference-{}", &ecu_id[..16]);
+    assert_eq!(node.identification(), expected.as_str());
+
+    node.restart();
+    assert_eq!(node.identification(), expected.as_str());
+
+    let before = node.boot_id();
+    node.power_cycle();
+    node.await_boot(Some(&before));
+    assert_eq!(node.identification(), expected.as_str());
 }
