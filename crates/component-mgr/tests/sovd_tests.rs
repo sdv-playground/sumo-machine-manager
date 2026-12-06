@@ -2033,9 +2033,12 @@ async fn trial_boots_are_counted_and_never_roll_the_node_back() {
     let (status, legacy) = get(&router, "/vehicle/v1/data/x-update-state").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(legacy["trial_boot_limit"], serde_json::Value::Null);
+    // ... and lacks `reboot_reason`, which only `/v1` carries.
+    assert_eq!(body["reboot_reason"], serde_json::Value::Null);
+    assert!(legacy.get("reboot_reason").is_none(), "{legacy}");
     assert_eq!(
         legacy.as_object().unwrap().len(),
-        body.as_object().unwrap().len() + 1
+        body.as_object().unwrap().len()
     );
 }
 

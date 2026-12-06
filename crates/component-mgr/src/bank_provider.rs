@@ -203,16 +203,40 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .is_some_and(|dir| matches!(staged_in_dir(&dir), Ok(Some(_))));
         let in_trial = in_trial || staged_in_place;
         // Sealed in the boot the node still runs: the install's reset is owed.
-        let pending_reset = !staged_in_place
+        // Or a verdict rollback discarded a trial the node still runs.
+        let pending_reset = (!staged_in_place
             && reset_kind == ResetKind::RequiresEcuReset
             && active.install_boot_id.is_some()
-            && active.install_boot_id.as_deref() == self.node_boot_id.as_deref();
+            && active.install_boot_id.as_deref() == self.node_boot_id.as_deref())
+            || self.rollback_restart_owed();
         Some(ComponentBanks {
             active,
             inactive,
             in_trial,
             pending_reset,
         })
+    }
+
+    /// Whether a verdict rollback left this component owing the node restart:
+    /// its durable reboot-owed bit is set (the rollback kept it) and the boot
+    /// vector says the node still runs the trial the rollback discarded
+    /// ([`SystemBankManager::rollback_restart_owed`]). Never for a
+    /// single-bank component or without a boot vector.
+    ///
+    /// [`SystemBankManager::rollback_restart_owed`]: machine_mgr::system_bank_state::SystemBankManager::rollback_restart_owed
+    fn rollback_restart_owed(&self) -> bool {
+        let Some(sel) = self.selector.as_ref().filter(|_| !self.single_bank) else {
+            return false;
+        };
+        sel.read()
+            .expect("selector poisoned")
+            .rollback_restart_owed(self.node_boot_id.as_deref())
+            && self
+                .nv
+                .lock()
+                .ok()
+                .and_then(|nv| nv.read_update_session())
+                .is_some_and(|s| s.owes(self.bank_set))
     }
 
     /// The active bank's dir, where an update is staged in place;
@@ -817,13 +841,18 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn pending_reboot(&self) -> bool {
-        // A reboot is OWED when the boot selector's NEXT-boot selection disagrees
-        // with the RUNNING bank (NV `active_bank`) — the state a
-        // rollback-without-reboot (or a trial flip not yet booted) leaves behind.
-        // In that window the running bank is loopback-mounted (unwriteable) yet
-        // the selector points elsewhere, so a flash can't safely pick a target:
-        // the caller refuses the update until the reboot reconverges the two.
-        // No selector, or selection == running, ⇒ consistent ⇒ no reboot pending.
+        // A reboot is OWED when a verdict rollback discarded a trial the node
+        // still runs (see `rollback_restart_owed`): the selector and NV
+        // `active_bank` both name the restored bank, yet the trial bank is the
+        // one running, and `target_bank` (the sibling of NV `active_bank`) is
+        // that running bank. Also when the boot selector's NEXT-boot selection
+        // disagrees with NV `active_bank` (a selector moved without NV
+        // following). Either way a flash can't safely pick a target: the
+        // caller refuses the update until the reboot reconverges the two.
+        // No selector ⇒ no reboot pending.
+        if self.rollback_restart_owed() {
+            return true;
+        }
         match self.selected_bank() {
             Some(selected) => selected != self.fallback_target_active(),
             None => false,

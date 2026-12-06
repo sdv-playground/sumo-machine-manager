@@ -18,7 +18,8 @@
 //! SOVDd merges one schema set into the documents of both trees, so the
 //! schemas are the frozen legacy tree's: `UpdateStateResponse` still lists
 //! the optional `trial_boot_limit`, which only `/vehicle/v1` serves (always
-//! null) and `/v1` omits.
+//! null) and `/v1` omits; and the optional `reboot_reason`, which only `/v1`
+//! serves.
 
 /// The bearer security scheme (`x-ota-pull-update` is the only op that
 /// requires it; the dev/sim binary defaults to open auth).

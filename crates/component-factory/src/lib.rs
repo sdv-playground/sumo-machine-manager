@@ -611,7 +611,9 @@ fn check_slot_in_range<D: BlockDevice>(
 }
 
 /// Start-up repair of the component's NV row when its trial ended outside the
-/// bank provider ([`component_mgr::ota::settle_ended_trial`]). Runs before the
+/// bank provider ([`component_mgr::ota::settle_ended_trial`]), and release of
+/// a restart a verdict rollback owed once the node has booted again
+/// ([`component_mgr::ota::settle_rollback_restart`]). Runs before the
 /// backend and the provider are constructed: both seed their running-bank view
 /// from NV. Only with a boot selector, and never for a single-bank component;
 /// a failure is logged and the build goes on.
@@ -641,6 +643,24 @@ fn settle_ended_trial<D: BlockDevice>(
             component = %component_id,
             error = %e,
             "NV row of a trial that ended outside this provider could not be set back"
+        ),
+    }
+    // A restart a verdict rollback left owed ends with the boot that owed it.
+    match component_mgr::ota::settle_rollback_restart(
+        &mut nv,
+        bank_set,
+        &selector,
+        deps.node_boot_id.as_deref(),
+    ) {
+        Ok(true) => tracing::info!(
+            component = %component_id,
+            "node restarted since a rollback owed it — restart no longer owed"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::error!(
+            component = %component_id,
+            error = %e,
+            "restart owed by a rollback could not be released"
         ),
     }
 }

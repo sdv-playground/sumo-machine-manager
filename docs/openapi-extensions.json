@@ -1103,6 +1103,13 @@
               "type": "string"
             }
           },
+          "reboot_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the node restart is owed: `activation` (an install needs it to\nrun) or `rollback` (a verdict rolled back a trial the node still\nruns); null when no restart is pending. Only `/v1` carries it."
+          },
           "rebooted_since_arming": {
             "type": [
               "boolean",

@@ -163,9 +163,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// (NV `active_bank`), delegated to the bank provider. `Bank::A` for
     /// single-bank.
     ///
-    /// Refuses with a clear error when a reboot is PENDING (the boot selector's
-    /// next-boot selection disagrees with the running bank — the state a
-    /// rollback-without-reboot leaves). In that window the running bank is
+    /// Refuses with a clear error when a reboot is PENDING (the provider's
+    /// `pending_reboot`: a verdict rollback of a trial the node still runs, or
+    /// a boot selector that disagrees with NV). In that window the running bank is
     /// loopback-mounted (unwriteable) and the target is ambiguous; forcing a flash
     /// anyway tried to write the running bank → `Resource busy` (rig-observed).
     /// The operator must reboot (which reconverges selector ↔ running) first.

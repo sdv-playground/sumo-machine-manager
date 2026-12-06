@@ -433,6 +433,53 @@ pub fn settle_ended_trial<D: BlockDevice>(
     rollback(nv, set).map(Some)
 }
 
+/// Start-up release of a node restart a verdict rollback left owed.
+///
+/// A rollback given while the node runs the trial keeps the component's
+/// reboot-owed bit (the node still runs the discarded content). Once the
+/// node has booted again the restart is done, and the bit is cleared here so
+/// nothing that reads it stays refused. Cleared only when everything says so:
+/// the bit is set and was armed by the rolled-back trial (the update
+/// session's armed boot id is the header's), the boot vector records that
+/// trial rolled back by a verdict, the current boot id is known, and the
+/// rollback owes nothing in it
+/// ([`rollback_restart_owed`](machine_mgr::system_bank_state::SystemBankManager::rollback_restart_owed)).
+/// A process restart within the boot that still owes the restart keeps it.
+///
+/// Returns whether the bit was cleared. A start-up step, run beside
+/// [`settle_ended_trial`].
+pub fn settle_rollback_restart<D: BlockDevice>(
+    nv: &mut NvStore<D>,
+    set: BankSet,
+    selector: &machine_mgr::system_bank_state::SystemBankManager,
+    node_boot_id: Option<&str>,
+) -> Result<bool, OtaError> {
+    use machine_mgr::system_bank_state::{Outcome, Reason, Resolution};
+    let Some(mut session) = nv.read_update_session() else {
+        return Ok(false);
+    };
+    let Some(t) = selector.transaction() else {
+        return Ok(false);
+    };
+    let verdict_rollback = t.resolution
+        == Some(Resolution {
+            outcome: Outcome::RolledBack,
+            reason: Reason::Verdict,
+        });
+    if !session.owes(set)
+        || session.armed_boot_id == [0; 16]
+        || session.armed_boot_id != t.armed_boot_id
+        || !verdict_rollback
+        || node_boot_id.is_none()
+        || selector.rollback_restart_owed(node_boot_id)
+    {
+        return Ok(false);
+    }
+    session.set_owed(set, false);
+    nv.write_update_session(&mut session)?;
+    Ok(true)
+}
+
 /// Query the status of a bank set.
 ///
 /// Note: the firmware version string is no longer here — it lives in
@@ -823,6 +870,45 @@ mod tests {
         let mut nv = make_nv();
         assert_nothing_settled(&mut nv, &committed_selector("vm1", Bank::A));
         assert!(nv.read_boot_state().is_none());
+    }
+
+    /// The update session with `set`'s bit set, armed at `armed`.
+    fn owing(nv: &mut NvStore<MemBlockDevice>, set: BankSet, armed: &str) {
+        let mut s = nv.read_update_session().unwrap_or_default();
+        s.set_owed(set, true);
+        s.record_armed_boot_id(Some(armed));
+        nv.write_update_session(&mut s).unwrap();
+    }
+
+    #[test]
+    fn settle_rollback_restart_clears_only_a_bit_the_rollback_kept_once_the_node_booted_again() {
+        use machine_mgr::system_bank_state::Reason;
+        let owes = |nv: &NvStore<MemBlockDevice>| {
+            nv.read_update_session().unwrap_or_default().owes(slots::OS)
+        };
+        // Armed in boot-a, the trial counted in boot-b, rolled back there.
+        let mut selector = committed_selector("host", Bank::A);
+        selector.stage("host", Bank::B, BTreeMap::new());
+        selector.seal(Some("boot-a")).unwrap();
+        selector.observe_node_boot("boot-b").unwrap();
+        selector.rollback(Reason::Verdict).unwrap();
+        let mut nv = make_nv();
+        owing(&mut nv, slots::OS, "boot-a");
+
+        for keeps in [Some("boot-b"), None] {
+            assert!(!settle_rollback_restart(&mut nv, slots::OS, &selector, keeps).unwrap());
+            assert!(owes(&nv), "{keeps:?}");
+        }
+        // A bit armed in another boot is not the rollback's.
+        let mut other = make_nv();
+        owing(&mut other, slots::OS, "boot-c");
+        assert!(
+            !settle_rollback_restart(&mut other, slots::OS, &selector, Some("boot-c")).unwrap()
+        );
+        assert!(owes(&other));
+        // The node booted again: released.
+        assert!(settle_rollback_restart(&mut nv, slots::OS, &selector, Some("boot-c")).unwrap());
+        assert!(!owes(&nv));
     }
 
     #[test]
