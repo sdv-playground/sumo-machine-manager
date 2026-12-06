@@ -165,6 +165,13 @@ pub(crate) struct UpdateStateResponse {
     pub phase: String,
     pub components: Vec<String>,
     pub reboot_owed: Vec<String>,
+    /// Why the node restart is owed: `activation` (an install needs it to
+    /// run) or `rollback` (a verdict rolled back a trial the node still
+    /// runs); null when no restart is pending. Only `/v1` carries it.
+    // `Some(_)` on `/v1`, `None` (absent) on the legacy tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub reboot_reason: Option<Option<&'static str>>,
     pub rebooted_since_arming: Option<bool>,
     pub(crate) node_boot_id: Option<String>,
     pub banks: Vec<ComponentBanksResponse>,
@@ -319,6 +326,11 @@ fn update_state_body(
         phase: st.phase.as_str().to_string(),
         components: st.components,
         reboot_owed: st.reboot_owed,
+        reboot_reason: match tree {
+            Tree::V1 => Some(st.reboot_reason.map(|r| r.as_str())),
+            #[cfg(feature = "legacy-tree")]
+            Tree::Legacy => None,
+        },
         rebooted_since_arming: st.rebooted_since_arming,
         node_boot_id: coord.node_boot_id().map(str::to_string),
         banks: component_banks(machine),
@@ -2037,10 +2049,13 @@ mod tests {
     async fn on_v1_the_update_state_is_node_level_data_and_the_legacy_tree_keeps_its_body() {
         let coord = coord_with(Some((true, false)), Some(true), Some("boot-b"));
         let machine = machine_with(&[]);
-        // The `/v1` value is the legacy body without `trial_boot_limit`.
-        let v1_data: serde_json::Value =
+        // The `/v1` value is the legacy body without `trial_boot_limit`, with
+        // `reboot_reason`.
+        let mut v1_data: serde_json::Value =
             serde_json::from_str(&LEGACY_UPDATE_STATE.replace(r#""trial_boot_limit":null,"#, ""))
                 .unwrap();
+        v1_data["reboot_reason"] = serde_json::Value::Null;
+        assert!(!LEGACY_UPDATE_STATE.contains("reboot_reason"));
         for node in [false, true] {
             let data: Arc<dyn sovd_core::NodeData> =
                 Arc::new(UpdateStateData::new(coord.clone(), machine.clone()));
@@ -2123,13 +2138,14 @@ mod tests {
     }
 
     /// The legacy capability description keeps the update-state schemas as
-    /// v0.1.32 served them; `/v1` lists the same schema set (SOVDd merges the
-    /// contributed schemas into both trees' documents).
+    /// v0.1.32 served them, plus the optional `reboot_reason` only `/v1`
+    /// carries; `/v1` lists the same schema set (SOVDd merges the contributed
+    /// schemas into both trees' documents).
     #[cfg(feature = "legacy-tree")]
     #[cfg(feature = "sovd-docs-hook")]
     #[tokio::test]
     async fn legacy_docs_keep_the_update_state_schemas() {
-        const UPDATE_STATE_SCHEMA: &str = r##"{"description":"The `x-ota-update-state` resource body — the node's update-transaction\nphase plus the component ids the transaction covers. `reboot_owed`:\ncomponents pending a node reset (their install needs a node reset that has\nnot happened yet); `rebooted_since_arming`: whether the node has rebooted\nsince the open trial was armed, from the boot vector's transaction header\n(null = unknown); `node_boot_id`: the node's current boot\nid (null = unknown); `banks`: what each component's banks hold, per the\ninstalled manifests (not a verification); `trial_boots`: node boots counted\nwhile armed without a verdict (null = no boot-vector trial open or\nresolved); `trial_boot_limit`: the count at which the node rolls itself\nback (null = disabled); `resolution`: how the last node transaction ended,\nper the boot vector (null = none recorded, or a trial is open).","properties":{"banks":{"items":{"$ref":"#/components/schemas/ComponentBanksResponse"},"type":"array"},"components":{"items":{"type":"string"},"type":"array"},"node_boot_id":{"type":["string","null"]},"phase":{"type":"string"},"reboot_owed":{"items":{"type":"string"},"type":"array"},"rebooted_since_arming":{"type":["boolean","null"]},"resolution":{"oneOf":[{"type":"null"},{"$ref":"#/components/schemas/ResolutionResponse"}]},"trial_boot_limit":{"format":"int32","minimum":0,"type":["integer","null"]},"trial_boots":{"format":"int32","minimum":0,"type":["integer","null"]}},"required":["phase","components","reboot_owed","banks"],"type":"object"}"##;
+        const UPDATE_STATE_SCHEMA: &str = r##"{"description":"The `x-ota-update-state` resource body — the node's update-transaction\nphase plus the component ids the transaction covers. `reboot_owed`:\ncomponents pending a node reset (their install needs a node reset that has\nnot happened yet); `rebooted_since_arming`: whether the node has rebooted\nsince the open trial was armed, from the boot vector's transaction header\n(null = unknown); `node_boot_id`: the node's current boot\nid (null = unknown); `banks`: what each component's banks hold, per the\ninstalled manifests (not a verification); `trial_boots`: node boots counted\nwhile armed without a verdict (null = no boot-vector trial open or\nresolved); `trial_boot_limit`: the count at which the node rolls itself\nback (null = disabled); `resolution`: how the last node transaction ended,\nper the boot vector (null = none recorded, or a trial is open).","properties":{"banks":{"items":{"$ref":"#/components/schemas/ComponentBanksResponse"},"type":"array"},"components":{"items":{"type":"string"},"type":"array"},"node_boot_id":{"type":["string","null"]},"phase":{"type":"string"},"reboot_owed":{"items":{"type":"string"},"type":"array"},"reboot_reason":{"description":"Why the node restart is owed: `activation` (an install needs it to\nrun) or `rollback` (a verdict rolled back a trial the node still\nruns); null when no restart is pending. Only `/v1` carries it.","type":["string","null"]},"rebooted_since_arming":{"type":["boolean","null"]},"resolution":{"oneOf":[{"type":"null"},{"$ref":"#/components/schemas/ResolutionResponse"}]},"trial_boot_limit":{"format":"int32","minimum":0,"type":["integer","null"]},"trial_boots":{"format":"int32","minimum":0,"type":["integer","null"]}},"required":["phase","components","reboot_owed","banks"],"type":"object"}"##;
         const RESOLUTION_SCHEMA: &str = r##"{"description":"How a node transaction ended: `outcome` is `committed` or `rolled_back`,\n`reason` is `verdict`, `trial_boot_limit` or `boot_stage` (the boot stage\nrestored the committed copy; recorded by the node at its next start).","properties":{"outcome":{"type":"string"},"reason":{"type":"string"}},"required":["outcome","reason"],"type":"object"}"##;
         let state = sovd_api::AppState::new(std::collections::HashMap::new())
             .with_capability_extensions(crate::sovd::openapi::capability_extensions());
@@ -2807,6 +2823,7 @@ mod tests {
                 "phase": "Idle",
                 "components": [],
                 "reboot_owed": [],
+                "reboot_reason": null,
                 "rebooted_since_arming": null,
                 "node_boot_id": "boot-a",
                 "banks": [],
@@ -2822,6 +2839,7 @@ mod tests {
                 "phase": "RebootPending",
                 "components": ["vm1"],
                 "reboot_owed": ["vm1"],
+                "reboot_reason": "activation",
                 "rebooted_since_arming": false,
                 "node_boot_id": "boot-a",
                 "banks": [],
@@ -2837,6 +2855,7 @@ mod tests {
                 "phase": "Trial",
                 "components": ["vm1"],
                 "reboot_owed": [],
+                "reboot_reason": null,
                 "rebooted_since_arming": false,
                 "node_boot_id": "boot-a",
                 "banks": [],
@@ -2852,6 +2871,7 @@ mod tests {
                 "phase": "Trial",
                 "components": ["vm1"],
                 "reboot_owed": [],
+                "reboot_reason": null,
                 "rebooted_since_arming": true,
                 "node_boot_id": "boot-b",
                 "banks": [],
@@ -2867,6 +2887,7 @@ mod tests {
                 "phase": "RebootPending",
                 "components": ["vm1"],
                 "reboot_owed": ["vm1"],
+                "reboot_reason": "activation",
                 "rebooted_since_arming": null,
                 "node_boot_id": "boot-a",
                 "banks": [],
@@ -2874,6 +2895,45 @@ mod tests {
                 "resolution": null,
             })
         );
+    }
+
+    /// A verdict rollback of a trial the node still runs: `/v1` says the
+    /// restart is the rollback's; the legacy body carries no such field.
+    #[tokio::test]
+    async fn a_restart_owed_by_a_rollback_reads_rollback_on_v1_only() {
+        use machine_mgr::system_bank_state::{InMemorySelectorStore, SystemBankManager};
+        let mut m = SystemBankManager::load(Box::new(InMemorySelectorStore::new())).unwrap();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        m.seal(None).unwrap();
+        m.commit().unwrap();
+        m.stage("vm1", Bank::B, BTreeMap::new());
+        m.seal(Some("boot-a")).unwrap();
+        m.observe_node_boot("boot-b").unwrap();
+        m.rollback(Reason::Verdict).unwrap();
+        let sb: machine_mgr::SharedSystemBankState = Arc::new(std::sync::RwLock::new(m));
+        let coord = coord_with(Some((false, true)), None, Some("boot-b"));
+        let coord = Arc::new(
+            Arc::try_unwrap(coord)
+                .ok()
+                .expect("sole owner")
+                .with_system_bank(sb),
+        );
+        let data = UpdateStateData::new(coord.clone(), machine_with(&[]));
+        let v1 = sovd_core::NodeData::read_data(&data, "x-ota-update-state")
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(v1["phase"], "RebootPending");
+        assert_eq!(v1["reboot_owed"], serde_json::json!(["vm1"]));
+        assert_eq!(v1["reboot_reason"], "rollback");
+
+        #[cfg(feature = "legacy-tree")]
+        {
+            let legacy = update_state_body(Tree::Legacy, &coord, machine_with(&[]).as_ref()).0;
+            let legacy = serde_json::to_value(legacy).unwrap();
+            assert_eq!(legacy["phase"], "RebootPending");
+            assert!(legacy.get("reboot_reason").is_none(), "{legacy}");
+        }
     }
 
     #[test]

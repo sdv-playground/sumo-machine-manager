@@ -33,6 +33,10 @@ pub type BanksProbe = Arc<dyn Fn() -> Option<ComponentBanks> + Send + Sync>;
 /// node's current boot id (`None` = unknown).
 pub type RebootedProbe = Arc<dyn Fn(Option<&str>) -> Option<bool> + Send + Sync>;
 
+/// Whether a verdict rollback owes the node a restart, given the node's
+/// current boot id (`None` = unknown).
+pub type RollbackOwedProbe = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
 /// The node's update-transaction phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodePhase {
@@ -41,8 +45,9 @@ pub enum NodePhase {
     /// A component has an open flash session (a transaction is being assembled).
     Staging,
     /// A component's install needs a node reset that has not happened yet (its
-    /// installed manifest records the node boot id still running). A plain
-    /// observation: nothing on the device vetoes a verdict on it; the
+    /// installed manifest records the node boot id still running), or a
+    /// verdict rolled back a trial the node still runs ([`RebootReason`]). A
+    /// plain observation: nothing on the device vetoes a verdict on it; the
     /// orchestrator decides to reset.
     RebootPending,
     /// Rebooted into the staged banks (or a Local-reset component in trial);
@@ -61,6 +66,26 @@ impl NodePhase {
     }
 }
 
+/// Why the node owes a restart in `RebootPending`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RebootReason {
+    /// An install needs the node reset to run.
+    #[default]
+    Activation,
+    /// A verdict rolled back a trial the node still runs: the reset brings up
+    /// the restored banks.
+    Rollback,
+}
+
+impl RebootReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RebootReason::Activation => "activation",
+            RebootReason::Rollback => "rollback",
+        }
+    }
+}
+
 /// A snapshot of the node update-transaction state — what the gate decides on and
 /// the `x-ota-update-state` SOVD resource reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +95,8 @@ pub struct NodeUpdateState {
     /// Components pending a node reset: their install needs a node reset that
     /// has not happened yet (`ComponentBanks::pending_reset`).
     pub reboot_owed: Vec<String>,
+    /// Why the restart is owed; `Some` only in `RebootPending`.
+    pub reboot_reason: Option<RebootReason>,
     /// Whether the node has rebooted since arming (`None` = unknown).
     pub rebooted_since_arming: Option<bool>,
 }
@@ -80,6 +107,7 @@ impl NodeUpdateState {
             phase: NodePhase::Idle,
             components: Vec::new(),
             reboot_owed: Vec::new(),
+            reboot_reason: None,
             rebooted_since_arming: None,
         }
     }
@@ -98,6 +126,9 @@ pub struct Staging {
 pub struct Durable {
     /// Components pending a node reset (`ComponentBanks::pending_reset`).
     pub reboot_owed: Vec<String>,
+    /// Why `reboot_owed` owes the restart; meaningful only while it is not
+    /// empty.
+    pub reboot_reason: RebootReason,
     /// Whether the node has rebooted since the open trial was armed (the
     /// [`RebootedProbe`]); `None` = unknown.
     pub rebooted_since_arming: Option<bool>,
@@ -153,6 +184,7 @@ pub fn derive(
             phase: NodePhase::RebootPending,
             components: durable.reboot_owed.clone(),
             reboot_owed: durable.reboot_owed.clone(),
+            reboot_reason: Some(durable.reboot_reason),
             rebooted_since_arming: durable.rebooted_since_arming,
         };
     }
@@ -161,6 +193,7 @@ pub fn derive(
             phase: NodePhase::Trial,
             components: in_trial.to_vec(),
             reboot_owed: vec![],
+            reboot_reason: None,
             rebooted_since_arming: durable.rebooted_since_arming,
         };
     }
@@ -171,6 +204,7 @@ pub fn derive(
             phase: NodePhase::Staging,
             components: s.components.clone(),
             reboot_owed: vec![],
+            reboot_reason: None,
             rebooted_since_arming: None,
         };
     }
@@ -237,6 +271,9 @@ pub struct NodeCoordinator {
     /// Whether the node has rebooted since arming. `None` = no source (the
     /// answer is unknown).
     rebooted: RwLock<Option<RebootedProbe>>,
+    /// Whether a verdict rollback owes the node a restart. `None` = no source
+    /// (a restart owed is then an activation's).
+    rollback_owed: Option<RollbackOwedProbe>,
     /// The node's current boot id (the components record it into the installs
     /// they seal, which is how `pending_reset` is observed). `None` = unknown.
     node_boot_id: Option<String>,
@@ -260,8 +297,15 @@ impl NodeCoordinator {
     }
 
     /// Answer "rebooted since arming" from the boot vector's transaction
-    /// header (the boot id recorded at seal, whatever the reset kind).
-    pub fn with_system_bank(self, system_bank: SharedSystemBankState) -> Self {
+    /// header (the boot id recorded at seal, whatever the reset kind), and
+    /// whether a verdict rollback owes the restart from the same header.
+    pub fn with_system_bank(mut self, system_bank: SharedSystemBankState) -> Self {
+        let sb = system_bank.clone();
+        self.rollback_owed = Some(Arc::new(move |boot_id| {
+            sb.read()
+                .expect("selector poisoned")
+                .rollback_restart_owed(boot_id)
+        }));
         self.with_rebooted_probe(Arc::new(move |boot_id| {
             system_bank
                 .read()
@@ -332,8 +376,17 @@ impl NodeCoordinator {
     }
 
     fn durable_of(&self, reports: &[Report]) -> Durable {
+        let rollback = self
+            .rollback_owed
+            .as_ref()
+            .is_some_and(|p| p(self.node_boot_id()));
         Durable {
             reboot_owed: labels(reports, |b| b.pending_reset),
+            reboot_reason: if rollback {
+                RebootReason::Rollback
+            } else {
+                RebootReason::Activation
+            },
             rebooted_since_arming: self.rebooted_since_arming(),
         }
     }
@@ -480,6 +533,7 @@ mod tests {
         let durable = Durable {
             reboot_owed: ids(&["rt"]),
             rebooted_since_arming: Some(false),
+            ..Default::default()
         };
         let mut staging = None;
         let r = admit("vm1", &durable, &ids(&["rt"]), &mut staging);
@@ -490,6 +544,7 @@ mod tests {
         let durable = Durable {
             reboot_owed: vec![],
             rebooted_since_arming: Some(true),
+            ..Default::default()
         };
         let r = admit("vm1", &durable, &ids(&["rt"]), &mut staging);
         assert_eq!(r.unwrap_err(), Refused::Trial(ids(&["rt"])));
@@ -547,11 +602,13 @@ mod tests {
             let durable = Durable {
                 reboot_owed: ids(&["rt"]),
                 rebooted_since_arming: answer,
+                ..Default::default()
             };
             let s = derive(&durable, &ids(&["rt", "vm1"]), Some(&st));
             assert_eq!(s.phase, NodePhase::RebootPending);
             assert_eq!(s.components, ids(&["rt"]));
             assert_eq!(s.reboot_owed, ids(&["rt"]));
+            assert_eq!(s.reboot_reason, Some(RebootReason::Activation));
             assert_eq!(s.rebooted_since_arming, answer);
         }
     }
@@ -675,6 +732,39 @@ mod tests {
         };
         assert_eq!(at("boot-a"), Some(false));
         assert_eq!(at("boot-b"), Some(true));
+    }
+
+    #[test]
+    fn a_restart_owed_by_a_verdict_rollback_reads_as_rollback() {
+        use crate::system_bank_state::{InMemorySelectorStore, Reason, SystemBankManager};
+        let mut m = SystemBankManager::load(Box::new(InMemorySelectorStore::new())).unwrap();
+        m.stage("host", Bank::A, Default::default());
+        m.seal(None).unwrap();
+        m.commit().unwrap();
+        m.stage("host", Bank::B, Default::default());
+        m.seal(Some("boot-a")).unwrap();
+        m.observe_node_boot("boot-b").unwrap();
+        m.rollback(Reason::Verdict).unwrap();
+        let sb: SharedSystemBankState = Arc::new(RwLock::new(m));
+        let at = |id: &str| {
+            let c = NodeCoordinator::new()
+                .with_node_boot_id(id)
+                .with_system_bank(sb.clone());
+            c.register_banks_probe("host", probe(false, true));
+            c.node_update_state()
+        };
+        let st = at("boot-b");
+        assert_eq!(st.phase, NodePhase::RebootPending);
+        assert_eq!(st.reboot_reason, Some(RebootReason::Rollback));
+        // Another boot: a restart owed there is an activation's.
+        assert_eq!(at("boot-c").reboot_reason, Some(RebootReason::Activation));
+        // Nothing owed: no reason.
+        let c = NodeCoordinator::new()
+            .with_node_boot_id("boot-b")
+            .with_system_bank(sb.clone());
+        c.register_banks_probe("host", probe(false, false));
+        assert_eq!(c.node_update_state().phase, NodePhase::Idle);
+        assert_eq!(c.node_update_state().reboot_reason, None);
     }
 
     #[test]

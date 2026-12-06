@@ -486,6 +486,27 @@ impl SystemBankManager {
         Some(t.armed_boot_id != boot_id_digest(current?))
     }
 
+    /// Whether a verdict rollback owes the node a restart: the header records
+    /// the trial rolled back by a verdict, and `current` is the boot that was
+    /// counted as a trial boot (known, not the arming boot) — the node still
+    /// runs the content the rollback discarded. A rollback given before the
+    /// node restarted into the trial, a boot-stage rollback, an unknown boot
+    /// id on either side, or any later boot owes nothing.
+    pub fn rollback_restart_owed(&self, current: Option<&str>) -> bool {
+        let (Some(t), Some(current)) = (self.transaction.as_ref(), current) else {
+            return false;
+        };
+        let id = boot_id_digest(current);
+        t.resolution
+            == Some(Resolution {
+                outcome: Outcome::RolledBack,
+                reason: Reason::Verdict,
+            })
+            && t.armed_boot_id != [0; 16]
+            && id != t.armed_boot_id
+            && id == t.counted_boot_id
+    }
+
     /// The booted bank for `component_id` (from PRIMARY / `current`), or `None`
     /// if the node has no selection for that component.
     pub fn active_bank(&self, component_id: &str) -> Option<Bank> {
@@ -972,6 +993,38 @@ mod tests {
         assert_eq!(m.rebooted_since_arming(None), None);
         assert_eq!(m.rebooted_since_arming(Some("boot-a")), Some(false));
         assert_eq!(m.rebooted_since_arming(Some("boot-b")), Some(true));
+    }
+
+    #[test]
+    fn rollback_restart_owed_only_in_the_counted_trial_boot() {
+        // Rolled back by a verdict in the boot counted as a trial boot: owed
+        // there, and also after a reload of the store in that boot.
+        let (store, mut m) = armed_trial(Some("boot-a"));
+        m.observe_node_boot("boot-b").unwrap();
+        assert!(!m.rollback_restart_owed(Some("boot-b")), "a trial is open");
+        m.rollback(Reason::Verdict).unwrap();
+        assert!(m.rollback_restart_owed(Some("boot-b")));
+        assert!(!m.rollback_restart_owed(None), "boot id unknown");
+        assert!(!m.rollback_restart_owed(Some("boot-a")), "the arming boot");
+        assert!(!m.rollback_restart_owed(Some("boot-c")), "a later boot");
+        let m = SystemBankManager::load(Box::new(store)).unwrap();
+        assert!(m.rollback_restart_owed(Some("boot-b")), "reloaded");
+
+        // Rolled back in the arming boot: nothing owed.
+        let (_, mut m) = armed_trial(Some("boot-a"));
+        m.rollback(Reason::Verdict).unwrap();
+        assert!(!m.rollback_restart_owed(Some("boot-a")));
+
+        // Armed at an unknown boot: nothing owed.
+        let (_, mut m) = armed_trial(None);
+        m.rollback(Reason::Verdict).unwrap();
+        assert!(!m.rollback_restart_owed(Some("boot-b")));
+
+        // Any other reason: nothing owed.
+        let (_, mut m) = armed_trial(Some("boot-a"));
+        m.observe_node_boot("boot-b").unwrap();
+        m.rollback(Reason::BootStage).unwrap();
+        assert!(!m.rollback_restart_owed(Some("boot-b")));
     }
 
     #[test]

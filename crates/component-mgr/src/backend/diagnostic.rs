@@ -2351,7 +2351,9 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // reboot is owed" that survives a power cycle (or a failed/refused
         // reset), which the in-memory flash state does not. It stays set until
         // the trial is resolved (commit/rollback/abort →
-        // `resolve_node_transaction`); nothing clears it at boot. It is the
+        // `resolve_node_transaction`) — except a rollback of a trial the node
+        // already runs, which keeps it until the node boots again
+        // (`ota::settle_rollback_restart` at start-up). It is the
         // durable "this node transaction is unresolved and needed a node reboot"
         // marker the flash gate refuses on, reported on
         // `x-ota-update-state.reboot_owed`, with `rebooted_since_arming` (from the
@@ -3072,7 +3074,19 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // Transaction resolved (reverted) — return the node toward Idle, same as
         // commit. Without this a rolled-back banked component stays in the
         // coordinator's staging and the node never leaves Staging/Trial.
-        self.resolve_node_transaction()?;
+        // Except the restart: a component that resets the node and whose trial
+        // the node already runs keeps its reboot-owed bit — the node still
+        // runs the discarded content until it restarts (the provider reports
+        // that as a pending reboot once the rollback is recorded).
+        if self.reset_kind() == machine_mgr::ResetKind::RequiresEcuReset
+            && self.bank_provider.pending_reboot()
+        {
+            if let Some(coord) = &self.node_coordinator {
+                coord.remove_from_staging(&self.entity_info.id);
+            }
+        } else {
+            self.resolve_node_transaction()?;
+        }
         {
             let nv = self
                 .nv

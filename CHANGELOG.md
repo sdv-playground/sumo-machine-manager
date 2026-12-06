@@ -8,6 +8,18 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **A rollback of a trial the node runs owes the node restart.** When a verdict rolls back a banked
+  content update after the node has booted into its trial, a component that resets the node keeps
+  its reboot-owed bit: the node reports `RebootPending` with that component, refuses a new update
+  session, refuses a flash target, and the activation state's `reset_kind` stays
+  `requires_ecu_reset`, until the node boots again (the first start in a new boot releases it). It
+  reported `Idle` at once and aimed the next update at the bank still running. A rollback before
+  the node restarted into the trial, a rename rolled back in place and a component with a local
+  reset owe nothing, as before. The `/v1` `x-ota-update-state` gains `reboot_reason`:
+  `activation`, `rollback`, or null when no restart is pending; the `/vehicle/v1` body is
+  unchanged. `NodeUpdateState` and `Durable` gain `reboot_reason` (`RebootReason`);
+  `SystemBankManager` gains `rollback_restart_owed`, `component_mgr::ota` gains
+  `settle_rollback_restart`.
 - **SOVDd v0.1.22: the update status states what the staged update owes.** While an update staged
   in place waits for its verdict, `/updates/{id}/status` reports `x-ota-reset-kind: none` and
   `x-update.reset_kind: none`; it reported the value read when the update was registered. Every

@@ -1221,11 +1221,16 @@ mod tests {
         assert_eq!(root.0, StatusCode::OK, "{}", root.1);
         assert_eq!(get_text(with.clone(), node_form).await, root);
         // `/v1` reads the data item; the frozen legacy alias serves the bare
-        // body, with its `trial_boot_limit` (always null), in its member order.
+        // body, with its `trial_boot_limit` (always null) and without the
+        // `/v1`-only `reboot_reason`, in its member order.
         let read: serde_json::Value = serde_json::from_str(&root.1).unwrap();
         assert_eq!(read["id"], "x-update-state", "{read}");
         let mut legacy_value = read["data"].clone();
         legacy_value["trial_boot_limit"] = serde_json::Value::Null;
+        legacy_value
+            .as_object_mut()
+            .unwrap()
+            .remove("reboot_reason");
         let legacy = get_text(without.clone(), "/vehicle/v1/data/x-update-state").await;
         assert_eq!(legacy.0, StatusCode::OK);
         assert_eq!(

@@ -116,6 +116,8 @@ struct Node {
     crypto: Arc<dyn hsm::HsmCryptoProvider>,
     keystore: PathBuf,
     coord: Arc<NodeCoordinator>,
+    /// The node boot id the components see; `None` = unknown.
+    boot: Option<String>,
 }
 
 impl Drop for Node {
@@ -202,6 +204,7 @@ impl Node {
             crypto,
             keystore,
             coord: Arc::new(NodeCoordinator::new()),
+            boot: None,
         }
     }
 
@@ -218,6 +221,34 @@ impl Node {
         self.coord = Arc::new(NodeCoordinator::new());
     }
 
+    /// The host process starts in node boot `boot`: the boot vector reloads
+    /// and counts the boot, the coordinator reads it and the boot id, and
+    /// each set's start-up release of a rollback's restart runs, as the
+    /// factory runs it. The same `boot` again is a process restart.
+    fn start(&mut self, boot: &str) {
+        self.restart();
+        self.boot = Some(boot.into());
+        self.selector
+            .write()
+            .unwrap()
+            .observe_node_boot(boot)
+            .unwrap();
+        self.coord = Arc::new(
+            NodeCoordinator::new()
+                .with_node_boot_id(boot)
+                .with_system_bank(self.selector.clone()),
+        );
+        for set in [slots::VM1, slots::VM2, slots::OS] {
+            crate::ota::settle_rollback_restart(
+                &mut self.nv.lock().unwrap(),
+                set,
+                &self.selector.read().unwrap(),
+                Some(boot),
+            )
+            .unwrap();
+        }
+    }
+
     /// The IVD provider the factory wires for `id`: on the boot vector.
     fn provider(&self, set: BankSet, id: &str) -> IvdBankProvider<MemBlockDevice> {
         IvdBankProvider::new(
@@ -232,6 +263,7 @@ impl Node {
         )
         .with_hsm_crypto(self.crypto.clone())
         .with_component_id(id)
+        .with_node_boot_id(self.boot.clone())
     }
 
     /// A component backend for `id` (as at process start) whose manifests
@@ -1781,4 +1813,187 @@ async fn update_mode_states_whether_a_rename_runs_in_place() {
         update_mode(&single).await["rename_in_place"],
         serde_json::json!(false)
     );
+}
+
+// ---------------------------------------------------------------------------
+// A rollback of a trial the node runs owes the node restart.
+// ---------------------------------------------------------------------------
+
+/// What a content update of the host delivers: one part differs from what
+/// bank A holds.
+const HOST_UPDATE: &[(&str, &[u8])] = &[
+    ("application.img", b"HOST APPLICATION IMAGE"),
+    ("ifs", b"host ifs image"),
+];
+
+/// Install [`HOST_UPDATE`] onto the host's bank B, released as `2.0`.
+async fn install_host(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
+    let host = node.host("2.0");
+    push_manifest(&host, "u-host", manifest_for("host", HOST_UPDATE)).await;
+    for (name, content) in HOST_UPDATE {
+        DiagnosticBackend::receive_package_part(&*host, name, stream_of(content.to_vec()), None)
+            .await
+            .unwrap();
+    }
+    DiagnosticBackend::finalize_flash(&*host).await.unwrap();
+    host
+}
+
+/// The reset kind `get_activation_state` reports for `b`.
+async fn reported_reset_kind(b: &ComponentBackend<MemBlockDevice>) -> String {
+    let state = DiagnosticBackend::get_activation_state(b).await.unwrap();
+    format!("{:?}", state.reset_kind)
+}
+
+fn sovd_reset_kind(kind: machine_mgr::ResetKind) -> String {
+    format!("{:?}", machine_mgr::reset_kind_to_sovd(kind))
+}
+
+/// The node owes the restart for `host` because of a rollback: listed,
+/// refused a new update on any component, the host's target refused, the
+/// restart reported as the node's, the previous release served.
+async fn assert_rollback_restart_owed(node: &Node, host: &ComponentBackend<MemBlockDevice>) {
+    let st = node.coord.node_update_state();
+    assert_eq!(st.phase, NodePhase::RebootPending);
+    assert_eq!(st.reboot_owed, vec!["host".to_string()]);
+    assert_eq!(
+        st.reboot_reason.map(|r| r.as_str()),
+        Some("rollback"),
+        "{st:?}"
+    );
+    assert!(super::bank_provider_injection_tests::nv_owes(host));
+    assert!(host.bank_provider.pending_reboot());
+    assert!(host.determine_target_bank().is_err());
+    assert_eq!(
+        reported_reset_kind(host).await,
+        sovd_reset_kind(machine_mgr::ResetKind::RequiresEcuReset)
+    );
+    assert_eq!(served(host).as_deref(), Some("1.0"));
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    let err = DiagnosticBackend::start_flash(&*vm2)
+        .await
+        .expect_err("a new update waits for the restart");
+    assert!(matches!(err, BackendError::Busy(_)), "{err:?}");
+}
+
+/// The forward path: after the activation the restart is the activation's.
+#[tokio::test]
+async fn an_activation_owes_the_restart_as_an_activation() {
+    let mut node = Node::with_host("owed-activation");
+    node.start("boot-a");
+    let host = install_host(&node).await;
+    let st = node.coord.node_update_state();
+    assert_eq!(st.phase, NodePhase::RebootPending);
+    assert_eq!(st.reboot_owed, vec!["host".to_string()]);
+    assert_eq!(st.reboot_reason.map(|r| r.as_str()), Some("activation"));
+    assert!(!host.bank_provider.pending_reboot());
+}
+
+/// Rolled back in the boot that runs the trial: the restart stays owed — in
+/// that boot, across a process restart within it — and the next boot ends
+/// it: Idle, the bit cleared, a new update admitted, aimed at the sibling of
+/// the running bank.
+#[tokio::test]
+async fn a_rollback_of_a_trial_the_node_runs_owes_the_restart() {
+    let mut node = Node::with_host("owed-rollback");
+    node.start("boot-a");
+    drop(install_host(&node).await);
+
+    node.start("boot-b");
+    let host = node.host("2.0");
+    assert_eq!(node.coord.node_update_state().phase, NodePhase::Trial);
+    crate::component_adapter::ComponentAdapter::new(host.clone())
+        .rollback_install(&machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+    assert_rollback_restart_owed(&node, &host).await;
+
+    // A process restart within the same boot keeps it.
+    drop(host);
+    node.start("boot-b");
+    let host = node.host("2.0");
+    assert_rollback_restart_owed(&node, &host).await;
+
+    // The node boots again: nothing owed.
+    drop(host);
+    node.start("boot-c");
+    let host = node.host("2.0");
+    let st = node.coord.node_update_state();
+    assert_eq!(st.phase, NodePhase::Idle);
+    assert_eq!(st.reboot_reason, None);
+    assert!(!super::bank_provider_injection_tests::nv_owes(&*host));
+    assert!(!host.bank_provider.pending_reboot());
+    assert_eq!(host.determine_target_bank().unwrap(), Bank::B);
+    assert_eq!(
+        crate::ota::status(&node.nv.lock().unwrap(), slots::OS)
+            .unwrap()
+            .active_bank,
+        Bank::A,
+        "running on the restored bank"
+    );
+    DiagnosticBackend::start_flash(&*host)
+        .await
+        .expect("a new update is admitted");
+}
+
+/// Rolled back before the node restarted into the trial: nothing owed.
+#[tokio::test]
+async fn a_rollback_before_the_trial_boot_owes_nothing() {
+    let mut node = Node::with_host("owed-before-boot");
+    node.start("boot-a");
+    let host = install_host(&node).await;
+    crate::component_adapter::ComponentAdapter::new(host.clone())
+        .rollback_install(&machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+    let st = node.coord.node_update_state();
+    assert_eq!(st.phase, NodePhase::Idle);
+    assert_eq!(st.reboot_reason, None);
+    assert!(!super::bank_provider_injection_tests::nv_owes(&*host));
+    assert!(!host.bank_provider.pending_reboot());
+}
+
+/// A rename rolled back after a node restart: nothing owed.
+#[tokio::test]
+async fn a_rename_rolled_back_after_a_restart_owes_nothing() {
+    let mut node = Node::with_host("owed-rename");
+    node.start("boot-a");
+    drop(rename_host(&node).await);
+    node.start("boot-b");
+    let host = node.host("2.0");
+    crate::component_adapter::ComponentAdapter::new(host.clone())
+        .rollback_install(&machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+    assert_eq!(node.coord.node_update_state().phase, NodePhase::Idle);
+    assert!(!super::bank_provider_injection_tests::nv_owes(&*host));
+    assert!(!host.bank_provider.pending_reboot());
+    assert_eq!(served(&host).as_deref(), Some("1.0"));
+}
+
+/// A content update of the host and a rename of vm1 in one trial, rolled
+/// back after the trial boot: only the host owes the restart.
+#[tokio::test]
+async fn a_mixed_rollback_owes_the_restart_for_the_content_member_only() {
+    let mut node = Node::with_host("owed-mixed");
+    node.start("boot-a");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    drop((vm1, install_host(&node).await));
+
+    node.start("boot-b");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    let host = node.host("2.0");
+    let id = machine_mgr::FlashId::new("");
+    for b in [&vm1, &host] {
+        crate::component_adapter::ComponentAdapter::new(b.clone())
+            .rollback_install(&id)
+            .await
+            .unwrap();
+    }
+    assert_eq!(served(&vm1).as_deref(), Some("1.0"));
+    assert!(!super::bank_provider_injection_tests::nv_owes(&*vm1));
+    assert!(!vm1.bank_provider.pending_reboot());
+    assert_rollback_restart_owed(&node, &host).await;
 }
