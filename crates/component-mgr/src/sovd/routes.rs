@@ -262,7 +262,12 @@ impl From<Resolution> for ResolutionResponse {
 /// One component's entry in the `banks` member: the active bank
 /// and, for a two-bank component whose other bank holds an installed manifest
 /// or the verified parts of an update still being staged, the inactive one; `in_trial` = the component runs a not-yet-committed
-/// install. An orchestrator compares `inactive` with its intent and downloads
+/// install.
+///
+/// "Active" is the bank selected for the next boot, with that bank's own
+/// content: not necessarily the bank the node is running from. The two differ
+/// while a restart is owed, for example after a rollback that has not been
+/// followed by its restart: `active` is then already the restored bank. An orchestrator compares `inactive` with its intent and downloads
 /// only the images that differ.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct ComponentBanksResponse {
@@ -281,7 +286,9 @@ pub(crate) struct ComponentBanksResponse {
 /// or — `sealed: false` — the verified parts of an update still being staged.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct BankContentsResponse {
-    /// `"A"` or `"B"`.
+    /// The bank's letter, `"A"` or `"B"`: a storage location on the unit. It
+    /// says nothing about which release the bank holds; `images` and
+    /// `update_id` do.
     #[schema(value_type = String)]
     pub bank: Bank,
     pub images: BTreeMap<String, BankImageResponse>,
