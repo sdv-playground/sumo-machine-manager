@@ -8,6 +8,18 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- **A node states its update target.** A node configured with `update_target: { device,
+  architecture }` serves the `identData` item `x-ota-update-target` on `/v1`
+  (`GET /v1/components/{node}/data/x-ota-update-target` →
+  `{"id": "x-ota-update-target", "data": {"architecture": …, "device": …}}`): the names the
+  offboard side keys the unit's releases by, verbatim from the configuration. A node without the
+  section does not have the item; every existing item, list and body is unchanged, and
+  `/vehicle/v1` does not carry it. `UpdateStateData` gains `with_update_target` over
+  `component_mgr::sovd::routes::UpdateTarget`; `node_shell::ShellConfig` gains `update_target`
+  (`UpdateTargetConfig`, converting into `UpdateTarget` with the `factory-reset` feature). The
+  reference node states `reference` / `any`. Host-facing: a node manager that wants the item
+  passes its configured target to the provider (`UpdateStateData::with_update_target`); a
+  `ShellConfig` struct literal adds `update_target`.
 - **A rollback of a trial the node runs owes the node restart.** When a verdict rolls back a banked
   content update after the node has booted into its trial, a component that resets the node keeps
   its reboot-owed bit: the node reports `RebootPending` with that component, refuses a new update

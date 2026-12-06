@@ -94,7 +94,7 @@ pub mod reset;
 mod router;
 mod serve;
 
-pub use config::{NodeConfig, ShellConfig};
+pub use config::{NodeConfig, ShellConfig, UpdateTargetConfig};
 pub use identity::{
     configured_identification, node_topology, prefixed_identification, read_ecu_id, sovd_state,
 };

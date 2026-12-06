@@ -222,12 +222,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             id: NODE_ID.into(),
             name: None,
         }),
+        update_target: None,
     };
     let state = node_shell::sovd_state(backends, node_shell::node_topology(&cfg, None))?
-        .with_node_data(Arc::new(component_mgr::sovd::routes::UpdateStateData::new(
-            coordinator.clone(),
-            machine.clone(),
-        )));
+        .with_node_data(Arc::new(
+            component_mgr::sovd::routes::UpdateStateData::new(coordinator.clone(), machine.clone())
+                .with_update_target(Some(component_mgr::sovd::routes::UpdateTarget {
+                    device: "reference".into(),
+                    architecture: "any".into(),
+                })),
+        ));
     // What provisioning reads and runs (the ECU id, the CSR) and the node
     // verdict; the key store itself is installed as an update of `hsm`.
     let vendor = component_mgr::sovd::routes::hsm_router(machine.clone())
