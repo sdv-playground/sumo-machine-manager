@@ -452,6 +452,17 @@ impl HsmCryptoProvider for SimHsm {
 
         let key_id = key_id_for_handle(handle)?;
 
+        // Refuse an unsupported algorithm before the keystore is touched, so the
+        // removal below never takes a key that nothing replaces.
+        if !matches!(
+            alg,
+            ALG_AES_128 | ALG_AES_256 | ALG_HMAC_SHA256 | ALG_ECC_P256 | ALG_ED25519
+        ) {
+            return Err(HsmError::NotSupported(format!(
+                "generate_key algorithm 0x{alg:04x}"
+            )));
+        }
+
         std::fs::create_dir_all(self.keys_dir())
             .map_err(|e| HsmError::KeystoreError(format!("create keys dir: {e}")))?;
         crate::sim::restrict_dir_700(&self.keys_dir());
@@ -1131,6 +1142,48 @@ mod tests {
             .filter(|n| n.starts_with("dyn-"))
             .collect();
         assert_eq!(left, ["dyn-00000100.bin"]);
+    }
+
+    /// A generate with an algorithm the sim does not support is refused before
+    /// it touches the keystore: the key already under that number stays, byte
+    /// for byte, and still signs.
+    fn unsupported_generate_keeps_the_key(handle: KeyHandle) {
+        let (hsm, _tmp) = new_hsm();
+        hsm.generate_key(handle, ALG_ECC_P256).unwrap();
+        let snapshot = || {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(hsm.keys_dir())
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = snapshot();
+
+        let err = hsm.generate_key(handle, 0x0099).unwrap_err();
+        assert!(matches!(err, HsmError::NotSupported(_)), "got {err:?}");
+
+        assert_eq!(snapshot(), before);
+        let sig = hsm.sign(handle, b"m").unwrap();
+        assert!(hsm.verify(handle, b"m", &sig).unwrap());
+    }
+
+    #[test]
+    fn unsupported_generate_on_a_dynamic_number_keeps_the_key() {
+        unsupported_generate_keeps_the_key(H_A);
+    }
+
+    #[test]
+    fn unsupported_generate_on_a_project_number_keeps_the_key() {
+        // 0x0080: project-extension range, no sumo-core registry slot.
+        assert!(vhsm_proto::slot_for_handle(vhsm_proto::HANDLE_PROJECT_BASE).is_none());
+        unsupported_generate_keeps_the_key(KeyHandle(vhsm_proto::HANDLE_PROJECT_BASE));
     }
 
     #[test]
