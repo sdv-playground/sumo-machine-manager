@@ -108,6 +108,7 @@ impl HsmDaemons {
             self.backend_watch = Some(BackendWatch::start(
                 self.backend_child.clone(),
                 self.backend_seen.clone(),
+                WATCH_TIMES,
                 move || respawn(),
             ));
         }
@@ -341,6 +342,20 @@ const RESPAWN_DELAY_MAX: Duration = Duration::from_secs(30);
 /// next respawn waits [`RESPAWN_DELAY_MIN`] again.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 
+/// The watchdog's delays: the constants above, shorter in tests.
+#[derive(Debug, Clone, Copy)]
+struct WatchTimes {
+    delay_min: Duration,
+    delay_max: Duration,
+    stable_after: Duration,
+}
+
+const WATCH_TIMES: WatchTimes = WatchTimes {
+    delay_min: RESPAWN_DELAY_MIN,
+    delay_max: RESPAWN_DELAY_MAX,
+    stable_after: STABLE_AFTER,
+};
+
 /// The thread that respawns the link-B backend each time it exits.
 struct BackendWatch {
     stop: Arc<AtomicBool>,
@@ -353,13 +368,14 @@ impl BackendWatch {
     fn start(
         child: Arc<Mutex<Child>>,
         seen: Arc<Mutex<Seen>>,
+        times: WatchTimes,
         respawn: impl Fn() -> std::io::Result<Child> + Send + 'static,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let watching = stop.clone();
         let thread = std::thread::Builder::new()
             .name("hsm-backend-watch".to_string())
-            .spawn(move || watch_backend(&child, &seen, &respawn, &watching))
+            .spawn(move || watch_backend(&child, &seen, times, &respawn, &watching))
             .map_err(|e| {
                 tracing::error!(
                     error = %e,
@@ -382,52 +398,69 @@ impl BackendWatch {
 
 /// Respawn the backend each time it exits, until `stop` is set: wait the
 /// current delay, then put `respawn()`'s child in `child`'s place. A failed
-/// respawn leaves the exited child there, so the next look tries again.
+/// respawn leaves the exited child there, and the next look tries again
+/// without counting that exit a second time. A backend that has run
+/// `times.stable_after` clears the quick exits before it.
 fn watch_backend(
     child: &Mutex<Child>,
     seen: &Mutex<Seen>,
+    times: WatchTimes,
     respawn: &dyn Fn() -> std::io::Result<Child>,
     stop: &AtomicBool,
 ) {
-    let mut delay = RESPAWN_DELAY_MIN;
+    let mut delay = times.delay_min;
     let mut spawned_at = Instant::now();
+    // The exited child is counted, and a respawn is owed for it.
+    let mut respawn_owed = false;
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(WATCH_INTERVAL);
         let status = {
             let mut guard = child.lock().unwrap_or_else(|p| p.into_inner());
             match guard.try_wait() {
                 Ok(Some(status)) => status,
-                Ok(None) => continue,
+                Ok(None) => {
+                    if spawned_at.elapsed() >= times.stable_after {
+                        let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+                        if seen.quick_exits != 0 {
+                            seen.quick_exits = 0;
+                            delay = times.delay_min;
+                        }
+                    }
+                    continue;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "HSM backend watchdog could not check the backend");
                     continue;
                 }
             }
         };
-        let quick_exits = {
-            let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
-            seen.last_exit = Some(status.to_string());
-            if spawned_at.elapsed() >= STABLE_AFTER {
-                seen.quick_exits = 0;
-            } else {
-                seen.quick_exits += 1;
+        if !respawn_owed {
+            respawn_owed = true;
+            let quick_exits = {
+                let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+                seen.last_exit = Some(status.to_string());
+                if spawned_at.elapsed() >= times.stable_after {
+                    seen.quick_exits = 0;
+                } else {
+                    seen.quick_exits += 1;
+                }
+                seen.quick_exits
+            };
+            if quick_exits == 0 {
+                delay = times.delay_min;
             }
-            seen.quick_exits
-        };
-        if quick_exits == 0 {
-            delay = RESPAWN_DELAY_MIN;
-        }
-        if quick_exits == CRASH_LOOP_EXITS {
+            if quick_exits == CRASH_LOOP_EXITS {
+                tracing::error!(
+                    quick_exits,
+                    "link-B HSM backend is crash-looping: the node has no HSM while it lasts"
+                );
+            }
             tracing::error!(
-                quick_exits,
-                "link-B HSM backend is crash-looping: the node has no HSM while it lasts"
+                %status,
+                delay_ms = delay.as_millis() as u64,
+                "link-B HSM backend exited; respawning it"
             );
         }
-        tracing::error!(
-            %status,
-            delay_ms = delay.as_millis() as u64,
-            "link-B HSM backend exited; respawning it"
-        );
         if !sleep_unless_stopped(delay, stop) {
             return;
         }
@@ -440,11 +473,12 @@ fn watch_backend(
                 tracing::info!(pid = respawned.id(), "link-B HSM backend respawned");
                 *guard = respawned;
                 seen.lock().unwrap_or_else(|p| p.into_inner()).respawns += 1;
+                respawn_owed = false;
             }
             Err(e) => tracing::error!(error = %e, "link-B HSM backend respawn failed"),
         }
         spawned_at = Instant::now();
-        delay = (delay * 2).min(RESPAWN_DELAY_MAX);
+        delay = (delay * 2).min(times.delay_max);
     }
 }
 
@@ -568,9 +602,14 @@ fn reclaim_by_name(bin_name: &str, success_msg: &str, mut freed: impl FnMut() ->
 /// its default disposition); `Child::wait` reaps the process so it never orphans.
 pub fn terminate_child(child: &mut Child, name: &str) {
     let pid = child.id();
+    // Already exited and reaped: its pid may belong to another process now.
+    if let Ok(Some(_)) = child.try_wait() {
+        tracing::info!(pid, name, "HSM daemon already stopped");
+        return;
+    }
     #[cfg(unix)]
-    // SAFETY: `pid` is this process's direct child; SIGTERM is a valid signal.
-    // A failed kill (already-exited) is harmless — we wait() next regardless.
+    // SAFETY: `pid` is this process's direct child, not yet reaped (checked
+    // above), so it cannot be another process's; SIGTERM is a valid signal.
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
     }
@@ -768,7 +807,7 @@ mod tests {
         let child = Arc::new(Mutex::new(spawn().expect("spawn sleep")));
         let first = child.lock().unwrap().id();
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let watch = BackendWatch::start(child.clone(), seen.clone(), spawn);
+        let watch = BackendWatch::start(child.clone(), seen.clone(), WATCH_TIMES, spawn);
 
         sigkill(first);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -807,8 +846,9 @@ mod tests {
             Command::new("true").spawn().expect("spawn true"),
         ));
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let watch =
-            BackendWatch::start(child.clone(), seen.clone(), || Command::new("true").spawn());
+        let watch = BackendWatch::start(child.clone(), seen.clone(), WATCH_TIMES, || {
+            Command::new("true").spawn()
+        });
         // Delays 1 s, 2 s, 4 s: the third quick exit is seen within ~8 s.
         let deadline = Instant::now() + Duration::from_secs(20);
         while seen.lock().unwrap().quick_exits < CRASH_LOOP_EXITS && Instant::now() < deadline {
@@ -829,5 +869,113 @@ mod tests {
             "{health:?}"
         );
         let _ = child.lock().unwrap().wait();
+    }
+
+    /// Short delays, so a test sees a crash loop clear without waiting a minute.
+    const TEST_TIMES: WatchTimes = WatchTimes {
+        delay_min: Duration::from_millis(10),
+        delay_max: Duration::from_millis(40),
+        stable_after: Duration::from_secs(2),
+    };
+
+    /// Poll `cond` every 50 ms until it holds or `secs` pass; returns whether it
+    /// held.
+    fn wait_for(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        cond()
+    }
+
+    /// A crash loop clears once the respawned backend has stayed up for the
+    /// stable time, without any further exit.
+    #[test]
+    fn a_backend_that_stays_up_clears_the_crash_loop() {
+        use std::sync::atomic::AtomicU32;
+        let child = Arc::new(Mutex::new(
+            Command::new("true").spawn().expect("spawn true"),
+        ));
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        // Two more quick exits, then a backend that stays up.
+        let spawns = AtomicU32::new(0);
+        let watch = BackendWatch::start(child.clone(), seen.clone(), TEST_TIMES, move || {
+            if spawns.fetch_add(1, Ordering::SeqCst) < 2 {
+                Command::new("true").spawn()
+            } else {
+                Command::new("sleep").arg("60").spawn()
+            }
+        });
+
+        assert!(
+            wait_for(20, || seen.lock().unwrap().quick_exits >= CRASH_LOOP_EXITS),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        assert!(
+            wait_for(20, || seen.lock().unwrap().quick_exits == 0),
+            "the crash loop clears while the backend stays up: {:?}",
+            seen.lock().unwrap()
+        );
+        assert!(child.lock().unwrap().try_wait().unwrap().is_none());
+        watch.stop();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.respawns, 3, "{seen:?}");
+        assert!(seen.last_exit.is_some(), "the exit history stays: {seen:?}");
+        let mut c = child.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    /// A respawn that fails is retried without counting the one exit again.
+    #[test]
+    fn a_failed_respawn_does_not_count_the_exit_again() {
+        use std::sync::atomic::AtomicU32;
+        let child = Arc::new(Mutex::new(
+            Command::new("true").spawn().expect("spawn true"),
+        ));
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let attempts = Arc::new(AtomicU32::new(0));
+        let tries = attempts.clone();
+        let watch = BackendWatch::start(child.clone(), seen.clone(), TEST_TIMES, move || {
+            if tries.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(std::io::Error::other("no backend this time"))
+            } else {
+                Command::new("sleep").arg("60").spawn()
+            }
+        });
+
+        assert!(
+            wait_for(20, || seen.lock().unwrap().respawns == 1),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        watch.stop();
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.respawns, seen.quick_exits), (1, 1), "{seen:?}");
+        assert_eq!(
+            seen.last_exit.as_deref(),
+            Some("exit status: 0"),
+            "{seen:?}"
+        );
+        let mut c = child.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    /// A child that has already exited and been reaped is not signalled: its
+    /// pid may be another process's by now. terminate_child returns at once.
+    #[test]
+    fn terminate_child_leaves_a_reaped_child_alone() {
+        let mut child = Command::new("true").spawn().expect("spawn true");
+        child.wait().expect("reap true");
+        let started = Instant::now();
+        terminate_child(&mut child, "test");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_some());
     }
 }
