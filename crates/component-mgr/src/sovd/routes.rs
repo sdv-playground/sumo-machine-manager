@@ -90,17 +90,41 @@ pub fn update_state_router(coord: Arc<NodeCoordinator>, machine: Arc<dyn Machine
 /// SOVDd lists both under `GET /v1/data` and reads each as an ISO 17978-3
 /// Table 85 `ReadValue` whose `data` is the body [`update_state_router`]
 /// serves on the frozen tree, without `trial_boot_limit`.
+///
+/// With an [`UpdateTarget`] ([`UpdateStateData::with_update_target`]) it also
+/// serves `x-ota-update-target`.
 pub struct UpdateStateData {
     coord: Arc<NodeCoordinator>,
     machine: Arc<dyn Machine>,
+    update_target: Option<UpdateTarget>,
 }
 
 impl UpdateStateData {
     /// The items over the node's coordinator and machine, as
     /// [`update_state_router`] takes them.
     pub fn new(coord: Arc<NodeCoordinator>, machine: Arc<dyn Machine>) -> Self {
-        Self { coord, machine }
+        Self {
+            coord,
+            machine,
+            update_target: None,
+        }
     }
+
+    /// Also serve `target` as the `identData` item `x-ota-update-target`;
+    /// `None` serves no such item, as [`UpdateStateData::new`] does.
+    pub fn with_update_target(mut self, target: Option<UpdateTarget>) -> Self {
+        self.update_target = target;
+        self
+    }
+}
+
+/// The update target a node states in `x-ota-update-target`: the names the
+/// offboard side keys this unit's releases by, served verbatim from the
+/// node's configuration — never interpreted, never derived.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UpdateTarget {
+    pub device: String,
+    pub architecture: String,
 }
 
 /// The ids [`UpdateStateData`] serves, with their names.
@@ -112,27 +136,50 @@ const UPDATE_STATE_ITEMS: [(&str, &str); 2] = [
     ),
 ];
 
+/// The id and name of the item [`UpdateStateData`] serves for its
+/// [`UpdateTarget`]. No OpenAPI path carries it: SOVDd lists every carried
+/// path on every node, and a node without a configured target has no such
+/// item.
+const UPDATE_TARGET_ITEM: (&str, &str) = ("x-ota-update-target", "Update target");
+
+/// A node-level `object` item of [`UpdateStateData`], read only.
+fn node_item(id: &str, name: &str, category: sovd_core::DataCategory) -> sovd_core::ParameterInfo {
+    sovd_core::ParameterInfo {
+        id: id.to_string(),
+        name: name.to_string(),
+        description: None,
+        unit: None,
+        data_type: Some("object".to_string()),
+        read_only: true,
+        // SOVDd renders a node-level item's href itself.
+        href: String::new(),
+        did: None,
+        category: Some(category),
+    }
+}
+
 #[async_trait::async_trait]
 impl sovd_core::NodeData for UpdateStateData {
     async fn list_data(&self) -> sovd_core::BackendResult<Vec<sovd_core::ParameterInfo>> {
+        let (target_id, target_name) = UPDATE_TARGET_ITEM;
         Ok(UPDATE_STATE_ITEMS
             .iter()
-            .map(|(id, name)| sovd_core::ParameterInfo {
-                id: id.to_string(),
-                name: name.to_string(),
-                description: None,
-                unit: None,
-                data_type: Some("object".to_string()),
-                read_only: true,
-                // SOVDd renders a node-level item's href itself.
-                href: String::new(),
-                did: None,
-                category: Some(sovd_core::DataCategory::CurrentData),
-            })
+            .map(|(id, name)| node_item(id, name, sovd_core::DataCategory::CurrentData))
+            .chain(
+                self.update_target
+                    .is_some()
+                    .then(|| node_item(target_id, target_name, sovd_core::DataCategory::IdentData)),
+            )
             .collect())
     }
 
     async fn read_data(&self, id: &str) -> sovd_core::BackendResult<sovd_core::DataValue> {
+        let (target_id, target_name) = UPDATE_TARGET_ITEM;
+        if let Some(target) = self.update_target.as_ref().filter(|_| id == target_id) {
+            let value =
+                serde_json::to_value(target).expect("UpdateTarget is infallibly serializable");
+            return Ok(sovd_core::DataValue::new(target_id, target_name, value));
+        }
         let Some(&(item, name)) = UPDATE_STATE_ITEMS.iter().find(|(item, _)| *item == id) else {
             return Err(sovd_core::BackendError::ParameterNotFound(format!(
                 "Node data item not found: {id}"
@@ -2123,6 +2170,146 @@ mod tests {
             let legacy = get_raw(&server, &format!("/vehicle/v1/data/{id}")).await;
             assert_eq!(legacy, (StatusCode::OK, LEGACY_UPDATE_STATE.into()), "{id}");
         }
+    }
+
+    // The update target: an `identData` item on `/v1` beside the update state,
+    // only when the node states one; never on the legacy tree.
+
+    #[cfg(feature = "legacy-tree")]
+    fn rig_target() -> UpdateTarget {
+        UpdateTarget {
+            device: "rig".into(),
+            architecture: "arm64".into(),
+        }
+    }
+
+    #[cfg(feature = "legacy-tree")]
+    #[tokio::test]
+    async fn with_an_update_target_v1_serves_it_as_ident_data() {
+        let coord = coord_with(Some((true, false)), Some(true), Some("boot-b"));
+        let machine = machine_with(&[]);
+        for node in [false, true] {
+            let serve = |target: Option<UpdateTarget>| {
+                let data: Arc<dyn sovd_core::NodeData> = Arc::new(
+                    UpdateStateData::new(coord.clone(), machine.clone()).with_update_target(target),
+                );
+                served_by_sovdd(
+                    update_state_router(coord.clone(), machine.clone()),
+                    node,
+                    std::collections::HashMap::new(),
+                    Some(data),
+                )
+            };
+            let server = serve(Some(rig_target()));
+            let without = serve(None);
+            let base = if node {
+                "/v1/components/hpc/data"
+            } else {
+                "/v1/data"
+            };
+
+            let (status, body) = get_raw(&server, &format!("{base}/x-ota-update-target")).await;
+            assert_eq!(status, StatusCode::OK, "{base}");
+            // SOVDd serves the value as a `serde_json::Value`, whose members
+            // are sorted by name.
+            assert_eq!(
+                body,
+                r#"{"id":"x-ota-update-target","data":{"architecture":"arm64","device":"rig"}}"#,
+                "{base}"
+            );
+            let (status, _) = get_raw(&without, &format!("{base}/x-ota-update-target")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{base}");
+            assert_eq!(
+                get_json(&server, base).await,
+                serde_json::json!({ "items": [
+                    {
+                        "id": "x-ota-update-state",
+                        "name": "Node update-transaction state",
+                        "category": "currentData",
+                        "href": format!("{base}/x-ota-update-state"),
+                    },
+                    {
+                        "id": "x-ota-update-target",
+                        "name": "Update target",
+                        "category": "identData",
+                        "href": format!("{base}/x-ota-update-target"),
+                    },
+                    {
+                        "id": "x-update-state",
+                        "name": "Node update-transaction state (alias of x-ota-update-state)",
+                        "category": "currentData",
+                        "href": format!("{base}/x-update-state"),
+                    },
+                ]}),
+                "{base}"
+            );
+            // The update-state items read as without a target.
+            for id in ["x-update-state", "x-ota-update-state"] {
+                let uri = format!("{base}/{id}");
+                assert_eq!(
+                    get_raw(&server, &uri).await,
+                    get_raw(&without, &uri).await,
+                    "{uri}"
+                );
+            }
+
+            // The legacy tree does not have it and is as without a target.
+            let (status, _) = get_raw(&server, "/vehicle/v1/data/x-ota-update-target").await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "node={node}");
+            for uri in [
+                "/vehicle/v1/data",
+                "/vehicle/v1/data/x-ota-update-state",
+                "/vehicle/v1/data/x-update-state",
+            ] {
+                assert_eq!(
+                    get_raw(&server, uri).await,
+                    get_raw(&without, uri).await,
+                    "{uri} node={node}"
+                );
+            }
+        }
+    }
+
+    /// The target is served verbatim: no trimming, no case change, empty
+    /// strings as configured.
+    #[tokio::test]
+    async fn the_update_target_is_served_verbatim() {
+        let target = UpdateTarget {
+            device: " Rig ".into(),
+            architecture: String::new(),
+        };
+        let data = UpdateStateData::new(coord_with(None, None, None), machine_with(&[]))
+            .with_update_target(Some(target));
+        let value = sovd_core::NodeData::read_data(&data, "x-ota-update-target")
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&value.value).unwrap(),
+            r#"{"architecture":"","device":" Rig "}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn without_an_update_target_there_is_no_such_item() {
+        let data = UpdateStateData::new(coord_with(None, None, None), machine_with(&[]));
+        let list = sovd_core::NodeData::list_data(&data).await.unwrap();
+        assert!(list.iter().all(|item| item.id != "x-ota-update-target"));
+        let err = sovd_core::NodeData::read_data(&data, "x-ota-update-target")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, sovd_core::BackendError::ParameterNotFound(_)),
+            "{err}"
+        );
+        // `None` is the default.
+        let data = data.with_update_target(None);
+        let err = sovd_core::NodeData::read_data(&data, "x-ota-update-target")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, sovd_core::BackendError::ParameterNotFound(_)),
+            "{err}"
+        );
     }
 
     #[tokio::test]

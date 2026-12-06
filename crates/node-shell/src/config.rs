@@ -53,6 +53,13 @@ pub struct ShellConfig {
     /// node derived from `identification_prefix` (see [`ShellConfig::effective_node`]).
     #[serde(default)]
     pub node: Option<NodeConfig>,
+
+    /// The update target this node states on `/v1` (the node data item
+    /// `x-ota-update-target`): the names the offboard side keys this unit's
+    /// releases by, served verbatim — never interpreted, never derived.
+    /// Absent = the node states none and the item does not exist.
+    #[serde(default)]
+    pub update_target: Option<UpdateTargetConfig>,
 }
 
 /// The `node:` key: the node's component id on `/v1` and its name (default
@@ -62,6 +69,26 @@ pub struct NodeConfig {
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
+}
+
+/// The `update_target:` key, e.g. `{ device: rig, architecture: arm64 }`;
+/// both members are required.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UpdateTargetConfig {
+    pub device: String,
+    pub architecture: String,
+}
+
+/// The provider's value (`component_mgr::sovd::routes::UpdateStateData::with_update_target`),
+/// where the shell sees component-mgr.
+#[cfg(feature = "factory-reset")]
+impl From<UpdateTargetConfig> for component_mgr::sovd::routes::UpdateTarget {
+    fn from(target: UpdateTargetConfig) -> Self {
+        Self {
+            device: target.device,
+            architecture: target.architecture,
+        }
+    }
 }
 
 impl ShellConfig {
@@ -141,5 +168,53 @@ mod node_tests {
         // An empty first label derives nothing.
         assert_eq!(node("identification_prefix: \"-x\""), None);
         assert_eq!(node("identification_prefix: \"\""), None);
+    }
+}
+
+#[cfg(test)]
+mod update_target_tests {
+    use super::{ShellConfig, UpdateTargetConfig};
+
+    fn parse(extra: &str) -> Result<ShellConfig, serde_yaml::Error> {
+        serde_yaml::from_str(&format!("nv_store: /tmp/nv-store.bin\n{extra}"))
+    }
+
+    #[test]
+    fn the_section_parses_verbatim() {
+        let cfg = parse("update_target:\n  device: rig\n  architecture: arm64\n").unwrap();
+        assert_eq!(
+            cfg.update_target,
+            Some(UpdateTargetConfig {
+                device: "rig".into(),
+                architecture: "arm64".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_absent_section_is_none() {
+        assert_eq!(parse("").unwrap().update_target, None);
+    }
+
+    #[test]
+    fn a_section_missing_a_member_is_an_error() {
+        assert!(parse("update_target: { device: rig }").is_err());
+        assert!(parse("update_target: { architecture: arm64 }").is_err());
+    }
+
+    #[cfg(feature = "factory-reset")]
+    #[test]
+    fn the_section_converts_to_the_provider_value() {
+        let target = parse("update_target: { device: rig, architecture: arm64 }")
+            .unwrap()
+            .update_target
+            .unwrap();
+        assert_eq!(
+            component_mgr::sovd::routes::UpdateTarget::from(target),
+            component_mgr::sovd::routes::UpdateTarget {
+                device: "rig".into(),
+                architecture: "arm64".into(),
+            }
+        );
     }
 }

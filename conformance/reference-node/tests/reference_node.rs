@@ -232,6 +232,29 @@ fn the_update_state_is_idle_in_the_current_boot() {
     );
 }
 
+/// The node states its fixed update target, as identification data.
+#[test]
+fn a_fresh_node_states_its_update_target() {
+    let (_tmp, state) = fresh_state();
+    let node = Node::start(&state);
+
+    assert_eq!(
+        node.get("/data/x-ota-update-target"),
+        json!({
+            "id": "x-ota-update-target",
+            "data": {"device": "reference", "architecture": "any"},
+        })
+    );
+    let items = node.get("/data");
+    let item = items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "x-ota-update-target")
+        .unwrap_or_else(|| panic!("{items}"));
+    assert_eq!(item["category"], "identData", "{items}");
+}
+
 /// A node restart brings the same address back in a new boot with the same
 /// installed content.
 #[test]

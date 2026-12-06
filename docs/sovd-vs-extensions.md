@@ -90,6 +90,14 @@ node-level data from `UpdateStateData` (`AppState::with_node_data`; listed in `G
 (`ComponentBackend::serve_keys_of`; listed in its `data`). The routes in the table serve
 `/vehicle/v1` only for these three.
 
+A node configured with an update target (`update_target: { device, architecture }`) also has the
+node-level data item `x-ota-update-target` on `/v1`, category `identData`, value
+`{"architecture": …, "device": …}`: the names the offboard side keys the unit's releases by,
+served verbatim from the configuration (`UpdateStateData::with_update_target`). A node without the
+section does not have the item: it is not listed, and a read answers 404. It has no OpenAPI path
+entry, because SOVDd lists every `GET …/data/{id}` path of the capability description on every
+node, configured or not. `/vehicle/v1` does not carry it.
+
 Both update-state routes also carry `banks`: one entry per component that reports bank
 contents, `{id, active, inactive, in_trial, pending_reset}`. `active` is the bank the component boots from
 (the boot vector's selection when one is attached) with its `images` (part name →

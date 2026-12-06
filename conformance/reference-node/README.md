@@ -63,6 +63,9 @@ The node is `node` (`/v1/components/node`); its members are its subcomponents.
 
 `x-ota-update-mode` on each member states the same.
 
+The node states the fixed update target `device: reference`, `architecture: any`
+(`GET /v1/components/node/data/x-ota-update-target`).
+
 ## Restart and power loss
 
 - **Restart:** `PUT /v1/components/node/status/restart` answers 202, then the
