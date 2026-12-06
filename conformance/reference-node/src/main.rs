@@ -54,6 +54,10 @@ struct Cli {
     /// Address the SOVD server listens on.
     #[arg(long, default_value = "127.0.0.1:4000")]
     bind: String,
+    /// The identification the node states, verbatim; without it,
+    /// `reference-<first 16 hex of the ECU id>`.
+    #[arg(long)]
+    identification: Option<String>,
 }
 
 #[tokio::main]
@@ -216,22 +220,24 @@ async fn run(cli: Cli) -> Result<(), String> {
         bind: cli.bind.clone(),
         sovd_tls: false,
         sovd_mdns: false,
-        identification: None,
-        identification_prefix: None,
+        identification: cli.identification.clone(),
+        identification_prefix: Some("reference".into()),
         node: Some(node_shell::NodeConfig {
             id: NODE_ID.into(),
             name: None,
         }),
         update_target: None,
     };
-    let state = node_shell::sovd_state(backends, node_shell::node_topology(&cfg, None))?
-        .with_node_data(Arc::new(
-            component_mgr::sovd::routes::UpdateStateData::new(coordinator.clone(), machine.clone())
-                .with_update_target(Some(component_mgr::sovd::routes::UpdateTarget {
-                    device: "reference".into(),
-                    architecture: "any".into(),
-                })),
-        ));
+    let ecu_id = node_shell::read_ecu_id(&cfg, machine.as_ref()).await;
+    let identification = node_shell::configured_identification(&cfg, ecu_id.as_deref());
+    let node = node_shell::node_topology(&cfg, identification.as_deref());
+    let state = node_shell::sovd_state(backends, node)?.with_node_data(Arc::new(
+        component_mgr::sovd::routes::UpdateStateData::new(coordinator.clone(), machine.clone())
+            .with_update_target(Some(component_mgr::sovd::routes::UpdateTarget {
+                device: "reference".into(),
+                architecture: "any".into(),
+            })),
+    ));
     // What provisioning reads and runs (the ECU id, the CSR) and the node
     // verdict; the key store itself is installed as an update of `hsm`.
     let vendor = component_mgr::sovd::routes::hsm_router(machine.clone())
@@ -262,9 +268,10 @@ async fn run(cli: Cli) -> Result<(), String> {
         node_shell::restart_route(tree, restart_authz.clone(), reset.clone())
     });
 
-    let listener = node_shell::SovdListener::bind(&cfg, &crypto, None).await?;
+    let listener = node_shell::SovdListener::bind(&cfg, &crypto, identification.as_deref()).await?;
     tracing::info!(
         bind = %cli.bind,
+        identification = identification.as_deref().unwrap_or("<none>"),
         state = %cli.state.display(),
         boot_id = %boot_id,
         provisioned,
