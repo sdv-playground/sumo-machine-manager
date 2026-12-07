@@ -8,6 +8,27 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-mgr / machine-mgr: arming is a node operation. On a coordinator that holds the boot
+  vector, an execute of a banked dual-bank update arms every prepared member of the node in one
+  step: each member's own execute work runs while the vector holds its seal, then the vector is
+  sealed once with every member's row — one seal per campaign, not one per member. A later execute
+  on a member armed so returns at once, its work done. If a member or the seal fails, nothing is
+  armed and every member reads prepared again; while another member is still uploading or
+  preparing, the execute is refused (409) with nothing changed. Every execute on a node is
+  serialised by the coordinator's execute lock. A new update session is refused (409
+  `precondition-not-fulfilled`) once any component is in trial — before the node reboot as after
+  it — and while an arming runs: every member of a step opens its session before the first execute.
+  `SystemBankManager::{hold_seal, release_seal, discard_pending}` are new; `seal` returns
+  `SealOutcome` (`Written` / `Held` / `Nothing`) instead of `bool`; `seal_keeping_header` is
+  refused inside the window. `NodeCoordinator::{with_boot_vector, register_member, members,
+  lock_arming, set_arming, is_arming}`, `ArmingMember` and `MemberState` are new;
+  `with_system_bank` also sets the vector. `BankProvider::settle_armed` is new, defaulted.
+  **Host-facing:** `SelectorStore::discard_staged` is new, defaulted to a no-op — a store that
+  keeps staged state of its own beside the rows implements it to drop that state. A caller that
+  used `seal`'s `bool` matches on `SealOutcome`. A host that builds its `NodeCoordinator` without
+  `with_system_bank` adds `with_boot_vector` to get the node arming; without it each component
+  arms alone, as before. A `BankProvider` that wraps another forwards `settle_armed`.
+
 - component-mgr: the node commit writes the shared boot vector once. It holds the vector's commit
   while the banked members commit their NV and releases it after them
   (`SystemBankManager::{hold_commit, release_commit}`), so N members on one vector cost one store

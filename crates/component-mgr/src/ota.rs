@@ -867,7 +867,7 @@ mod tests {
     fn committed_selector(id: &str, bank: Bank) -> SystemBankManager {
         let mut m = empty_selector();
         m.stage(id, bank, BTreeMap::new());
-        assert!(m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         m.commit().unwrap();
         m
     }
@@ -977,7 +977,10 @@ mod tests {
         // sibling, but its own trial stands.
         let mut selector = committed_selector("vm1", Bank::B);
         selector.stage("vm1", Bank::A, BTreeMap::new());
-        assert!(selector.seal(None).unwrap());
+        assert_eq!(
+            selector.seal(None).unwrap(),
+            machine_mgr::SealOutcome::Written
+        );
         assert!(selector.component_in_trial("vm1"));
         assert_nothing_settled(&mut nv, &selector);
     }
@@ -988,7 +991,10 @@ mod tests {
         // Sealed on A, never committed: an absent committed entry is a trial.
         let mut selector = empty_selector();
         selector.stage("vm1", Bank::A, BTreeMap::new());
-        assert!(selector.seal(None).unwrap());
+        assert_eq!(
+            selector.seal(None).unwrap(),
+            machine_mgr::SealOutcome::Written
+        );
         assert_nothing_settled(&mut nv, &selector);
     }
 

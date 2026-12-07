@@ -1,10 +1,12 @@
 //! Node-level update-transaction state — the coordinator logic the
 //! [`MachineRegistry`](crate::machine::MachineRegistry) owns. **One update
 //! transaction at a time per ECU:** while any component is pending a node
-//! reset, or a component is in trial and the node has rebooted since arming
-//! (the trial awaits its verdict), a new flash session is refused; otherwise a
-//! sibling component joins the open `Staging` transaction — so one campaign
-//! step stages every component, takes one reboot, then one verdict.
+//! reset or in trial (armed, whether or not the node has rebooted since), a
+//! new flash session is refused; otherwise a sibling component joins the open
+//! `Staging` transaction. Arming is a node operation: the first execute arms
+//! every prepared member under one boot-vector seal ([`ArmingMember`]) — so
+//! one campaign step stages every component, takes one reboot, then one
+//! verdict.
 //!
 //! Phases: `Idle` → `Staging` (in-memory) → `RebootPending` (a component's
 //! install needs a node reset that has not happened yet) → `Trial` (rebooted
@@ -20,7 +22,10 @@
 //! in-memory [`Staging`].
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+
+use futures::future::BoxFuture;
 
 use crate::system_bank_state::SharedSystemBankState;
 use crate::ComponentBanks;
@@ -36,6 +41,41 @@ pub type RebootedProbe = Arc<dyn Fn(Option<&str>) -> Option<bool> + Send + Sync>
 /// Whether a verdict rollback owes the node a restart, given the node's
 /// current boot id (`None` = unknown).
 pub type RollbackOwedProbe = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
+/// Where a component stands for the node arming (see [`ArmingMember`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberState {
+    /// No update session.
+    None,
+    /// A banked dual-bank update is open but not yet prepared (uploading,
+    /// preparing).
+    Open,
+    /// A banked dual-bank update is content-complete, awaiting activation:
+    /// the node arming arms it.
+    Prepared,
+    /// Armed: awaiting the node reboot and the verdict.
+    Armed,
+    /// Not part of the arming: an update staged in place, a disable
+    /// manifest, a single-bank component.
+    Other,
+}
+
+/// One component's part in the node arming, registered beside its banks
+/// probe. The closures hold the component weakly; a dropped component reads
+/// [`MemberState::None`].
+#[derive(Clone)]
+pub struct ArmingMember {
+    /// Where the component stands.
+    pub state: Arc<dyn Fn() -> MemberState + Send + Sync>,
+    /// Run the component's own execute work: install, activate (its row is
+    /// staged on the held vector), armed state. `Err` names the failure.
+    pub arm: Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>,
+    /// Reverse what `arm` did, back to prepared.
+    pub undo: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+    /// After the one seal: settle what the seal makes final (the staging
+    /// record).
+    pub settle: Arc<dyn Fn() + Send + Sync>,
+}
 
 /// The node's update-transaction phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,8 +188,8 @@ pub enum Admit {
 pub enum Refused {
     /// These components are pending a node reset.
     RebootPending(Vec<String>),
-    /// These components are in a trial the node rebooted into; it awaits a
-    /// verdict.
+    /// These components are in trial (armed, or booted into) or being armed;
+    /// the node awaits a verdict.
     Trial(Vec<String>),
 }
 
@@ -213,11 +253,11 @@ pub fn derive(
 
 /// Decide whether to admit a new flash session for `comp`, mutating the
 /// in-memory `staging` on success. Refuses while any component is pending a
-/// node reset (`RebootPending`), then while a component is in trial and the
-/// node has rebooted since arming (`Trial`: the trial awaits its verdict);
-/// otherwise opens a fresh session or joins the open one. Before that reboot
-/// (`Some(false)` or unknown) an in-trial component is an armed sibling of the
-/// same step, so the newcomer joins.
+/// node reset (`RebootPending`), then while any component is in trial
+/// (`Trial`): an armed node is closed — the arming armed every prepared
+/// member, so a newcomer would join a transaction already executed —
+/// whether or not the node has rebooted since; otherwise opens a fresh
+/// session or joins the open one.
 pub fn admit(
     comp: &str,
     durable: &Durable,
@@ -227,7 +267,7 @@ pub fn admit(
     if !durable.reboot_owed.is_empty() {
         return Err(Refused::RebootPending(durable.reboot_owed.clone()));
     }
-    if !in_trial.is_empty() && durable.rebooted_since_arming == Some(true) {
+    if !in_trial.is_empty() {
         return Err(Refused::Trial(in_trial.to_vec()));
     }
     match staging {
@@ -277,6 +317,17 @@ pub struct NodeCoordinator {
     /// The node's current boot id (the components record it into the installs
     /// they seal, which is how `pending_reset` is observed). `None` = unknown.
     node_boot_id: Option<String>,
+    /// The shared boot vector the node arming holds its seal on. `None` = no
+    /// vector wired: each component arms alone, as before.
+    boot_vector: Option<SharedSystemBankState>,
+    /// Component id -> its part in the node arming, in registration order.
+    members: RwLock<Vec<(String, ArmingMember)>>,
+    /// Held by every execute (`finalize_flash`) on this node for its whole
+    /// run, so nothing else stages on or writes the vector during an
+    /// arming. An async lock: the execute awaits while holding it.
+    arming_lock: futures::lock::Mutex<()>,
+    /// An arming is in progress: a new session is refused.
+    arming: AtomicBool,
 }
 
 impl NodeCoordinator {
@@ -299,7 +350,10 @@ impl NodeCoordinator {
     /// Answer "rebooted since arming" from the boot vector's transaction
     /// header (the boot id recorded at seal, whatever the reset kind), and
     /// whether a verdict rollback owes the restart from the same header.
+    /// The node arming holds its seal on the same vector
+    /// ([`with_boot_vector`](Self::with_boot_vector)).
     pub fn with_system_bank(mut self, system_bank: SharedSystemBankState) -> Self {
+        self = self.with_boot_vector(system_bank.clone());
         let sb = system_bank.clone();
         self.rollback_owed = Some(Arc::new(move |boot_id| {
             sb.read()
@@ -312,6 +366,13 @@ impl NodeCoordinator {
                 .expect("selector poisoned")
                 .rebooted_since_arming(boot_id)
         }))
+    }
+
+    /// The shared boot vector the node arming holds its one seal on. Without
+    /// it each component arms alone, sealing its own row, as before.
+    pub fn with_boot_vector(mut self, system_bank: SharedSystemBankState) -> Self {
+        self.boot_vector = Some(system_bank);
+        self
     }
 
     /// Answer "rebooted since arming" with `probe`, replacing any earlier one.
@@ -337,6 +398,42 @@ impl NodeCoordinator {
             Some(entry) => entry.1 = probe,
             None => probes.push((component_id.to_string(), probe)),
         }
+    }
+
+    /// Register `component_id`'s part in the node arming, replacing any
+    /// earlier one for the same id.
+    pub fn register_member(&self, component_id: &str, member: ArmingMember) {
+        let mut members = self.members.write().expect("members lock poisoned");
+        match members.iter_mut().find(|(id, _)| id == component_id) {
+            Some(entry) => entry.1 = member,
+            None => members.push((component_id.to_string(), member)),
+        }
+    }
+
+    /// The registered arming members, in registration order.
+    pub fn members(&self) -> Vec<(String, ArmingMember)> {
+        self.members.read().expect("members lock poisoned").clone()
+    }
+
+    /// The shared boot vector the node arming holds its seal on, if wired.
+    pub fn boot_vector(&self) -> Option<&SharedSystemBankState> {
+        self.boot_vector.as_ref()
+    }
+
+    /// Take the node's execute lock (see `arming_lock`).
+    pub async fn lock_arming(&self) -> futures::lock::MutexGuard<'_, ()> {
+        self.arming_lock.lock().await
+    }
+
+    /// Mark an arming in progress (or over); while it is, a new session is
+    /// refused.
+    pub fn set_arming(&self, on: bool) {
+        self.arming.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether an arming is in progress.
+    pub fn is_arming(&self) -> bool {
+        self.arming.load(Ordering::SeqCst)
     }
 
     /// Read every registered probe that reports.
@@ -406,11 +503,21 @@ impl NodeCoordinator {
 
     /// Admit (or refuse -> SOVD 409) a new flash session for `comp`, from the
     /// registered probes (see [`admit`]). Mutates the in-memory staging on admit.
+    /// Refused as `Trial` of the staged components while an arming is in
+    /// progress: they are being armed.
     pub fn gate_new_session(&self, comp: &str) -> Result<Admit, Refused> {
         let reports = self.reports();
         let durable = self.durable_of(&reports);
         let in_trial = labels(&reports, |b| b.in_trial);
         let mut staging = self.staging.write().expect("staging lock poisoned");
+        if self.is_arming() {
+            return Err(Refused::Trial(
+                staging
+                    .as_ref()
+                    .map(|s| s.components.clone())
+                    .unwrap_or_default(),
+            ));
+        }
         admit(comp, &durable, &in_trial, &mut staging)
     }
 
@@ -552,24 +659,18 @@ mod tests {
     }
 
     #[test]
-    fn trial_refuses_a_new_session_only_after_the_reboot() {
-        let mut staging = None;
-        for answer in [Some(false), None] {
+    fn trial_refuses_a_new_session_before_and_after_the_reboot() {
+        // An armed node is closed: the arming armed every prepared member.
+        for answer in [Some(false), None, Some(true)] {
+            let mut staging = None;
             let durable = Durable {
                 rebooted_since_arming: answer,
                 ..Default::default()
             };
-            assert!(
-                admit("vm1", &durable, &ids(&["vm2"]), &mut staging).is_ok(),
-                "{answer:?}: an armed sibling of the same step joins"
-            );
+            let r = admit("vm1", &durable, &ids(&["vm2"]), &mut staging);
+            assert_eq!(r.unwrap_err(), Refused::Trial(ids(&["vm2"])), "{answer:?}");
+            assert!(staging.is_none());
         }
-        let durable = Durable {
-            rebooted_since_arming: Some(true),
-            ..Default::default()
-        };
-        let r = admit("vm3", &durable, &ids(&["vm2"]), &mut staging);
-        assert_eq!(r.unwrap_err(), Refused::Trial(ids(&["vm2"])));
     }
 
     #[test]
@@ -638,17 +739,61 @@ mod tests {
     }
 
     #[test]
-    fn gate_joins_an_in_trial_sibling_until_the_node_reboots() {
+    fn gate_refuses_an_in_trial_sibling_before_the_node_reboots() {
         for answer in [Some(false), None] {
             let c = NodeCoordinator::new().with_rebooted_probe(rebooted(answer));
             c.register_banks_probe("vm2", probe(true, false));
             assert_eq!(
-                c.gate_new_session("vm1").unwrap(),
-                Admit::OpenedNew,
+                c.gate_new_session("vm1").unwrap_err(),
+                Refused::Trial(ids(&["vm2"])),
                 "{answer:?}"
             );
             assert_eq!(c.node_update_state().phase, NodePhase::Trial);
         }
+    }
+
+    #[test]
+    fn gate_refuses_while_an_arming_runs() {
+        let c = NodeCoordinator::new();
+        c.register_banks_probe("vm1", probe(false, false));
+        c.gate_new_session("vm1").unwrap();
+        c.set_arming(true);
+        assert_eq!(
+            c.gate_new_session("vm2").unwrap_err(),
+            Refused::Trial(ids(&["vm1"]))
+        );
+        assert_eq!(c.node_update_state().components, ids(&["vm1"]));
+        c.set_arming(false);
+        assert_eq!(c.gate_new_session("vm2").unwrap(), Admit::Joined);
+    }
+
+    fn member(state: MemberState) -> ArmingMember {
+        ArmingMember {
+            state: Arc::new(move || state),
+            arm: Arc::new(|| Box::pin(async { Ok(()) })),
+            undo: Arc::new(|| Box::pin(async {})),
+            settle: Arc::new(|| {}),
+        }
+    }
+
+    #[test]
+    fn register_member_replaces_the_same_id_in_registration_order() {
+        let c = NodeCoordinator::new();
+        c.register_member("vm1", member(MemberState::Open));
+        c.register_member("vm2", member(MemberState::Prepared));
+        c.register_member("vm1", member(MemberState::Armed));
+        let members: Vec<(String, MemberState)> = c
+            .members()
+            .into_iter()
+            .map(|(id, m)| (id, (m.state)()))
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                ("vm1".to_string(), MemberState::Armed),
+                ("vm2".to_string(), MemberState::Prepared)
+            ]
+        );
     }
 
     #[test]

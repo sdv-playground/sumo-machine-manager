@@ -503,6 +503,11 @@ pub trait SelectorStore: Send + Sync {
     /// Rewrite the header for `generation` without touching either copy.
     fn write_transaction(&self, generation: u64, header: &Transaction)
         -> Result<(), SelectorError>;
+    /// The rows staged for an [`activate`](Self::activate) were dropped
+    /// without it: a node arming failed or was cut. A store that keeps staged
+    /// state of its own beside the rows drops it here. Nothing on the medium
+    /// changed. A no-op by default.
+    fn discard_staged(&self) {}
 }
 
 /// The generation a store issues on `activate`: strictly above both copies

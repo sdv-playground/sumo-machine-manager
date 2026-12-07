@@ -2075,6 +2075,22 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn finalize_flash(&self) -> BackendResult<()> {
+        // Every execute on a node holds the node's execute lock for its whole
+        // run: a node arming (below) stages its members' rows on the held
+        // boot vector, and no other execute — a disable's row pin included —
+        // may stage on it or write it meanwhile.
+        let coord = self.node_coordinator.clone();
+        let _execute = match &coord {
+            Some(c) => Some(c.lock_arming().await),
+            None => None,
+        };
+        let vector = coord.as_ref().and_then(|c| c.boot_vector().cloned());
+        // Arming is a node operation: an execute on a sibling armed this
+        // member with the rest of the node, so its work is done.
+        if vector.is_some() && self.member_state() == machine_mgr::node_update::MemberState::Armed {
+            return Ok(());
+        }
+
         // Campaign/session disable enact — decided HERE, on the validated
         // manifest, POST-validation and PRE-trial, before any of the
         // reconcile/install/activate work below. A no-payload disable manifest is
@@ -2119,265 +2135,14 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             return Ok(());
         }
 
-        // Manifest-only / partial push reconciliation. The orchestrator pushed
-        // the L2 manifest but no payload for some components — "the vehicle
-        // already has these" (push path) or "fetch them yourself" (pull path).
-        // Those components were never streamed, so the seal/sign that the
-        // final payload upload normally fires never ran — finalize would
-        // otherwise activate an empty, unsigned target bank (the guest can't
-        // boot it → trial-boot exhaustion → auto-rollback). Detect the
-        // un-pushed (absent) components and reconcile
-        // it per part: copy-forward from the active bank (digest-verified),
-        // else fetch by the signed content-address when the pull route
-        // provided a session source; then seal the now-complete bank. Only
-        // meaningful with an on-disk bank (`images_dir`); in-memory test
-        // backends have no bank to reconcile and keep their prior behaviour.
-        let manifest_only = if self.images_dir.is_some() {
-            let session = self.flash_session.lock().unwrap();
-            match session.as_ref() {
-                Some(FlashSessionState::AwaitingPayload {
-                    manifest_bytes,
-                    parts,
-                    present,
-                    ..
-                }) => Some((manifest_bytes.clone(), absent_parts(parts, present)))
-                    .filter(|(_, absent)| !absent.is_empty()),
-                _ => None,
+        // A banked dual-bank update on a node with a boot vector arms the
+        // node; otherwise this component arms alone, as before.
+        match (&coord, vector) {
+            (Some(coord), Some(vector)) if !self.config.single_bank => {
+                self.arm_node(coord, &vector).await
             }
-        } else {
-            None
-        };
-        if let Some((manifest_bytes, absent)) = manifest_only {
-            let target = self.determine_target_bank()?;
-            let reconciled = self
-                .reconcile_unpushed(&manifest_bytes, &absent, target)
-                .await?;
-            // Fold the reconciled files into the transfer inventory (parity with
-            // the streamed path) — that inventory IS the declared part list the
-            // seal below settles — then seal the now-complete bank. `seal`'s own
-            // seed no-ops the just-written files and IVD-signs the full bank so
-            // external secure boot / commit accept it.
-            {
-                let mut ft = self.flash_transfer.lock().unwrap();
-                if let Some(ref mut t) = *ft {
-                    t.streamed_files.extend(reconciled);
-                }
-            }
-            self.ivd_sign_staged_bank(target)?;
-            // Content-complete: advance exactly like the final payload upload would.
-            *self.flash_session.lock().unwrap() = Some(FlashSessionState::Complete);
-            {
-                let mut ft = self.flash_transfer.lock().unwrap();
-                if let Some(ref mut t) = *ft {
-                    t.state = FlashState::AwaitingActivation;
-                }
-            }
-            tracing::info!(
-                bank_set = ?self.bank_set,
-                target = ?target,
-                reconciled_components = absent.len(),
-                "manifest-only push reconciled: un-pushed components copied forward or fetched; target sealed",
-            );
+            _ => self.finalize_local().await,
         }
-
-        // Process staged package (HSM keys, firmware OTA install)
-        let package_id = {
-            let ft = self.flash_transfer.lock().unwrap();
-            ft.as_ref()
-                .map(|t| t.package_id.clone())
-                .unwrap_or_default()
-        };
-
-        if !package_id.is_empty() {
-            let packages = self.packages.lock().unwrap();
-            if let Some(p) = packages.get(&package_id) {
-                let manifest_type = p.validated.manifest_type;
-                let raw_envelope = p.validated.raw_envelope.clone();
-                drop(packages);
-
-                // HSM key provisioning
-                if manifest_type == ManifestType::HsmKeys {
-                    if let Some(envelope) = raw_envelope.as_deref() {
-                        if let Some(ref hsm) = self.hsm_provider {
-                            let mut hsm_guard = hsm
-                                .lock()
-                                .map_err(|_| BackendError::Internal("HSM lock".into()))?;
-                            hsm_guard.provision(envelope).map_err(|e| {
-                                BackendError::Internal(format!("HSM provision: {e}"))
-                            })?;
-
-                            // Reload the HSM so it picks up the freshly-written
-                            // keystore. The daemon's lifecycle is owned externally
-                            // now (the host spawns the link-B backend); when a
-                            // `post_provision_reload` hook is set, call it so the
-                            // orchestrator reloads against the new keystore. There
-                            // is no in-process daemon restart anymore.
-                            if let Some(ref reload) = self.post_provision_reload {
-                                reload();
-                                tracing::info!(
-                                    "HSM reloaded via post-provision hook (external daemon lifecycle)"
-                                );
-                            }
-
-                            // Load keys from HSM into manifest provider.
-                            // Public trust anchors come out as bytes;
-                            // the device decryption key stays inside
-                            // the HSM and is invoked via HsmKeyUnwrap.
-                            let ka = hsm_guard.get_public_key(hsm::KeyRole::KeyAuthority).ok();
-                            match hsm_guard.get_public_key(hsm::KeyRole::SoftwareAuthority) {
-                                Ok(sw_key) => {
-                                    drop(hsm_guard);
-                                    // CEK unwrap routes through the crypto handle
-                                    // (`HsmCryptoProvider`); the device key never
-                                    // leaves the HSM. No crypto handle while
-                                    // provisioned is a wiring bug.
-                                    let Some(crypto) = self.hsm_crypto.as_ref() else {
-                                        return Err(BackendError::Internal(
-                                            "HSM provisioned but no HsmCryptoProvider attached — CEK unwrap requires crypto".into(),
-                                        ));
-                                    };
-                                    let unwrap: std::sync::Arc<
-                                        dyn sumo_onboard::decryptor::KeyUnwrap + Send + Sync,
-                                    > = std::sync::Arc::new(hsm::HsmKeyUnwrap::from_crypto(
-                                        crypto.clone(),
-                                        hsm::KeyRole::DeviceDecryption.handle(),
-                                    ));
-                                    self.manifest_provider.update_keys(sw_key, Some(unwrap), ka);
-                                    tracing::info!(
-                                        "HSM keys provisioned; CEK unwrap routed through HSM"
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "HSM provisioned but failed to load sw-authority: {e}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Firmware OTA: run install (rename staged files, update NV)
-                if manifest_type == ManifestType::Firmware {
-                    // Staged files already written during payload uploads.
-                    // OTA install (NV update + rename) happens here.
-                    let (meta, sha, size) = {
-                        let pkg = self.packages.lock().unwrap();
-                        let p = pkg.get(&package_id);
-                        (
-                            p.map(|p| p.validated.image_meta.clone()),
-                            p.and_then(|p| p.validated.image_sha256),
-                            p.and_then(|p| p.validated.image_size).unwrap_or(0),
-                        )
-                    };
-                    if let Some(meta) = meta {
-                        let mut nv = self.nv_write()?;
-                        if let Err(e) = crate::ota::install_precomputed(
-                            &mut *nv,
-                            self.bank_set,
-                            sha.unwrap_or([0; 32]),
-                            size,
-                            &meta,
-                            self.config.single_bank,
-                        ) {
-                            tracing::warn!(
-                                bank_set = ?self.bank_set,
-                                error = %e,
-                                "install_precomputed failed during finalize (NV metadata not updated)"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bank activation: route through the provider's `activate`, which runs
-        // the activator (if any) then records the activation in the boot
-        // selector. Read NV.active_bank directly — install_precomputed (above,
-        // when it ran) just flipped it to the just-installed bank, which is
-        // exactly the bank that has the payloads the activator needs.
-        // determine_target_bank() would return the OTHER bank (active.other())
-        // on first flash — that's empty and would make the activator fail with
-        // "firmware not found". See 2c9d2d8 for the original fix to this race;
-        // d25d967 re-introduced the determine_target_bank() call and reopened
-        // the bug for first-ever-flash on activator-backed components. For VMs
-        // (no activator) `activate` only seals the selector, so this runs
-        // unconditionally.
-        {
-            let wrote_to = {
-                let nv = self
-                    .nv
-                    .lock()
-                    .map_err(|_| BackendError::Internal("nv lock".into()))?;
-                let state = nv
-                    .read_boot_state()
-                    .ok_or_else(|| BackendError::Internal("no boot state".into()))?;
-                state.banks[self.bank_set.as_index()].active_bank
-            };
-            if let Err(e) = self.bank_provider.activate(wrote_to) {
-                tracing::error!(
-                    bank_set = ?self.bank_set,
-                    bank = ?wrote_to,
-                    error = %e,
-                    "bank activation failed during finalize — rolling back"
-                );
-                let mut nv = self.nv_write()?;
-                let _ = ota::rollback(&mut *nv, self.bank_set);
-                return Err(BackendError::Internal(format!(
-                    "bank activation failed: {e}"
-                )));
-            }
-        }
-
-        let mut ft = self.flash_transfer.lock().unwrap();
-        if let Some(ref mut t) = *ft {
-            // Single-bank components (HSM): finalize *writes* the new keys
-            // immediately to the live store. There's no reboot trial — the
-            // new state is in effect now. Skip AwaitingReboot and report
-            // Activated directly so the orchestrator/viewer don't see a
-            // theatrical "awaiting reboot" step that never happens.
-            //
-            // Dual-bank (boot, hypervisor, vm1, vm2): finalize flips the
-            // next-boot bank pointer; new code starts running after the
-            // orchestrator-driven `ecu_reset`.
-            t.state = if self.config.single_bank {
-                FlashState::Activated
-            } else {
-                FlashState::AwaitingReboot
-            };
-        }
-
-        // Any component that owes a full node ECU reset to run its just-armed
-        // state marks the durable reboot-owed bit — the only record of "a node
-        // reboot is owed" that survives a power cycle (or a failed/refused
-        // reset), which the in-memory flash state does not. It stays set until
-        // the trial is resolved (commit/rollback/abort →
-        // `resolve_node_transaction`) — except a rollback of a trial the node
-        // already runs, which keeps it until the node boots again
-        // (`ota::settle_rollback_restart` at start-up). It is the
-        // durable "this node transaction is unresolved and needed a node reboot"
-        // marker the flash gate refuses on, reported on
-        // `x-ota-update-state.reboot_owed`, with `rebooted_since_arming` (from the
-        // node boot id recorded here) saying whether the reboot has happened.
-        //
-        // This now covers BANKED `RequiresEcuReset` components (host-os), not
-        // just write-through singleshots (rt). Why banked needs it: after arm,
-        // `committed == false` alone reads as phase `Trial` (commit-allowed),
-        // but the node hasn't rebooted into the armed bank yet — and a trial
-        // that falls back to the recovery bank never will. The owed bit keeps
-        // the transaction unresolved from arm until the verdict. `Local`-reset
-        // components (VMs: qvm/process cycle) never owe a node reboot and are
-        // excluded. Sibling-safe: the orchestrator
-        // stages every component before any finalize (the ordering rt's
-        // existing mark already relies on), so marking here never refuses a
-        // not-yet-started sibling. See docs/design/node-update-state.md.
-        if self.reset_kind() == machine_mgr::ResetKind::RequiresEcuReset {
-            self.set_reboot_owed(true)?;
-        }
-        // The install is applied — the session-scoped pull source has served
-        // its purpose (a later commit/rollback never fetches).
-        *self.install_source.lock().unwrap() = None;
-        Ok(())
     }
 
     async fn validate(&self) -> BackendResult<()> {

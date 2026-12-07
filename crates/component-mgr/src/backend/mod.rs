@@ -27,7 +27,7 @@
 )]
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 // `OnceLock` caches the process-wide boot_epoch (read+bumped once at first
 // paged-log request); `Path`/`BTreeMap` back the reboot-safe log cursor in `logs.rs`.
@@ -60,6 +60,7 @@ use crate::ota;
 use machine_mgr::types::{RuntimeState, RuntimeStatus};
 
 mod agents;
+mod arming;
 mod bank_ops;
 mod diagnostic;
 mod did_registry;
@@ -292,6 +293,11 @@ pub struct ComponentBackend<D: BlockDevice + Send + 'static> {
     /// this cross-QNX tree, so a per-backend atomic gives a stable, unique-per-
     /// process id without an external dep.
     script_exec_seq: AtomicU64,
+    /// The last execute's `install_precomputed` moved NV into trial and
+    /// nothing has rolled it back since: what a failed node arming undoes
+    /// (`undo_local`). An unconditional NV rollback could revert an
+    /// unrelated trial.
+    arm_installed: AtomicBool,
 }
 
 impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
@@ -467,6 +473,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             deactivator: None,
             script_executions: Mutex::new(HashMap::new()),
             script_exec_seq: AtomicU64::new(1),
+            arm_installed: AtomicBool::new(false),
         };
         // Populate DID cache from NV once at construction time. After this,
         // SOVD reads of NV-backed DIDs hit RAM only — see refresh_did_cache.

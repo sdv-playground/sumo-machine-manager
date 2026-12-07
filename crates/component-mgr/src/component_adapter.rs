@@ -46,13 +46,14 @@ pub struct ComponentAdapter<D: BlockDevice + Send + 'static> {
 impl<D: BlockDevice + Send + Sync + 'static> ComponentAdapter<D> {
     /// Wrap `inner`. When it carries a node coordinator, registers its bank
     /// report there, so the node-level readers derive from this component's
-    /// facts, plus the NV update session as the node's "rebooted since arming"
+    /// facts, its part in the node arming, plus the NV update session as the node's "rebooted since arming"
     /// fallback (a no-op when the host wired the boot vector).
     pub fn new(inner: Arc<ComponentBackend<D>>) -> Self {
         let capabilities = derive_capabilities(&inner);
         if let Some(coord) = inner.node_coordinator() {
             let provider = inner.bank_provider().clone();
             coord.register_banks_probe(&inner.entity_info().id, Arc::new(move || provider.banks()));
+            coord.register_member(&inner.entity_info().id, inner.arming_member());
             coord.register_rebooted_fallback(inner.nv_rebooted_probe());
         }
         Self {

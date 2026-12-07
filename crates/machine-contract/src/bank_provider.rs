@@ -388,6 +388,12 @@ pub trait BankProvider: Send + Sync {
     /// loader exec). Returns the reset needed to bring it up.
     fn activate(&self, bank: Bank) -> Result<ResetKind, BankError>;
 
+    /// The node arming sealed the boot vector after this provider's
+    /// `activate` of `bank` only staged its row there: settle what the seal
+    /// makes final (a provider removes the staging record it kept for the
+    /// arming). Default no-op (a provider that seals nothing).
+    fn settle_armed(&self, _bank: Bank) {}
+
     /// Commit the active (trial) bank to live: set committed, reset the
     /// trial-boot count, raise the anti-rollback floor.
     fn commit(&self) -> Result<(), BankError>;

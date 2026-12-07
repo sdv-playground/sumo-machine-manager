@@ -1214,7 +1214,7 @@ mod tests {
         }
         let mut m = SystemBankManager::load(Box::new(InMemorySelectorStore::new())).unwrap();
         m.stage("vm1", Bank::A, Default::default());
-        assert!(m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         m.commit().unwrap();
         deps.boot_selector = Some(Arc::new(std::sync::RwLock::new(m)));
         deps
@@ -1274,10 +1274,13 @@ mod tests {
         let store = InMemorySelectorStore::new();
         let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
         m.stage("os", Bank::A, Default::default());
-        assert!(m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         m.commit().unwrap();
         m.stage("vm1", Bank::B, Default::default());
-        assert!(m.seal(Some("boot-a")).unwrap());
+        assert_eq!(
+            m.seal(Some("boot-a")).unwrap(),
+            machine_mgr::SealOutcome::Written
+        );
         (deps, store)
     }
 

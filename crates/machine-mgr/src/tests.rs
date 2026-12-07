@@ -1308,7 +1308,10 @@ fn seal_with_the_signer_unavailable_is_err_writes_nothing_and_a_retry_seals() {
     );
 
     signer.set(SignerMode::Ok);
-    assert!(m.seal(Some("boot-c")).unwrap());
+    assert_eq!(
+        m.seal(Some("boot-c")).unwrap(),
+        crate::system_bank_state::SealOutcome::Written
+    );
     assert_eq!(m.generation(), generation + 1);
     assert_eq!(m.active_bank("vm2"), Some(Bank::A));
 }
@@ -1478,7 +1481,10 @@ fn a_vector_an_older_build_rolled_back_at_the_trial_boot_limit_loads() {
     assert_eq!(m.transaction().unwrap().trial_boots, 1);
 
     m.stage("vm1", Bank::B, BTreeMap::new());
-    assert!(m.seal(Some("boot-d")).unwrap());
+    assert_eq!(
+        m.seal(Some("boot-d")).unwrap(),
+        crate::system_bank_state::SealOutcome::Written
+    );
     assert!(m.is_trial());
     m.commit().unwrap();
     assert!(!m.is_trial());

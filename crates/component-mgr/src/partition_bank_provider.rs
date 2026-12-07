@@ -268,6 +268,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
         // byte-copy, no RAM read.
         self.inner.activate(bank)
     }
+    fn settle_armed(&self, bank: Bank) {
+        self.inner.settle_armed(bank)
+    }
     fn commit(&self) -> Result<(), BankError> {
         // No routing here, ever: commit confirms the bank that ALREADY booted —
         // it moves nothing, so there is nothing to point a record at.
@@ -1203,7 +1206,7 @@ mod tests {
         {
             let mut g = shared.write().unwrap();
             g.stage("os", bank, Default::default());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         }
         shared
     }
@@ -1215,7 +1218,8 @@ mod tests {
             let mut g = shared.write().unwrap();
             g.commit().unwrap(); // floor := the booted selection
             g.stage("os", armed, Default::default());
-            assert!(g.seal(None).unwrap()); // PRIMARY := the trial bank
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
+            // PRIMARY := the trial bank
         }
         shared
     }

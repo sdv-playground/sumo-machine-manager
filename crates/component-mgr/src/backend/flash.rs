@@ -559,12 +559,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
 
         // Node-level update-transaction gate (see `machine_mgr::node_update`):
-        // refuse a new flash while any component is pending a node reset, or
-        // while a component is in trial and the node has rebooted since arming
-        // (the trial awaits its verdict). Before that reboot an in-trial
-        // component is an armed sibling of the same campaign step, so this one
-        // joins: one step, one reboot, one verdict. On admit, this component
-        // joins the staging set. No-op until `vm-sovd` injects the coordinator.
+        // refuse a new flash while any component is pending a node reset, in
+        // trial, or being armed — an armed node is closed: its arming armed
+        // every prepared member, so every member of a campaign step opens its
+        // session before the first execute. On admit, this component joins the
+        // staging set. No-op until `vm-sovd` injects the coordinator.
         if let Some(coord) = &self.node_coordinator {
             coord
                 .gate_new_session(&self.entity_info.id)
