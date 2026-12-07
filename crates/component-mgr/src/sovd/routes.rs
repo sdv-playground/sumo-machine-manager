@@ -16,7 +16,9 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, MethodRouter};
 use axum::{Extension, Json, Router};
 use machine_mgr::node_update::NodeCoordinator;
-use machine_mgr::system_bank_state::{Outcome, Reason, Resolution, SharedSystemBankState};
+use machine_mgr::system_bank_state::{
+    Outcome, Reason, Resolution, SelectorError, SharedSystemBankState,
+};
 use machine_mgr::{BankContents, Component, FlashId, FlashState, Machine, MachineError};
 use nv_store::types::Bank;
 use sovd_api::state::WaitingVerdict;
@@ -945,14 +947,13 @@ pub(crate) async fn run_verdict(
                 return out;
             }
             g.hold_commit();
-            held = Some(sb);
+            held = Some(HeldVectorCommit(Some(sb)));
         }
     }
 
     for comp in candidates {
-        if let Some(sb) = held.filter(|_| comp.staged_in_place()) {
-            held = None;
-            if !release_vector_commit(sb, &mut out) {
+        if let Some(h) = held.take_if(|_| comp.staged_in_place()) {
+            if !release_vector_commit(h, &mut out) {
                 return out;
             }
         }
@@ -974,17 +975,58 @@ pub(crate) async fn run_verdict(
             }
         }
     }
-    if let Some(sb) = held {
-        release_vector_commit(sb, &mut out);
+    if let Some(h) = held {
+        release_vector_commit(h, &mut out);
     }
     out
+}
+
+/// The vector's commit [`run_verdict`] holds while its banked members settle
+/// (`SystemBankManager::hold_commit`). Released explicitly on every path the
+/// verdict runs to its end; dropped still held — the verdict's future dropped
+/// at an await (the client gone, a timeout, shutdown) — it releases the window
+/// itself: members settled before the drop have their NV committed, so the
+/// owed vector commit must still run, and the window must never outlive the
+/// verdict, or every later `commit` would write nothing.
+struct HeldVectorCommit<'a>(Option<&'a SharedSystemBankState>);
+
+impl HeldVectorCommit<'_> {
+    /// End the window: the one store commit, if a member asked for it.
+    fn release(mut self) -> Result<bool, SelectorError> {
+        match self.0.take() {
+            Some(sb) => sb.write().expect("selector poisoned").release_commit(),
+            None => Ok(false),
+        }
+    }
+}
+
+impl Drop for HeldVectorCommit<'_> {
+    fn drop(&mut self) {
+        let Some(sb) = self.0.take() else {
+            return;
+        };
+        tracing::warn!(
+            "node commit ended before its members settled — the boot vector's held commit was released"
+        );
+        // Never panic in a drop: a poisoned lock still gets its window closed.
+        let mut g = sb
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = g.release_commit() {
+            tracing::error!(
+                error = %e,
+                "boot vector: held commit failed at release — the members' NV is committed, the boot \
+                 vector is still in trial; retry the commit to complete it"
+            );
+        }
+    }
 }
 
 /// Release the vector's commit [`run_verdict`] held: the one store commit for
 /// the banked members settled in the window, if any asked for it. A failure
 /// is pushed to `out` (not busy); `false` then.
-fn release_vector_commit(sb: &SharedSystemBankState, out: &mut VerdictOutcome) -> bool {
-    match sb.write().expect("selector poisoned").release_commit() {
+fn release_vector_commit(held: HeldVectorCommit<'_>, out: &mut VerdictOutcome) -> bool {
+    match held.release() {
         Ok(_) => true,
         Err(e) => {
             out.all_errors_busy = false;
@@ -1680,6 +1722,120 @@ mod tests {
         assert!(out.skipped.contains(&"vm2".to_string()));
         assert!(out.skipped.contains(&"hsm".to_string()));
         assert!(out.skipped.contains(&"misc".to_string()));
+    }
+
+    /// A member on the boot vector `selector` whose commit asks the vector to
+    /// commit — or, `pending`, never completes.
+    struct VectorMember {
+        stub: VerdictStub,
+        selector: SharedSystemBankState,
+        pending: bool,
+    }
+
+    #[async_trait]
+    impl Component for VectorMember {
+        fn id(&self) -> &str {
+            self.stub.id
+        }
+        fn capabilities(&self) -> &Capabilities {
+            &self.stub.capabilities
+        }
+        async fn activation_state(&self) -> MachineResult<Option<ActivationState>> {
+            Ok(self.stub.state.clone())
+        }
+        async fn preflight_commit(&self) -> MachineResult<()> {
+            Ok(())
+        }
+        async fn commit_install(&self, _id: &FlashId) -> MachineResult<()> {
+            if self.pending {
+                std::future::pending::<()>().await;
+            }
+            self.selector
+                .write()
+                .unwrap()
+                .commit()
+                .map_err(|e| MachineError::Internal(e.to_string()))
+        }
+    }
+
+    /// A vector in trial over its store, and two members on it; `pending`
+    /// names the member whose commit never completes.
+    fn vector_members(
+        pending: &str,
+    ) -> (
+        machine_mgr::InMemorySelectorStore,
+        SharedSystemBankState,
+        Vec<Arc<dyn Component>>,
+    ) {
+        use machine_mgr::system_bank_state::SystemBankManager;
+        let store = machine_mgr::InMemorySelectorStore::new();
+        let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        m.stage("vm2", Bank::A, BTreeMap::new());
+        m.seal(None).unwrap();
+        m.commit().unwrap();
+        m.stage("vm1", Bank::B, BTreeMap::new());
+        m.stage("vm2", Bank::B, BTreeMap::new());
+        m.seal(None).unwrap();
+        let selector: SharedSystemBankState = Arc::new(std::sync::RwLock::new(m));
+        let comps = ["vm1", "vm2"]
+            .into_iter()
+            .map(|id| {
+                Arc::new(VectorMember {
+                    stub: VerdictStub::new(id, true, Some(FlashState::Activated)),
+                    selector: selector.clone(),
+                    pending: id == pending,
+                }) as Arc<dyn Component>
+            })
+            .collect();
+        (store, selector, comps)
+    }
+
+    /// Drop a node commit while it waits on `pending`'s commit; the store
+    /// writes the drop caused.
+    async fn drop_node_commit_at(
+        pending: &str,
+    ) -> (
+        machine_mgr::InMemorySelectorStore,
+        SharedSystemBankState,
+        usize,
+    ) {
+        let (store, selector, comps) = vector_members(pending);
+        let before = store.write_count();
+        let state = no_state();
+        let mut verdict = Box::pin(run_verdict(
+            &comps,
+            Verdict::Commit,
+            Tree::V1,
+            &state,
+            Some(&selector),
+        ));
+        assert!(futures::poll!(verdict.as_mut()).is_pending());
+        assert_eq!(store.write_count(), before, "held while it waits");
+        drop(verdict);
+        let written = store.write_count() - before;
+        (store, selector, written)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_node_commit_releases_the_vector_commit_a_member_asked_for() {
+        let (store, selector, written) = drop_node_commit_at("vm2").await;
+        assert_eq!(written, 1, "vm1 asked for the commit: it runs at the drop");
+        assert!(!selector.read().unwrap().is_trial());
+        let before = store.write_count();
+        selector.write().unwrap().commit().unwrap();
+        assert_eq!(store.write_count(), before + 1, "the window is closed");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_node_commit_before_any_member_asked_writes_nothing_and_closes_the_window() {
+        let (store, selector, written) = drop_node_commit_at("vm1").await;
+        assert_eq!(written, 0, "no member asked for the commit");
+        assert!(selector.read().unwrap().is_trial());
+        let before = store.write_count();
+        selector.write().unwrap().commit().unwrap();
+        assert_eq!(store.write_count(), before + 1, "the window is closed");
+        assert!(!selector.read().unwrap().is_trial());
     }
 
     #[tokio::test]
