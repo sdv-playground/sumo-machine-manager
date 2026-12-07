@@ -157,7 +157,6 @@ fn partition_provider(tmp: &Path, parts: &[PartFixture]) -> ProviderHandles {
             file: p.name.to_string(),
             partition_a: p.dev_a.to_string_lossy().into_owned(),
             partition_b: p.dev_b.to_string_lossy().into_owned(),
-            record: None,
         })
         .collect();
 

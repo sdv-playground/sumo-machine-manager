@@ -2,11 +2,10 @@
 //! manager implements.
 //!
 //! A per-board machine manager (the host machine manager's RT provider, a
-//! vendor's slave-ECU bank activator) has to satisfy four synchronous seams to
+//! vendor's slave-ECU bank activator) has to satisfy three synchronous seams to
 //! plug into the OTA engine: [`BankProvider`] (the whole A/B story for one
-//! kind), [`BankActivator`] (make a staged bank the live image),
-//! [`Deactivator`] (take a component's runtime down) and [`ImageRecord`] (the
-//! platform's own image table, ordered against seal/activate). Nothing in that
+//! kind), [`BankActivator`] (make a staged bank the live image) and
+//! [`Deactivator`] (take a component's runtime down). Nothing in that
 //! set is async and nothing in it speaks HTTP, so nothing in it needs SOVDd, a
 //! tokio runtime, or a tracing subscriber — this crate carries `nv-store` (for
 //! `Bank` / `BankSet`) and `serde` and stops there. An implementer takes one
@@ -61,7 +60,6 @@ pub mod bank_provider;
 pub mod deactivator;
 pub mod floor_sink;
 pub mod host_reboot;
-pub mod image_record;
 pub mod reset_kind;
 pub mod wall_clock_floor;
 
@@ -73,6 +71,5 @@ pub use bank_provider::{
 pub use deactivator::{DeactivateError, DeactivateOutcome, Deactivator};
 pub use floor_sink::{FloorSink, NoopFloorSink};
 pub use host_reboot::HostReboot;
-pub use image_record::ImageRecord;
 pub use reset_kind::ResetKind;
 pub use wall_clock_floor::{DisciplineOutcome, NoopWallClockFloor, WallClockFloor};

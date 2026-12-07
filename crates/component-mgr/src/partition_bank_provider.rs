@@ -60,7 +60,7 @@ use machine_mgr::bank_provider::{
     BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFirmware, RequiredPart,
     StagingRecord,
 };
-use machine_mgr::{ImageRecord, ResetKind};
+use machine_mgr::ResetKind;
 
 use crate::bank_provider::{firmware_to_ivd_identity, IvdBankProvider};
 
@@ -68,7 +68,7 @@ use crate::bank_provider::{firmware_to_ivd_identity, IvdBankProvider};
 /// component-id's last segment, e.g. `application.img`) and the A/B eMMC device
 /// paths it is written to. The map is deployment config, not code — the consumer
 /// (host/rt/bootloader) fills it at construction.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PartitionPart {
     /// Payload name as it arrives on the wire (`payload_target_name_for_id`).
     pub file: String,
@@ -76,33 +76,9 @@ pub struct PartitionPart {
     pub partition_a: String,
     /// Device path for bank B (e.g. `/dev/emmc0.lnxdata.bank1-application`).
     pub partition_b: String,
-    /// The platform's own record of this part's image (a hardware boot manager's
-    /// image table), when the deployment has one. `None` — the default — is
-    /// today's behaviour exactly: nothing recorded, nothing routed.
-    pub record: Option<Arc<dyn ImageRecord>>,
-}
-
-// Hand-written because `ImageRecord` is `Send + Sync` only (a record is a
-// platform handle, not a value); the part renders it as present/absent.
-impl std::fmt::Debug for PartitionPart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PartitionPart")
-            .field("file", &self.file)
-            .field("partition_a", &self.partition_a)
-            .field("partition_b", &self.partition_b)
-            .field("record", &self.record.is_some())
-            .finish()
-    }
 }
 
 impl PartitionPart {
-    /// Attach the platform's image record to this part — see [`ImageRecord`] for
-    /// the ordering the provider then guarantees.
-    pub fn with_record(mut self, r: Arc<dyn ImageRecord>) -> Self {
-        self.record = Some(r);
-        self
-    }
-
     /// The device path for `bank`.
     fn device(&self, bank: Bank) -> &str {
         match bank {
@@ -199,18 +175,6 @@ impl<D: BlockDevice + Send + 'static> PartitionBankProvider<D> {
             .ok_or_else(|| BankError::Failed("no images_dir configured".into()))
     }
 
-    /// Point every attached [`ImageRecord`] at `bank`. Called by `activate` and
-    /// `rollback` BEFORE the boot selector moves — never by `commit`. Parts with
-    /// no record (the default) make this a no-op.
-    fn route_records(&self, bank: Bank) -> Result<(), BankError> {
-        for part in &self.parts {
-            if let Some(r) = &part.record {
-                r.route(bank)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Hash the first `size` bytes of a device path, streamed (never slurps the
     /// whole image). `None` when the device holds fewer than `size` bytes.
     fn hash_device(path: &str, size: u64) -> Result<Option<[u8; 32]>, BankError> {
@@ -254,15 +218,6 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
         self.inner.read_installed(bank)
     }
     fn activate(&self, bank: Bank) -> Result<ResetKind, BankError> {
-        // The routing is not undone when the seal fails, so the boot vector
-        // proves first that its seal can run: a vector that cannot seal fails
-        // the activation with no record routed.
-        self.inner.check_activate(bank)?;
-        // Route next: every attached record points at `bank` BEFORE the inner
-        // switches the boot selector to it, so the platform is never asked to
-        // boot a bank it has not been pointed at. A route error returns here,
-        // with the selector still on the old bank.
-        self.route_records(bank)?;
         // inner has NO activator → activate() is the boot-selector stage+seal
         // only (the bytes are already on the partition from the sink). No
         // byte-copy, no RAM read.
@@ -272,17 +227,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
         self.inner.settle_armed(bank)
     }
     fn commit(&self) -> Result<(), BankError> {
-        // No routing here, ever: commit confirms the bank that ALREADY booted —
-        // it moves nothing, so there is nothing to point a record at.
         self.inner.commit()
     }
     fn rollback(&self) -> Result<(), BankError> {
-        // Same ordering as `activate`, with the target read rather than handed
-        // in: `rollback_target` is the bank NV will land on (the sibling of NV
-        // `active_bank`, from the boot state `ota::rollback` itself swaps), so
-        // the records are pointed at it BEFORE the flip.
-        let target = self.inner.rollback_target()?;
-        self.route_records(target)?;
         self.inner.rollback()
     }
     fn can_persist_disabled_record(&self) -> Result<(), BankError> {
@@ -318,7 +265,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
     }
     // An update staged in place is a signed pair beside the live one in the
     // active bank's metadata dir, over the live pair's file list: no partition
-    // is read or written, so no record is routed or told of a seal.
+    // is read or written.
     fn supports_in_place(&self) -> bool {
         self.inner.supports_in_place()
     }
@@ -474,12 +421,6 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
                 )));
             }
             tracing::info!(part = %name, device = %device, size, "partition bank: hashed partition for IVD");
-            // The record learns the image BEFORE the bank is signed: a refusal
-            // aborts here, with no IvdFile pushed for the parts after this one
-            // and nothing signed below.
-            if let Some(r) = &part.record {
-                r.sealed(bank, size, &sha)?;
-            }
             files.push(hsm::ivd::IvdFile {
                 relative_path: name.clone(),
                 sha256: sha.to_vec(),
@@ -664,8 +605,8 @@ mod tests {
     }
 
     /// `build` with the boot authorities handed in: an NV store seeded by the
-    /// caller and (optionally) a shared boot selector, so the record tests can
-    /// watch the switch the records are ordered against.
+    /// caller and (optionally) a shared boot selector, so a test can watch the
+    /// switch.
     fn build_with(
         images_dir: PathBuf,
         parts: Vec<PartitionPart>,
@@ -720,7 +661,6 @@ mod tests {
             file: "application.img".into(),
             partition_a: dev_a.to_string_lossy().into(),
             partition_b: dev_b.to_string_lossy().into(),
-            record: None,
         }];
         let p = build(base.join("images"), parts, "write");
 
@@ -744,7 +684,6 @@ mod tests {
             file: "application.img".into(),
             partition_a: dev_a.to_string_lossy().into(),
             partition_b: base.join("bankB.img").to_string_lossy().into(),
-            record: None,
         }];
         let p = build(base.join("images"), parts, "seal");
 
@@ -805,7 +744,6 @@ mod tests {
             file: "application.img".into(),
             partition_a: base.join("a.img").to_string_lossy().into(),
             partition_b: base.join("b.img").to_string_lossy().into(),
-            record: None,
         }];
         let p = build(images.clone(), parts, "unmapped");
 
@@ -1078,7 +1016,6 @@ mod tests {
             file: "application.img".into(),
             partition_a: dev_a.to_string_lossy().into(),
             partition_b: base.join("bankB.img").to_string_lossy().into(),
-            record: None,
         }];
         let p = build(base.join("images"), parts, "truncated");
 
@@ -1093,89 +1030,14 @@ mod tests {
         }
     }
 
-    // --- ImageRecord: the ordering seam ---------------------------------------
+    // --- seal digests, activate, commit, rollback -----------------------------
 
-    /// One recorded call: the op, the bank it was given, and — for `sealed` —
-    /// the `(size, sha256)` that came with it.
-    type RecCall = (&'static str, Bank, Option<(u64, [u8; 32])>);
-
-    /// A recording [`ImageRecord`]. Beyond the call log it captures, INSIDE
-    /// `route`, what the boot authorities said at that moment — the ordering
-    /// guarantee ("routed before the switch") is only observable from in there.
-    #[derive(Default)]
-    struct Rec {
-        calls: Mutex<Vec<RecCall>>,
-        fail_sealed: bool,
-        fail_route: bool,
-        /// Authorities to read at `route` time; `None` in tests that only count.
-        witness: Option<(SharedSystemBankState, Arc<Mutex<NvStore<MemBlockDevice>>>)>,
-        /// `(selector PRIMARY, NV active_bank)` as of each `route` call.
-        seen_at_route: Mutex<Vec<(Option<Bank>, Bank)>>,
-    }
-
-    impl Rec {
-        fn watching(
-            selector: &SharedSystemBankState,
-            nv: &Arc<Mutex<NvStore<MemBlockDevice>>>,
-        ) -> Self {
-            Self {
-                witness: Some((selector.clone(), nv.clone())),
-                ..Self::default()
-            }
-        }
-
-        /// The ops recorded so far, in order.
-        fn ops(&self) -> Vec<&'static str> {
-            self.calls.lock().unwrap().iter().map(|c| c.0).collect()
-        }
-
-        /// The banks `route` was called with, in order.
-        fn routes(&self) -> Vec<Bank> {
-            self.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|c| c.0 == "route")
-                .map(|c| c.1)
-                .collect()
-        }
-    }
-
-    impl ImageRecord for Rec {
-        fn sealed(&self, bank: Bank, size: u64, sha256: &[u8; 32]) -> Result<(), BankError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(("sealed", bank, Some((size, *sha256))));
-            if self.fail_sealed {
-                return Err(BankError::Failed("record refuses this image".into()));
-            }
-            Ok(())
-        }
-
-        fn route(&self, bank: Bank) -> Result<(), BankError> {
-            if let Some((sel, nv)) = &self.witness {
-                let selected = sel.read().unwrap().active_bank("os");
-                self.seen_at_route
-                    .lock()
-                    .unwrap()
-                    .push((selected, nv_os(nv).active_bank));
-            }
-            self.calls.lock().unwrap().push(("route", bank, None));
-            if self.fail_route {
-                return Err(BankError::Failed("record refuses this route".into()));
-            }
-            Ok(())
-        }
-    }
-
-    /// A mapped part with no record attached; tests add one with `with_record`.
+    /// A mapped part.
     fn part(file: &str, a: &std::path::Path, b: &std::path::Path) -> PartitionPart {
         PartitionPart {
             file: file.into(),
             partition_a: a.to_string_lossy().into(),
             partition_b: b.to_string_lossy().into(),
-            record: None,
         }
     }
 
@@ -1230,19 +1092,18 @@ mod tests {
     }
 
     #[test]
-    fn sealed_called_once_per_part_with_the_delivered_values() {
+    fn seal_attests_each_delivered_part_with_the_delivered_values() {
         let base = tmp("rec-sealed");
         let appl = base.join("bankA-appl.img");
         let ifs = base.join("bankA-ifs.img");
         std::fs::write(&appl, b"the real host application image bytes").unwrap();
         std::fs::write(&ifs, vec![0x5Au8; 3000]).unwrap();
-        let rec = Arc::new(Rec::default());
         let parts = vec![
-            part("application.img", &appl, &base.join("bankB-appl.img")).with_record(rec.clone()),
-            part("ifs", &ifs, &base.join("bankB-ifs.img")).with_record(rec.clone()),
-            // Mapped but NOT delivered by this install → never hashed, so never
-            // recorded either (and its device need not even exist).
-            part("rootfs", &base.join("absent-a"), &base.join("absent-b")).with_record(rec.clone()),
+            part("application.img", &appl, &base.join("bankB-appl.img")),
+            part("ifs", &ifs, &base.join("bankB-ifs.img")),
+            // Mapped but NOT delivered by this install → never hashed (and its
+            // device need not even exist).
+            part("rootfs", &base.join("absent-a"), &base.join("absent-b")),
         ];
         let p = build(base.join("images"), parts, "rec-sealed");
 
@@ -1257,83 +1118,31 @@ mod tests {
         )
         .unwrap();
 
-        let calls = rec.calls.lock().unwrap().clone();
-        assert_eq!(
-            calls.len(),
-            2,
-            "one `sealed` per DELIVERED part (the undelivered one stays untouched): {calls:?}"
-        );
         // The values are the delivered ones, which the seal confirmed against
         // an independent read+hash of the partition.
+        let files: Vec<(String, [u8; 32])> = p
+            .read_installed(Bank::A)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| (f.name, f.sha256))
+            .collect();
         assert_eq!(
-            calls[0],
-            (
-                "sealed",
-                Bank::A,
-                Some(sha_of(&std::fs::read(&appl).unwrap()))
-            )
+            files,
+            vec![
+                (
+                    "application.img".to_string(),
+                    sha_of(&std::fs::read(&appl).unwrap()).1
+                ),
+                ("ifs".to_string(), sha_of(&std::fs::read(&ifs).unwrap()).1),
+            ],
+            "one IVD entry per DELIVERED part (the undelivered one stays untouched)"
         );
-        assert_eq!(
-            calls[1],
-            (
-                "sealed",
-                Bank::A,
-                Some(sha_of(&std::fs::read(&ifs).unwrap()))
-            )
-        );
-    }
-
-    #[test]
-    fn sealed_error_aborts_seal_before_signing() {
-        let base = tmp("rec-sealed-err");
-        let appl = base.join("bankA-appl.img");
-        let ifs = base.join("bankA-ifs.img");
-        std::fs::write(&appl, b"application image bytes").unwrap();
-        std::fs::write(&ifs, b"ifs image bytes").unwrap();
-        let rec = Arc::new(Rec {
-            fail_sealed: true,
-            ..Rec::default()
-        });
-        let parts = vec![
-            part("application.img", &appl, &base.join("bankB-appl.img")).with_record(rec.clone()),
-            part("ifs", &ifs, &base.join("bankB-ifs.img")).with_record(rec.clone()),
-        ];
-        let p = build(base.join("images"), parts, "rec-sealed-err");
-
-        assert!(matches!(
-            p.seal(
-                Bank::A,
-                FirmwareIdentity::default(),
-                1,
-                &[
-                    delivered_as_on("application.img", &appl),
-                    delivered_as_on("ifs", &ifs),
-                ],
-            ),
-            Err(BankError::Failed(_))
-        ));
-
-        // Aborted AT the refusing part: the next part was never hashed…
-        assert_eq!(rec.ops(), ["sealed"], "seal stopped at the refusing part");
-        // …and nothing was signed — the success test's observables, inverted.
-        let md = p.metadata_dir(Bank::A).unwrap();
-        assert!(
-            !md.join(hsm::ivd::IVD_MANIFEST_FILE).exists(),
-            "no manifest written"
-        );
-        assert!(
-            !md.join(hsm::ivd::IVD_SIGNATURE_FILE).exists(),
-            "no signature written"
-        );
-        assert!(matches!(
-            p.read_installed(Bank::A),
-            Err(BankError::NotInstalled)
-        ));
     }
 
     /// A part shorter than its partition (a bootloader image on a larger
-    /// partition) is attested over its own length: the IVD and the record carry
-    /// the delivered `(size, sha256)`, whatever lies beyond it on the device.
+    /// partition) is attested over its own length: the IVD carries the
+    /// delivered `(size, sha256)`, whatever lies beyond it on the device.
     #[test]
     fn shorter_part_seals_with_the_delivered_size_and_digest() {
         let base = tmp("short-part");
@@ -1342,9 +1151,7 @@ mod tests {
         let mut on_device = image.clone();
         on_device.extend(vec![0xEEu8; 5192]); // stale bytes beyond the image
         std::fs::write(&dev_a, &on_device).unwrap();
-        let rec = Arc::new(Rec::default());
-        let parts =
-            vec![part("boot.img", &dev_a, &base.join("bankB-boot.img")).with_record(rec.clone())];
+        let parts = vec![part("boot.img", &dev_a, &base.join("bankB-boot.img"))];
         let p = build(base.join("images"), parts, "short-part");
 
         p.seal(
@@ -1355,11 +1162,6 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            rec.calls.lock().unwrap().clone(),
-            vec![("sealed", Bank::A, Some(sha_of(&image)))],
-            "the record learns the delivered image, not the whole partition"
-        );
         let files = p.read_installed(Bank::A).unwrap().files;
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "boot.img");
@@ -1401,16 +1203,17 @@ mod tests {
     }
 
     /// The seal verifies, it does not discover: when the first `size` bytes on
-    /// the device are not the delivered image, nothing is recorded or signed.
+    /// the device are not the delivered image, nothing is signed.
     #[test]
     fn seal_refuses_a_part_whose_device_differs_from_the_delivered_digest() {
         let base = tmp("seal-mismatch");
         let dev_a = base.join("bankA-appl.img");
         std::fs::write(&dev_a, vec![0x01u8; 4096]).unwrap();
-        let rec = Arc::new(Rec::default());
-        let parts = vec![
-            part("application.img", &dev_a, &base.join("bankB-appl.img")).with_record(rec.clone()),
-        ];
+        let parts = vec![part(
+            "application.img",
+            &dev_a,
+            &base.join("bankB-appl.img"),
+        )];
         let p = build(base.join("images"), parts, "seal-mismatch");
 
         match p.seal(
@@ -1422,7 +1225,6 @@ mod tests {
             Err(BankError::Failed(msg)) => assert!(msg.contains("hash"), "{msg}"),
             other => panic!("a digest mismatch must fail the seal, got {other:?}"),
         }
-        assert!(rec.ops().is_empty(), "nothing recorded");
         assert!(matches!(
             p.read_installed(Bank::A),
             Err(BankError::NotInstalled)
@@ -1459,73 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn activate_routes_before_the_switch() {
-        let base = tmp("rec-activate");
-        let nv = nv();
-        let selector = selector_on(Bank::A);
-        let rec = Arc::new(Rec::watching(&selector, &nv));
-        let parts = vec![
-            part("application.img", &base.join("a.img"), &base.join("b.img"))
-                .with_record(rec.clone()),
-        ];
-        let p = build_with(
-            base.join("images"),
-            parts,
-            "rec-activate",
-            nv,
-            Some(selector),
-        );
-        assert_eq!(
-            p.selected_bank(),
-            Some(Bank::A),
-            "selector starts on the old bank"
-        );
-
-        p.activate(Bank::B).unwrap();
-
-        assert_eq!(rec.routes(), [Bank::B], "routed at the activated bank");
-        assert_eq!(
-            rec.seen_at_route.lock().unwrap().clone(),
-            vec![(Some(Bank::A), Bank::A)],
-            "the record was routed while the boot authority still said A"
-        );
-        assert_eq!(
-            p.selected_bank(),
-            Some(Bank::B),
-            "…and only then did the switch happen"
-        );
-    }
-
-    #[test]
-    fn route_error_leaves_selector_untouched() {
-        let base = tmp("rec-route-err");
-        let selector = selector_on(Bank::A);
-        let rec = Arc::new(Rec {
-            fail_route: true,
-            ..Rec::default()
-        });
-        let parts = vec![
-            part("application.img", &base.join("a.img"), &base.join("b.img"))
-                .with_record(rec.clone()),
-        ];
-        let p = build_with(
-            base.join("images"),
-            parts,
-            "rec-route-err",
-            nv(),
-            Some(selector),
-        );
-
-        assert!(matches!(p.activate(Bank::B), Err(BankError::Failed(_))));
-        assert_eq!(
-            p.selected_bank(),
-            Some(Bank::A),
-            "a refused route aborts with the selector still on the old bank"
-        );
-    }
-
-    #[test]
-    fn activate_with_the_signer_unavailable_routes_nothing_and_writes_nothing() {
+    fn activate_with_the_signer_unavailable_writes_nothing() {
         use machine_mgr::system_bank_state::{FileSelectorStore, SignerMode, SwitchableSigner};
         let base = tmp("rec-activate-signer");
         let vector = base.join("vector");
@@ -1540,11 +1276,11 @@ mod tests {
         m.commit().unwrap();
         let selector: SharedSystemBankState = Arc::new(RwLock::new(m));
         let nv = nv_armed(Bank::B);
-        let rec = Arc::new(Rec::default());
-        let parts = vec![
-            part("application.img", &base.join("a.img"), &base.join("b.img"))
-                .with_record(rec.clone()),
-        ];
+        let parts = vec![part(
+            "application.img",
+            &base.join("a.img"),
+            &base.join("b.img"),
+        )];
         let p = build_with(
             base.join("images"),
             parts,
@@ -1557,14 +1293,12 @@ mod tests {
         signer.set(SignerMode::Unavailable);
         let err = p.activate(Bank::B).expect_err("the vector cannot seal");
         assert!(err.to_string().contains("nothing activated"), "{err}");
-        assert!(rec.routes().is_empty(), "no record routed");
         assert_eq!(snapshot(&vector), files, "every boot-vector file unchanged");
         assert_eq!(nv_os(&nv), before, "NV untouched");
         assert_eq!(p.selected_bank(), Some(Bank::A));
 
         signer.set(SignerMode::Ok);
         p.activate(Bank::B).expect("activate");
-        assert_eq!(rec.routes(), [Bank::B]);
         assert_eq!(p.selected_bank(), Some(Bank::B));
     }
 
@@ -1583,16 +1317,14 @@ mod tests {
     }
 
     #[test]
-    fn commit_never_routes() {
+    fn commit_confirms_the_armed_bank() {
         let base = tmp("rec-commit");
         let dev_a = base.join("bankA.img");
         std::fs::write(&dev_a, b"host application image").unwrap();
         // Armed on A: the trial `commit` then has real work to do.
         let nv = nv_armed(Bank::A);
         let selector = selector_on(Bank::A);
-        let rec = Arc::new(Rec::default());
-        let parts =
-            vec![part("application.img", &dev_a, &base.join("bankB.img")).with_record(rec.clone())];
+        let parts = vec![part("application.img", &dev_a, &base.join("bankB.img"))];
         let p = build_with(
             base.join("images"),
             parts,
@@ -1609,35 +1341,23 @@ mod tests {
         )
         .unwrap();
         p.activate(Bank::A).unwrap();
-        let routes_before = rec.routes().len();
         p.commit().unwrap();
 
-        assert_eq!(routes_before, 1, "the one route came from activate");
-        assert_eq!(
-            rec.routes().len(),
-            routes_before,
-            "commit routed nothing — it confirms the booted bank, it moves nothing"
-        );
-        assert!(
-            nv_os(&nv).committed,
-            "…and it was a real commit, not a no-op"
-        );
+        assert!(nv_os(&nv).committed, "a real commit, not a no-op");
     }
 
     #[test]
-    fn rollback_routes_the_bank_nv_lands_on() {
+    fn rollback_lands_on_the_floor() {
         let base = tmp("rec-rollback");
         // Armed-not-booted (boot_count 0): NV says the trial bank B is next, the
-        // selector's PRIMARY is B over an A floor. NOTE `active_bank()` is B
-        // here — routing that (instead of the rollback target) is the bug this
-        // test exists to catch.
+        // selector's PRIMARY is B over an A floor.
         let nv = nv_armed(Bank::B);
         let selector = selector_armed(Bank::A, Bank::B);
-        let rec = Arc::new(Rec::watching(&selector, &nv));
-        let parts = vec![
-            part("application.img", &base.join("a.img"), &base.join("b.img"))
-                .with_record(rec.clone()),
-        ];
+        let parts = vec![part(
+            "application.img",
+            &base.join("a.img"),
+            &base.join("b.img"),
+        )];
         let p = build_with(
             base.join("images"),
             parts,
@@ -1649,75 +1369,21 @@ mod tests {
 
         p.rollback().unwrap();
 
-        // Routed at the bank NV actually landed on …
         assert_eq!(nv_os(&nv).active_bank, Bank::A, "rollback landed NV on A");
         assert_eq!(p.active_bank(), Bank::A, "…and the selector with it");
-        assert_eq!(rec.routes(), [p.active_bank()]);
-        // … and routed BEFORE either authority flipped (both still on B).
-        assert_eq!(
-            rec.seen_at_route.lock().unwrap().clone(),
-            vec![(Some(Bank::B), Bank::B)],
-            "the record was routed before ota/selector flipped to A"
-        );
     }
 
     #[test]
-    fn rollback_ignores_the_providers_cached_running_bank() {
-        let base = tmp("rec-rollback-stale");
-        // The provider is long-lived: it cached `running_bank` = A at boot, and
-        // the install that armed the trial on B ran later. Routing off that
-        // cache — or off its sibling — points at the wrong bank; only the NV
-        // boot state says where `ota::rollback` will actually land.
-        let nv = nv();
-        let rec = Arc::new(Rec::default());
-        let parts = vec![
-            part("application.img", &base.join("a.img"), &base.join("b.img"))
-                .with_record(rec.clone()),
-        ];
-        let p = build_with(
-            base.join("images"),
-            parts,
-            "rec-rollback-stale",
-            nv.clone(),
-            None, // no selector → active_bank() IS the cached running bank
-        );
-        assert_eq!(p.active_bank(), Bank::A, "cached at construction");
-        {
-            // The install lands: NV arms the trial on B (what `ota::install`
-            // writes), while the cache still names the booted bank A.
-            let mut g = nv.lock().unwrap();
-            let mut state = g.read_boot_state().unwrap();
-            state.banks[slots::OS.as_index()] = BankBootState {
-                active_bank: Bank::B,
-                committed: false,
-                boot_count: 0,
-            };
-            g.write_boot_state(&mut state).unwrap();
-        }
-
-        p.rollback().unwrap();
-
-        assert_eq!(nv_os(&nv).active_bank, Bank::A, "rollback landed NV on A");
-        assert_eq!(
-            rec.routes(),
-            [Bank::A],
-            "routed where NV landed — not the cached bank's sibling (B)"
-        );
-    }
-
-    #[test]
-    fn rollback_on_a_committed_set_routes_nothing() {
+    fn rollback_on_a_committed_set_is_refused() {
         let base = tmp("rec-rollback-committed");
         // Committed: there is no trial to discard, so `ota::rollback` refuses.
-        // The refusal must come BEFORE any record is touched — a rollback that
-        // does not happen must not leave a record pointed somewhere.
         let nv = nv(); // NvBootState default = committed on A
         let selector = selector_on(Bank::A);
-        let rec = Arc::new(Rec::default());
-        let parts = vec![
-            part("application.img", &base.join("a.img"), &base.join("b.img"))
-                .with_record(rec.clone()),
-        ];
+        let parts = vec![part(
+            "application.img",
+            &base.join("a.img"),
+            &base.join("b.img"),
+        )];
         let p = build_with(
             base.join("images"),
             parts,
@@ -1727,19 +1393,13 @@ mod tests {
         );
         assert!(nv_os(&nv).committed, "the set starts committed");
 
-        // The error is the one `ota::rollback` would have raised — identical
-        // with or without a record attached.
+        // The error is the one `ota::rollback` raises.
         match p.rollback() {
             Err(BankError::Failed(msg)) => {
                 assert_eq!(msg, crate::ota::OtaError::NotInTrial.to_string())
             }
             other => panic!("a committed set must refuse rollback, got {other:?}"),
         }
-        assert!(
-            rec.routes().is_empty(),
-            "a refused rollback routes nothing: {:?}",
-            rec.routes()
-        );
         assert_eq!(
             p.active_bank(),
             Bank::A,

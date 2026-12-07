@@ -154,8 +154,8 @@ extension points. The raw-partition `BankProvider` ships in-tree
 (`PartitionBankProvider`); a consumer only declares its parts in the platform
 profile.
 
-Since v0.1.3 the four **synchronous** seams — `BankProvider`, `BankActivator`,
-`Deactivator`, `ImageRecord` — plus `ResetKind` live in their own crate,
+Since v0.1.3 the three **synchronous** seams — `BankProvider`, `BankActivator`,
+`Deactivator` — plus `ResetKind` live in their own crate,
 **`machine-contract`** (`nv-store` + `serde` and nothing else), so an
 out-of-tree board manager can implement one without depending on SOVDd.
 `machine-mgr` depends on that crate and re-exports every name from it, flat and
@@ -180,9 +180,9 @@ The core update/diagnostics path:
 - **vm-boot** (`crates/boot`, bin+lib): the reference reader of the boot-stage contract.
   Reports the **boot vector** (PRIMARY/SECONDARY) per component when present; else runs
   the NV boot-state path (per-slot trial counting + auto-rollback).
-- **machine-contract** (lib): the out-of-tree implementer's surface — the four
-  synchronous bank seams (`BankProvider`, `BankActivator`, `Deactivator`,
-  `ImageRecord`) + `ResetKind`, over `nv-store` + `serde` and nothing else (a
+- **machine-contract** (lib): the out-of-tree implementer's surface — the three
+  synchronous bank seams (`BankProvider`, `BankActivator`, `Deactivator`) +
+  `ResetKind`, over `nv-store` + `serde` and nothing else (a
   `cargo tree` guard in `scripts/feature-matrix.sh` keeps it that way).
   Extracted in v0.1.3 ahead of the per-board split of the platform manager; see
   `docs/reusable-component-convention.md`.

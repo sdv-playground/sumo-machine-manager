@@ -16,8 +16,8 @@ tracing = "0.1"
 sovd-core = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.25" }
 nv-store = { path = "../nv-store" }
 # The synchronous bank traits + `ResetKind`. Re-exported wholesale below the
-# `bank_provider` / `bank_activator` / `deactivator` / `image_record` module
-# names, so this crate stays the single import surface for consumers.
+# `bank_provider` / `bank_activator` / `deactivator` module names, so this
+# crate stays the single import surface for consumers.
 machine-contract = { path = "../machine-contract" }
 # The node's per-boot nonce (`node_update::read_or_create_boot_id`).
 uuid = { version = "1", features = ["v4"] }

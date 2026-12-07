@@ -469,7 +469,6 @@ async fn partition_bank_keeps_a_record_the_seal_marks_it_and_activate_removes_it
                 file: name.to_string(),
                 partition_a: a.to_string_lossy().into_owned(),
                 partition_b: b.to_string_lossy().into_owned(),
-                record: None,
             })
             .collect(),
         Some(hsm),
@@ -541,7 +540,6 @@ fn partition_prune_target_leaves_the_devices_alone() {
             file: "ifs".into(),
             partition_a: dev_a.to_string_lossy().into_owned(),
             partition_b: dev_b.to_string_lossy().into_owned(),
-            record: None,
         }],
         Some(hsm),
         Some(crypto),

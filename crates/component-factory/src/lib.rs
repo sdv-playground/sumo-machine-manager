@@ -368,8 +368,7 @@ pub fn resolve_bank_set(spec: &ComponentSpec) -> Result<BankSet, String> {
 }
 
 /// The parts a `PartitionBankProvider` streams into, in profile order, for
-/// [`FactoryDeps::partition_parts`]. `record: None` — no platform image record
-/// wired yet (the seam lands with the BMFT work).
+/// [`FactoryDeps::partition_parts`].
 pub fn partition_parts(
     spec: &ComponentSpec,
 ) -> Vec<component_mgr::partition_bank_provider::PartitionPart> {
@@ -379,7 +378,6 @@ pub fn partition_parts(
             file: p.name.clone(),
             partition_a: p.a.clone(),
             partition_b: p.b.clone(),
-            record: None,
         })
         .collect()
 }
@@ -1487,10 +1485,6 @@ parts:
         assert_eq!(parts[2].file, "rootfs");
         assert_eq!(parts[2].partition_a, "/dev/emmc4.lnxdata.host-core");
         assert_eq!(parts[2].partition_b, "/dev/emmc5.lnxdata.host-core");
-        assert!(
-            parts.iter().all(|p| p.record.is_none()),
-            "no platform image record is wired yet"
-        );
     }
 
     /// A key this struct does not know must fail the parse, not be dropped: a

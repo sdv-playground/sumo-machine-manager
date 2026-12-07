@@ -698,14 +698,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// of NV `active_bank`, read from the SAME boot state `ota::rollback` reads
     /// and swaps — never `active_bank()` (the selector / the `running_bank` copy
     /// cached at construction), which after an activate-without-reboot names a
-    /// different bank. Exposed so a wrapping provider can act on the rollback
-    /// target BEFORE the rollback flips it (see
-    /// `PartitionBankProvider::rollback`); it fails exactly as the `rollback` it
-    /// precedes would — same error for a missing boot state and for a committed
-    /// set with no trial to discard — so acting on the target first never
-    /// changes what the caller sees. [`rollback`](BankProvider::rollback)
-    /// itself relies on it as the NV precondition, checked before anything is
-    /// written.
+    /// different bank. It fails exactly as the `rollback` it precedes would —
+    /// same error for a missing boot state and for a committed set with no
+    /// trial to discard. [`rollback`](BankProvider::rollback) relies on it as
+    /// the NV precondition, checked before anything is written.
     pub fn rollback_target(&self) -> Result<Bank, BankError> {
         let nv = self
             .nv
