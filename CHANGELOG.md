@@ -43,7 +43,10 @@ what a consumer has to touch when it moves its pin.
   lock_arming, set_arming, is_arming}`, `ArmingMember` and `MemberState` are new;
   `with_system_bank` also sets the vector. `BankProvider::settle_armed` is new, defaulted.
   **Host-facing:** `SelectorStore::discard_staged` is new, defaulted to a no-op — a store that
-  keeps staged state of its own beside the rows implements it to drop that state. A caller that
+  keeps staged state of its own beside the rows implements it to drop that state.
+  `BootRecord::discard_staged` is new, defaulted to a no-op, and `RecordSelectorStore` forwards
+  the store's hook to it — a host whose record keeps staged state of its own between a stage and
+  `activate` implements it to drop that state. A caller that
   used `seal`'s `bool` matches on `SealOutcome`. A host that builds its `NodeCoordinator` without
   `with_system_bank` adds `with_boot_vector` to get the node arming; without it each component
   arms alone, as before. A `BankProvider` that wraps another forwards `settle_armed`.

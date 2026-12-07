@@ -1942,4 +1942,57 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
+
+    /// A partial record that counts [`BootRecord::discard_staged`] calls.
+    #[derive(Clone)]
+    struct DiscardCountingRecord {
+        inner: InMemoryBootRecord,
+        discards: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl BootRecord for DiscardCountingRecord {
+        fn routes(&self, component_id: &str) -> bool {
+            self.inner.routes(component_id)
+        }
+        fn read(&self, copy: RecordCopy) -> Result<Option<BootVector>, SelectorError> {
+            self.inner.read(copy)
+        }
+        fn activate(&self, rows: &BTreeMap<String, ComponentEntry>) -> Result<u64, SelectorError> {
+            self.inner.activate(rows)
+        }
+        fn commit(&self) -> Result<(), SelectorError> {
+            self.inner.commit()
+        }
+        fn rollback(&self) -> Result<u64, SelectorError> {
+            self.inner.rollback()
+        }
+        fn discard_staged(&self) {
+            self.discards
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn discard_pending_over_a_record_store_tells_the_record() {
+        let dir = partial_dir("discard-pending");
+        let record = DiscardCountingRecord {
+            inner: InMemoryBootRecord::routing(["os"]),
+            discards: std::sync::Arc::default(),
+        };
+        let store = RecordSelectorStore::over(record.clone(), &dir, Box::new(TestSigner));
+        let mut m = SystemBankManager::load(Box::new(store)).unwrap();
+        stage_os_vm1(&mut m, Bank::A, Bank::A);
+        let before = record.inner.write_count();
+
+        m.hold_seal();
+        m.stage("os", Bank::B, BTreeMap::new());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Held);
+        m.discard_pending();
+        assert_eq!(record.discards.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(record.inner.write_count(), before, "nothing written");
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Nothing);
+        assert_eq!(m.active_bank("os"), Some(Bank::A));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
