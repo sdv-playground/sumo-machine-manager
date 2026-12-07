@@ -16,7 +16,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, MethodRouter};
 use axum::{Extension, Json, Router};
 use machine_mgr::node_update::NodeCoordinator;
-use machine_mgr::system_bank_state::{Outcome, Reason, Resolution};
+use machine_mgr::system_bank_state::{Outcome, Reason, Resolution, SharedSystemBankState};
 use machine_mgr::{BankContents, Component, FlashId, FlashState, Machine, MachineError};
 use nv_store::types::Bank;
 use sovd_api::state::WaitingVerdict;
@@ -830,17 +830,27 @@ pub(crate) struct VerdictOutcome {
 /// `AwaitingReboot` with its banks in trial. Staging armed it, and the first
 /// rollback on the shared boot vector reverts the whole vector, so leaving it
 /// out would leave it in trial on a reverted vector. The legacy tree keeps its
-/// set.
+/// set. A commit on `/v1` is refused (busy, nothing changed) while such a
+/// member exists: its restart has not been observed, so its content has not
+/// run, and the vector's commit would make it the floor all the same.
 ///
 /// Each candidate is settled through the update that waits for its verdict
 /// (see [`settle_waiting`]), else directly, one after the other in the
 /// registry's order — for a commit, components with an update staged in
 /// place after every other one.
+///
+/// With the node's boot vector (`system_bank`) a commit holds the vector's
+/// store commit while the banked candidates settle and releases it after
+/// them: one commit for the whole vector, whatever the number of members.
+/// The in-place candidates run after the release — their pins need the trial
+/// ended. A release that fails stops there, with the members' NV committed;
+/// a retry of the commit completes it.
 pub(crate) async fn run_verdict(
     components: &[Arc<dyn Component>],
     verdict: Verdict,
     tree: Tree,
     state: &AppState,
+    system_bank: Option<&SharedSystemBankState>,
 ) -> VerdictOutcome {
     let mut out = VerdictOutcome {
         acted: Vec::new(),
@@ -849,6 +859,7 @@ pub(crate) async fn run_verdict(
         all_errors_busy: true,
     };
     let mut candidates = Vec::new();
+    let mut refused = false;
     for comp in components {
         let st = match comp.activation_state().await {
             Ok(Some(st)) => st,
@@ -868,13 +879,23 @@ pub(crate) async fn run_verdict(
             continue;
         };
         let banked_trial = flash.dual_bank || flash.supports_trial_boot;
-        let staged = matches!(verdict, Verdict::Rollback)
-            && tree == Tree::V1
+        // A member of the node transaction staged and armed, its restart not
+        // observed.
+        let armed = tree == Tree::V1
             && st.state == FlashState::AwaitingReboot
             && comp.banks().is_some_and(|b| b.in_trial)
             && state
                 .get_backend(comp.id())
                 .is_ok_and(|b| b.verdict_scope() == sovd_core::VerdictScope::Node);
+        if armed && matches!(verdict, Verdict::Commit) {
+            refused = true;
+            out.errors.push(format!(
+                "{}: commit refused: armed, its restart has not been observed — restart it, or roll the node back",
+                comp.id()
+            ));
+            continue;
+        }
+        let staged = matches!(verdict, Verdict::Rollback) && armed;
         // A component whose banks report it out of trial is not a member: the
         // structural trial set when a boot vector is attached, NV-derived
         // otherwise (both through `in_trial`).
@@ -890,6 +911,9 @@ pub(crate) async fn run_verdict(
     }
 
     if let Verdict::Commit = verdict {
+        if refused {
+            return out;
+        }
         // Updates staged in place commit last: a component's in-place commit
         // may pin its boot-vector row, which it refuses while another
         // component's trial stands on the vector — the banked commits before
@@ -906,7 +930,32 @@ pub(crate) async fn run_verdict(
         }
     }
 
+    // The vector's commit, held while the banked candidates settle: proven
+    // possible first, as each member's own commit proves it before its NV
+    // commit, which cannot be undone.
+    let mut held = None;
+    if let (Verdict::Commit, Some(sb)) = (verdict, system_bank) {
+        if candidates.iter().any(|comp| !comp.staged_in_place()) {
+            let mut g = sb.write().expect("selector poisoned");
+            if let Err(e) = g.check_commit() {
+                out.all_errors_busy = false;
+                out.errors.push(format!(
+                    "boot vector: commit cannot run — nothing committed: {e}"
+                ));
+                return out;
+            }
+            g.hold_commit();
+            held = Some(sb);
+        }
+    }
+
     for comp in candidates {
+        if let Some(sb) = held.filter(|_| comp.staged_in_place()) {
+            held = None;
+            if !release_vector_commit(sb, &mut out) {
+                return out;
+            }
+        }
         // commit/rollback act on the active bank from NV; the per-component
         // session id is gone after the reboot, so the FlashId is advisory.
         let id = FlashId::new("");
@@ -925,7 +974,27 @@ pub(crate) async fn run_verdict(
             }
         }
     }
+    if let Some(sb) = held {
+        release_vector_commit(sb, &mut out);
+    }
     out
+}
+
+/// Release the vector's commit [`run_verdict`] held: the one store commit for
+/// the banked members settled in the window, if any asked for it. A failure
+/// is pushed to `out` (not busy); `false` then.
+fn release_vector_commit(sb: &SharedSystemBankState, out: &mut VerdictOutcome) -> bool {
+    match sb.write().expect("selector poisoned").release_commit() {
+        Ok(_) => true,
+        Err(e) => {
+            out.all_errors_busy = false;
+            out.errors.push(format!(
+                "boot vector: commit failed — the members' NV is committed, the boot vector is \
+                 still in trial; retry the commit to complete it: {e}"
+            ));
+            false
+        }
+    }
 }
 
 /// Hand `verdict` to the updates of `component_id` that wait for one
@@ -1031,9 +1100,18 @@ async fn handle_verdict(
     let nonce = req.and_then(|r| r.nonce);
     let execution_id = uuid::Uuid::new_v4().to_string();
 
-    // No node-level gate: each component's own `preflight_commit` (process-local
-    // facts) still runs for every candidate before any mutates (`run_verdict`).
-    let out = run_verdict(machine.components(), verdict, tree, &state).await;
+    // The node-level gate is the armed-member refusal; each component's own
+    // `preflight_commit` (process-local facts) then runs for every candidate
+    // before any mutates, and the boot vector is committed once
+    // (`run_verdict`).
+    let out = run_verdict(
+        machine.components(),
+        verdict,
+        tree,
+        &state,
+        machine.system_bank(),
+    )
+    .await;
     let acted = out.acted.len();
     let skipped = out.skipped.len();
     let errors = out.errors.len();
@@ -1591,7 +1669,7 @@ mod tests {
             no_activation.clone(),
         ]);
 
-        let out = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state()).await;
+        let out = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state(), None).await;
 
         assert_eq!(out.acted, vec!["vm1".to_string()]);
         assert!(out.errors.is_empty());
@@ -1609,7 +1687,7 @@ mod tests {
         // Nothing in trial (idempotent re-issue after a successful commit).
         let already = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Committed)));
         let comps = components(&[already]);
-        let out = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state()).await;
+        let out = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state(), None).await;
         assert!(out.acted.is_empty());
         assert!(out.errors.is_empty());
     }
@@ -1618,7 +1696,7 @@ mod tests {
     async fn rollback_acts_on_the_in_trial_set() {
         let in_trial = Arc::new(VerdictStub::new("vm1", true, Some(FlashState::Activated)));
         let comps = components(std::slice::from_ref(&in_trial));
-        let out = run_verdict(&comps, Verdict::Rollback, Tree::V1, &no_state()).await;
+        let out = run_verdict(&comps, Verdict::Rollback, Tree::V1, &no_state(), None).await;
         assert_eq!(out.acted, vec!["vm1".to_string()]);
         assert_eq!(in_trial.rollbacks.load(Ordering::SeqCst), 1);
         assert_eq!(in_trial.commits.load(Ordering::SeqCst), 0);
@@ -1629,11 +1707,11 @@ mod tests {
         let component = Arc::new(VerdictStub::trial_without_rollback("forward-only"));
         let comps = components(std::slice::from_ref(&component));
 
-        let committed = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state()).await;
+        let committed = run_verdict(&comps, Verdict::Commit, Tree::V1, &no_state(), None).await;
         assert_eq!(committed.acted, vec!["forward-only"]);
         assert_eq!(component.commits.load(Ordering::SeqCst), 1);
 
-        let rolled_back = run_verdict(&comps, Verdict::Rollback, Tree::V1, &no_state()).await;
+        let rolled_back = run_verdict(&comps, Verdict::Rollback, Tree::V1, &no_state(), None).await;
         assert!(rolled_back.acted.is_empty());
         assert_eq!(rolled_back.skipped, vec!["forward-only"]);
         assert_eq!(component.rollbacks.load(Ordering::SeqCst), 0);

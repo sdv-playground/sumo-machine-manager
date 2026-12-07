@@ -451,9 +451,19 @@ per-component NV boot state as the authority for "which bank each set boots from
   whose `banks()` reports it out of trial: with a boot vector, its PRIMARY entry equals the
   backup's; without one, the NV committed flag.
   On `/v1` the node rollback also takes a member of the node transaction that is staged but
-  not restarted (`AwaitingReboot`, in trial): the vector's rollback reverts it anyway. Each
-  member acted on is settled through its waiting update when one waits
-  (`AppState::deliver_verdict`), so the update reads `COMMITTED` / `ROLLED_BACK`.
+  not restarted (`AwaitingReboot`, in trial): the vector's rollback reverts it anyway. The
+  node commit on `/v1` is refused (409, nothing changed) while such a member exists: its
+  content has not run, and the vector's commit would make it the floor all the same — restart
+  it, or roll the node back. Each member acted on is settled through its waiting update when
+  one waits (`AppState::deliver_verdict`), so the update reads `COMMITTED` / `ROLLED_BACK`.
+- **The node commit writes the vector once.** The vector's commit is global, so the node
+  commit proves it can run (`check_commit`), holds it (`SystemBankManager::hold_commit`:
+  `commit` then only records that a commit is owed) while the banked members commit their NV,
+  and releases it after them (`release_commit`): one store commit, whatever the number of
+  members. Updates staged in place commit after the release, since their pin needs the trial
+  ended. A release that fails answers 500 naming the boot vector, with the members' NV
+  committed and the vector still in trial; a retry of the node commit completes it. Outside
+  that window `commit` writes as before.
 - **Signed by the HSM** with `ivd-signing` (a `Signer` impl the host-manager process,
   where the HSM is reachable, passes to `FileSelectorStore::new`; the store verifies every
   blob it reads). Previously a `StubSigner` (empty signature) — now real ECDSA-P256. The

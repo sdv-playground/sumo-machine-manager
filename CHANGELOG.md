@@ -8,6 +8,17 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-mgr: the node commit writes the shared boot vector once. It holds the vector's commit
+  while the banked members commit their NV and releases it after them
+  (`SystemBankManager::{hold_commit, release_commit}`), so N members on one vector cost one store
+  commit, not N; updates staged in place commit after the release. A release that fails answers
+  500 naming the boot vector, with the members' NV committed; a retry of the commit completes it.
+  On `/v1` a node commit is refused (409, nothing changed) while a member of the node transaction
+  is armed but its restart has not been observed (`AwaitingReboot`, in trial) — before, it was
+  skipped, and another member's commit made its unrun content the vector's floor. Restart it, or
+  roll the node back. `SystemBankManager::commit` outside a window writes as before.
+  **Host-facing:** none (no trait, wire path or response shape changes).
+
 - component-mgr: a bank's boot-vector row can be its manifest digest. With `manifest_row: true` on
   a file-bank component spec (`IvdBankProvider::with_manifest_row`), the row holds one image,
   `ivd-manifest.cbor`, with the size and SHA-256 of the bank's manifest bytes, instead of the
