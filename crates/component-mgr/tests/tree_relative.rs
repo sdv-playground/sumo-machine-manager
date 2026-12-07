@@ -83,6 +83,7 @@ async fn the_node_operations_list_the_contributed_operations() {
             "x-ota-pull-update",
             "x-ota-rollback-trials",
             "x-update-commit",
+            "x-update-execute",
             "x-update-rollback",
             "x-update-verdict",
         ]
@@ -127,6 +128,32 @@ async fn the_v1_docs_carry_the_contributed_paths() {
             .get("UpdateStateResponse")
             .is_some(),
         "{doc}"
+    );
+    assert_eq!(
+        paths["/v1/operations/x-update-execute/executions"]["post"]["operationId"],
+        "x_update_execute"
+    );
+}
+
+/// The node execute is served on `/v1` only, so only `/v1` describes it.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn the_legacy_docs_do_not_carry_the_node_execute() {
+    let router = gateway_router(machine(), HashMap::new(), authorizer(), b"a".to_vec());
+    let (status, doc) = send(&router, "GET", "/vehicle/v1/docs").await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let paths = &doc["paths"];
+    assert!(
+        paths
+            .get("/vehicle/v1/operations/x-update-commit/executions")
+            .is_some(),
+        "{paths}"
+    );
+    assert!(
+        paths
+            .get("/vehicle/v1/operations/x-update-execute/executions")
+            .is_none(),
+        "{paths}"
     );
 }
 

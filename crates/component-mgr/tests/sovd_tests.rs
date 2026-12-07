@@ -2696,14 +2696,19 @@ impl VerdictNode {
 
     /// Register, upload and prepare an update of `component` under `/v1`.
     async fn prepare(&self, component: &str, seq: u64) -> String {
-        let (status, body) = post_json(
-            &self.router,
-            &format!("/v1/components/{component}/updates"),
-            serde_json::json!({"id": next_update_id()}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "register: {body}");
-        let update_id = body["update_id"].as_str().unwrap().to_string();
+        let update_id = self.upload(component, seq).await;
+        let update = format!("/v1/components/{component}/updates/{update_id}");
+        let (status, _) = put_empty(&self.router, &format!("{update}/prepare")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let prepared = poll_status_until_terminal(&self.router, component, &update_id).await;
+        assert_eq!(prepared["status"], "completed", "prepare: {prepared}");
+        update_id
+    }
+
+    /// Register an update of `component` under `/v1` and upload its manifest,
+    /// not prepared.
+    async fn upload(&self, component: &str, seq: u64) -> String {
+        let update_id = self.register(component).await;
         let update = format!("/v1/components/{component}/updates/{update_id}");
         let envelope = make_test_suit_envelope(&self.keys, component, seq, &vec![0xBB; 1024]);
         let (status, _) = put_bytes(
@@ -2713,11 +2718,20 @@ impl VerdictNode {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
-        let (status, _) = put_empty(&self.router, &format!("{update}/prepare")).await;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        let prepared = poll_status_until_terminal(&self.router, component, &update_id).await;
-        assert_eq!(prepared["status"], "completed", "prepare: {prepared}");
         update_id
+    }
+
+    /// Register an update of `component` under `/v1`: its session is open,
+    /// nothing uploaded.
+    async fn register(&self, component: &str) -> String {
+        let (status, body) = post_json(
+            &self.router,
+            &format!("/v1/components/{component}/updates"),
+            serde_json::json!({"id": next_update_id()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "register: {body}");
+        body["update_id"].as_str().unwrap().to_string()
     }
 
     /// Execute a prepared update of `component` under `/v1` until it awaits
@@ -2961,7 +2975,10 @@ fn one_seal_cost() -> usize {
 }
 
 /// Arming is a node operation: the execute on vm1 arms vm2 too, under one
-/// seal; vm2's execute finds its work done. One commit settles both.
+/// seal, and SOVDd starts vm2's prepared update with it (the backend names
+/// vm2 as a member), so vm2 awaits its verdict without an execute of its own;
+/// vm2's execute is then accepted and changes nothing. One commit settles
+/// both.
 #[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_one_execute_arms_every_prepared_member_with_one_seal() {
@@ -2971,6 +2988,8 @@ async fn v1_one_execute_arms_every_prepared_member_with_one_seal() {
     let writes = node.store.write_count();
 
     node.execute("vm1", &vm1).await;
+    let waiting = poll_status_until_awaiting_verdict(&node.router, "vm2", &vm2).await;
+    assert_eq!(waiting["x-ota-substate"], "awaiting-verdict", "{waiting}");
     assert_eq!(node.store.write_count(), writes + one_seal_cost());
     for set in [slots::VM1, slots::VM2] {
         assert!(!bank_state(&node.nv, set).committed, "{set:?} armed");
@@ -2995,6 +3014,187 @@ async fn v1_one_execute_arms_every_prepared_member_with_one_seal() {
     assert_eq!(node.store.write_count(), writes + one_commit_cost());
     node.assert_settled("vm1", &vm1, "COMMITTED").await;
     node.assert_settled("vm2", &vm2, "COMMITTED").await;
+}
+
+/// An execute on vm1 while vm2 is still uploading is refused before any
+/// state change, naming vm2: vm1 stays prepared and nothing is written.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_execute_with_a_member_not_prepared_is_refused_and_changes_nothing() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.prepare("vm1", 2).await;
+    node.register("vm2").await;
+    let writes = node.store.write_count();
+
+    let (status, body) = put_json(
+        &node.router,
+        &format!("/v1/components/vm1/updates/{vm1}/execute"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error_code"], "precondition-not-fulfilled", "{body}");
+    assert!(body["message"].as_str().unwrap().contains("vm2"), "{body}");
+    let st = node.v1_status("vm1", &vm1).await;
+    assert_eq!(
+        (&st["phase"], &st["status"]),
+        (&"prepare".into(), &"completed".into()),
+        "{st}"
+    );
+    assert_eq!(node.store.write_count(), writes, "no store write");
+}
+
+/// POST the node execute on `router` with `nonce`.
+#[cfg(feature = "legacy-tree")]
+async fn node_execute(router: &axum::Router, nonce: &str) -> (StatusCode, serde_json::Value) {
+    post_json(
+        router,
+        "/v1/operations/x-update-execute/executions",
+        serde_json::json!({ "nonce": nonce }),
+    )
+    .await
+}
+
+/// The node execute starts every prepared update of the node in one request,
+/// under one seal; a repeat is accepted and changes nothing. After the
+/// restart one node commit settles both.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_execute_arms_every_prepared_member() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.prepare("vm1", 2).await;
+    let vm2 = node.prepare("vm2", 2).await;
+    let writes = node.store.write_count();
+
+    let (status, body) = node_execute(&node.router, "n-1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["operation_id"], "x-update-execute", "{body}");
+    assert_eq!(body["status"], "completed", "{body}");
+    assert_eq!(body["nonce"], "n-1", "{body}");
+    assert_eq!(body["result"]["armed"], serde_json::json!(["vm1", "vm2"]));
+    assert_eq!(body["result"]["skipped"], serde_json::json!([]));
+    for (component, update_id) in [("vm1", &vm1), ("vm2", &vm2)] {
+        let waiting = poll_status_until_awaiting_verdict(&node.router, component, update_id).await;
+        assert_eq!(waiting["x-ota-substate"], "awaiting-verdict", "{waiting}");
+    }
+    assert_eq!(node.store.write_count(), writes + one_seal_cost());
+
+    let (status, body) = node_execute(&node.router, "n-2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["nonce"], "n-2", "{body}");
+    assert_eq!(body["result"]["armed"], serde_json::json!(["vm1", "vm2"]));
+    assert_eq!(
+        node.store.write_count(),
+        writes + one_seal_cost(),
+        "no further seal"
+    );
+
+    activation_reset(&node.router, "vm1").await;
+    activation_reset(&node.router, "vm2").await;
+    let writes = node.store.write_count();
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["result"]["committed"],
+        serde_json::json!(["vm1", "vm2"])
+    );
+    assert_eq!(node.store.write_count(), writes + one_commit_cost());
+    node.assert_settled("vm1", &vm1, "COMMITTED").await;
+    node.assert_settled("vm2", &vm2, "COMMITTED").await;
+}
+
+/// A member not prepared refuses the node execute, naming it; nothing starts.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_execute_with_a_member_not_prepared_starts_nothing() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.prepare("vm1", 2).await;
+    node.upload("vm2", 2).await;
+    let writes = node.store.write_count();
+
+    let (status, body) = node_execute(&node.router, "n").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "vm2: not prepared", "{body}");
+    assert_eq!(body["result"]["armed"], serde_json::json!([]));
+    let st = node.v1_status("vm1", &vm1).await;
+    assert_eq!(
+        (&st["phase"], &st["status"]),
+        (&"prepare".into(), &"completed".into()),
+        "{st}"
+    );
+    assert_eq!(node.store.write_count(), writes);
+}
+
+/// With nothing prepared the node execute arms nothing and succeeds.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_execute_with_nothing_prepared_arms_nothing() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let (status, body) = node_execute(&node.router, "n").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["armed"], serde_json::json!([]));
+    assert_eq!(body["result"]["skipped"], serde_json::json!(["vm1", "vm2"]));
+}
+
+/// With a client present its scope must cover every member armed.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_execute_checks_the_client_scope_over_every_member() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.prepare("vm1", 2).await;
+    let vm2 = node.prepare("vm2", 2).await;
+    let as_client = |scope: &str| {
+        node.router
+            .clone()
+            .layer(axum::Extension(sovd_api::ClientContext {
+                subject: "tester".into(),
+                scopes: vec![scope.into()],
+            }))
+    };
+
+    let (status, body) = node_execute(&as_client("component:vm1"), "n").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error_code"], "insufficient-access-rights", "{body}");
+    assert!(body["message"].as_str().unwrap().contains("vm2"), "{body}");
+    for (component, update_id) in [("vm1", &vm1), ("vm2", &vm2)] {
+        let st = node.v1_status(component, update_id).await;
+        assert_eq!(
+            (&st["phase"], &st["status"]),
+            (&"prepare".into(), &"completed".into()),
+            "{st}"
+        );
+    }
+
+    let (status, body) = node_execute(&as_client("component:*"), "n").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["armed"], serde_json::json!(["vm1", "vm2"]));
+}
+
+/// The node execute is served on `/v1` only: the legacy tree answers it as
+/// an unknown operation.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn legacy_node_execute_is_an_unknown_operation() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    let (unknown, _) = post_json(
+        &node.router,
+        "/vehicle/v1/operations/x-no-such-op/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    let (status, body) = post_json(
+        &node.router,
+        "/vehicle/v1/operations/x-update-execute/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, unknown, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
 #[cfg(feature = "legacy-tree")]
