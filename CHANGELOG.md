@@ -9,7 +9,7 @@ what a consumer has to touch when it moves its pin.
 ## Unreleased
 
 - component-mgr: the node execute, and the members an execute arms named to SOVDd (SOVDd
-  v0.1.24). The component backend implements `execute_members()`: on a node arming it names the
+  v0.1.25). The component backend implements `execute_members()`: on a node arming it names the
   prepared siblings of a prepared component, so a `/v1` `PUT …/execute` is refused (409
   `precondition-not-fulfilled`, naming the member) before any state change while a sibling is
   still uploading or preparing — before, vm1's update read execute/failed — checks the client's
@@ -22,7 +22,8 @@ what a consumer has to touch when it moves its pin.
   `insufficient-access-rights` when a present `ClientContext` does not cover a member; 200 with
   `armed` empty when nothing is prepared; a repeat answers 200 and changes nothing. Single-shot
   updates take no part. The legacy tree does not serve it; `/v1` docs and the node's operations
-  list carry it. **Host-facing:** pin SOVDd v0.1.24 (all `sovd-*` lines). The node execute's
+  list carry it. **Host-facing:** pin SOVDd v0.1.25 (all `sovd-*` lines; v0.1.25 also refuses the execute
+  while a member's update is uploaded but not prepared — v0.1.24 armed the vector without it). The node execute's
   scope check applies when the host mounts `node_verdict_router` behind SOVDd's `require_auth`,
   as for the verdicts; v0.1.24's `route_capability` asks `UpdateExecute` for it.
 
