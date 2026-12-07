@@ -287,11 +287,17 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// Seal `images` as this component's row on `bank` and commit the boot
-    /// vector — stage, seal, commit — with NV locked first and the vector
-    /// write-locked throughout, the order [`commit`](BankProvider::commit)
-    /// takes them in. Both the seal and the commit are proven possible before
-    /// the first write. [`Pinned::Held`], nothing written, while the vector
-    /// is not quiet ([`vector_busy`]). No selector: nothing to pin.
+    /// vector — stage, seal, commit — under one write lock of the vector, as
+    /// [`activate`](BankProvider::activate) seals it (NV is not touched). Both the seal and the commit are proven possible before
+    /// the first write. A pin is no update transaction: the seal keeps the
+    /// transaction header as it is
+    /// ([`SystemBankManager::seal_keeping_header`]). The vector's commit is
+    /// global, so [`Pinned::Held`], nothing written, while a trial stands —
+    /// the pin would commit it without its verdict. With no trial every other
+    /// row is the same in both copies, and the commit leaves it so. No
+    /// selector: nothing to pin.
+    ///
+    /// [`SystemBankManager::seal_keeping_header`]: machine_mgr::system_bank_state::SystemBankManager::seal_keeping_header
     fn pin_row(
         &self,
         bank: Bank,
@@ -300,13 +306,9 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let Some(sel) = &self.selector else {
             return Ok(Pinned::Done);
         };
-        let nv = self
-            .nv
-            .lock()
-            .map_err(|_| BankError::Failed("nv lock poisoned".into()))?;
         let mut g = sel.write().expect("selector poisoned");
-        if let Some(why) = vector_busy(&g, nv.read_update_session()) {
-            return Ok(Pinned::Held(why));
+        if g.is_trial() {
+            return Ok(Pinned::Held("a boot-vector trial stands"));
         }
         let fail = |what: &str, e: machine_mgr::system_bank_state::SelectorError| {
             BankError::Failed(format!(
@@ -324,8 +326,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         g.check_commit()
             .map_err(|e| fail("cannot be committed — nothing written", e))?;
         g.stage(&self.component_id, bank, images);
-        g.seal(self.node_boot_id.as_deref())
-            .map_err(|e| fail("not sealed", e))?;
+        g.seal_keeping_header().map_err(|e| fail("not sealed", e))?;
         // A failure here leaves the row sealed in a trial of its own, which
         // NV does not hold: the next start's seed completes the commit.
         g.commit().map_err(|e| {
@@ -364,8 +365,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// ([`with_manifest_row`](Self::with_manifest_row)); a no-op otherwise.
     /// Run once when the provider is built, before anything launches.
     ///
-    /// Nothing while the vector is not quiet (a trial stands, or a restart a
-    /// rollback owes is still recorded). Otherwise, by what
+    /// Nothing while a trial stands. Otherwise, by what
     /// [`check_manifest_row`] says of the active bank:
     /// - `Staged` — an in-place commit cut after its vector commit: its
     ///   renames are finished;
@@ -1555,7 +1555,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         hsm::ivd::sign_disabled_record_crypto(crypto.as_ref(), &bank_dir, gen, identity)
             .map_err(|e| BankError::Failed(format!("ivd disable {bank_id}: {e}")))?;
         tracing::info!(bank_id = %bank_id, gen, "ivd disable record written");
-        // The row follows the sentinel when the vector is quiet. The disable
+        // The row follows the sentinel unless a trial stands. The disable
         // stands without it — a sentinel needs no row's consent — so a row
         // left behind is logged and re-pinned at the next start.
         if self.manifest_row {
@@ -1886,32 +1886,8 @@ fn manifest_row_image(row: &machine_mgr::ComponentEntry) -> Option<ImageEntry> {
 enum Pinned {
     /// The row is sealed and committed (or there is no boot vector).
     Done,
-    /// Nothing written: the vector is not quiet, for the reason given.
+    /// Nothing written: a trial stands (the reason given).
     Held(&'static str),
-}
-
-/// Why the boot vector cannot be re-sealed for a row alone, or `None` when it
-/// can. A seal arms a new transaction header and its commit settles the whole
-/// vector, so neither may run while a trial stands (it would commit that
-/// trial without its verdict), nor while the header records a rollback and
-/// the update session still owes a node restart: the start-up repairs and the
-/// owed-restart report read that header until the restart is released.
-fn vector_busy(
-    vector: &machine_mgr::system_bank_state::SystemBankManager,
-    session: Option<nv_store::types::NvUpdateSession>,
-) -> Option<&'static str> {
-    use machine_mgr::system_bank_state::Outcome;
-    if vector.is_trial() {
-        return Some("a boot-vector trial stands");
-    }
-    let rolled_back = vector
-        .transaction()
-        .and_then(|t| t.resolution)
-        .is_some_and(|r| r.outcome == Outcome::RolledBack);
-    if rolled_back && session.is_some_and(|s| s.reboot_pending()) {
-        return Some("a rollback still owes the node restart");
-    }
-    None
 }
 
 /// What [`check_manifest_row`] found.
@@ -3788,31 +3764,71 @@ mod tests {
         assert_eq!(rig.committed_row(), Some(sentinel));
     }
 
-    /// A rollback that still owes the node restart is recorded in the header
-    /// a re-seal would replace: a disable then leaves the row.
+    /// A verdict rollback the node still owes a restart for is recorded in
+    /// the transaction header. A disable then pins the row all the same — a
+    /// pin is no update transaction — and leaves that header, and so the owed
+    /// restart, exactly as they were; vm2's row is untouched.
     #[test]
-    fn disable_while_a_rollback_owes_the_restart_leaves_the_row() {
-        let rig = RowRig::new("disable-owed");
+    fn disable_while_a_rollback_owes_the_restart_pins_the_row_and_keeps_the_header() {
+        let mut rig = RowRig::new("disable-owed");
         let p = rig.provider(true);
         p.settle_manifest_row().unwrap();
-        let pinned = rig.row();
         rig.other_in_trial();
-        rig.selector
-            .write()
-            .unwrap()
-            .rollback(machine_mgr::system_bank_state::Reason::Verdict)
-            .unwrap();
+        {
+            let mut g = rig.selector.write().unwrap();
+            g.observe_node_boot("boot-2").unwrap();
+            g.rollback(machine_mgr::system_bank_state::Reason::Verdict)
+                .unwrap();
+            assert!(g.rollback_restart_owed(Some("boot-2")));
+        }
         {
             let mut nv = rig.nv.lock().unwrap();
             let mut session = nv.read_update_session().unwrap_or_default();
             session.set_owed(slots::VM2, true);
+            session.armed_boot_id = nv_store::types::NvUpdateSession::boot_id_digest("boot-1");
             nv.write_update_session(&mut session).unwrap();
         }
-        let before = rig.vector_state();
+        let header = rig.selector.read().unwrap().transaction().cloned();
+        let vm2 = rig.selector.read().unwrap().entry("vm2").cloned();
+        let vm2_committed = rig.selector.read().unwrap().committed_entry("vm2").cloned();
 
         p.write_disabled_record(Bank::A, 2).expect("disable");
-        assert_eq!(rig.vector_state(), before);
-        assert_eq!(rig.row(), pinned);
+        let sentinel = live_row(&rig.bank(Bank::A));
+        assert_eq!(rig.row(), Some(sentinel));
+        assert_eq!(rig.committed_row(), Some(sentinel));
+        for reloaded in [false, true] {
+            if reloaded {
+                rig.reload();
+            }
+            let g = rig.selector.read().unwrap();
+            assert_eq!(g.transaction().cloned(), header, "reloaded: {reloaded}");
+            assert!(
+                g.rollback_restart_owed(Some("boot-2")),
+                "reloaded: {reloaded}"
+            );
+            assert!(!g.is_trial());
+            assert_eq!(g.entry("vm2").cloned(), vm2);
+            assert_eq!(g.committed_entry("vm2").cloned(), vm2_committed);
+        }
+        // The start-up release reads the header as before: in the boot that
+        // owes it, the restart stays owed.
+        assert!(!ota::settle_rollback_restart(
+            &mut rig.nv.lock().unwrap(),
+            slots::VM2,
+            &rig.selector.read().unwrap(),
+            Some("boot-2"),
+        )
+        .unwrap());
+        assert!(owes(&rig.nv, slots::VM2));
+        // …and the next boot releases it.
+        assert!(ota::settle_rollback_restart(
+            &mut rig.nv.lock().unwrap(),
+            slots::VM2,
+            &rig.selector.read().unwrap(),
+            Some("boot-3"),
+        )
+        .unwrap());
+        assert!(!owes(&rig.nv, slots::VM2));
     }
 
     #[test]

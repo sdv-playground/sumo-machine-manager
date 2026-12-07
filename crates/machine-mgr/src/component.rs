@@ -40,6 +40,15 @@ pub trait Component: Send + Sync {
         None
     }
 
+    /// Whether an update staged in place awaits this component's verdict
+    /// (see [`BankProvider::staged_in_place`](crate::BankProvider::staged_in_place)).
+    /// A node verdict commits such a component after every other one: its
+    /// commit may pin its boot-vector row, which waits until no trial stands
+    /// on the vector. Default `false`.
+    fn staged_in_place(&self) -> bool {
+        false
+    }
+
     // ------------------------------------------------------------------
     // DID store
     // ------------------------------------------------------------------
