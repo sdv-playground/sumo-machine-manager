@@ -90,7 +90,7 @@ Then connect [SOVD Explorer](https://github.com/sdv-playground/SOVD-explorer) to
 | `services/vhsm-ssd` (daemon) + `vhsm-server` (lib) | `vhsm-ssd` | Host-side vHSM v3 daemon — TCP on the private `vbr-vhsm` bridge; identity = CWT/IAM handshake (source-IP static pre-gate) |
 | `vm-devices` | — | CAN / health / time simulators (host-side) |
 | `vm-mgr` | — (lib, was `vm-service`; `tools/crates/vm-service` builds the `vm-service` dev binary) | QEMU (+ QNX `qvm`) lifecycle, per-bank VM config, ivshmem |
-| `machine-contract` | — | The out-of-tree implementer's surface: the four synchronous bank traits (`BankProvider`, `BankActivator`, `Deactivator`, `ImageRecord`) + `ResetKind`. Depends on `nv-store` + `serde` only — see [docs/reusable-component-convention.md](docs/reusable-component-convention.md) |
+| `machine-contract` | — | The out-of-tree implementer's surface: the three synchronous bank traits (`BankProvider`, `BankActivator`, `Deactivator`) + `ResetKind`. Depends on `nv-store` + `serde` only — see [docs/reusable-component-convention.md](docs/reusable-component-convention.md) |
 | `machine-mgr` | — | `Machine` + `Component` trait layer (platform-agnostic); depends on `machine-contract` and re-exports every name from it, so import paths are unchanged |
 | `host-os-mgr` | — | Host OS bank activators: IFS write, A/B partition swap |
 | `app-mgr` | — | App/container Component: local container image import for Docker, Podman, or containerd |

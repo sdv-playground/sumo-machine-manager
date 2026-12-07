@@ -1554,7 +1554,6 @@ impl Node {
                 file: (*name).into(),
                 partition_a: self.device(name, Bank::A).to_string_lossy().into(),
                 partition_b: self.device(name, Bank::B).to_string_lossy().into(),
-                record: None,
             })
             .collect();
         crate::partition_bank_provider::PartitionBankProvider::new(

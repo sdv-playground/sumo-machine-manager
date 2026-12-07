@@ -50,21 +50,20 @@ document is a reaction to.
 
 ## What is in `machine-contract` — and what is not
 
-Four synchronous traits plus the value types they name:
+Three synchronous traits plus the value types they name:
 
 | Name | Also | What it is |
 |---|---|---|
 | `BankProvider` | `BankError`, `FirmwareIdentity`, `InstalledFile`, `InstalledFirmware` | Every bank touch: stage, seal, read-back, activate, commit, rollback |
 | `BankActivator` | `BankActivatorError` | The platform-specific "make this staged dir active" step |
 | `Deactivator` | `DeactivateError`, `DeactivateOutcome` | Admin-state disable for components that support it |
-| `ImageRecord` | — | The per-bank installed-image record |
 | `ResetKind` | — | What kind of reset makes the activated bank actually run |
 
 It depends on `nv-store` (for `Bank` / `BankSet`) and `serde` — nothing else.
 `machine-mgr` depends on it and re-exports every name above, both flat
 (`machine_mgr::BankProvider`) and through the existing module paths
-(`machine_mgr::bank_provider`, `::bank_activator`, `::deactivator`,
-`::image_record`). No consumer changes an import.
+(`machine_mgr::bank_provider`, `::bank_activator`, `::deactivator`). No
+consumer changes an import.
 
 **The `ResetKind` decision.** `ResetKind` is defined *in the contract crate*,
 with a snake_case wire encoding (`"none"` / `"local"` / `"requires_ecu_reset"`)
@@ -140,7 +139,7 @@ entries to it is a wire change.
   real invariant"; the real invariant is the never-mix-rollbackable-with-
   irreversible rule, which belongs in the campaign layer). Recorded here only
   so nobody re-opens it as a reason to hold the contract open: both shapes use
-  the same four traits.
+  the same three traits.
 - **Moving `Component`** — see above; revisit when an out-of-tree implementer
   actually wants it, which is the same trigger that produced this crate.
 - **`no_std`.** `BankError` has a `From<std::io::Error>` impl and the traits are
@@ -150,6 +149,9 @@ entries to it is a wire change.
 
 ## Audit history
 
+- **2026-12-07 (v0.1.60)** — `ImageRecord` removed. The boot vector's store
+  carries the sealed images since v0.1.14 (commit b8cfbdc, 2026-10-23); no
+  implementer was left, in-tree or out-of-tree.
 - **2026-09-27 (v0.1.6)** — `HostReboot` added to machine-contract; `host-reboot`
   implements it (QNX kernel-direct, exit-under-supervisor) — trigger: a second
   node family and an emulated node reset differently, and the deadman must not

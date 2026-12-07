@@ -69,16 +69,16 @@ The load-bearing ones, bottom-up:
   On a device the node manager embeds `VmManager` in-process; the standalone `vm-service`
   binary is the dev/Linux path and lives in `tools/crates/vm-service` — the
   PROCESS owns that name, the library is `vm-mgr`.
-- **machine-contract** (lib): the out-of-tree implementer's surface — the four
-  synchronous bank traits (`BankProvider`, `BankActivator`, `Deactivator`,
-  `ImageRecord`) + `ResetKind`. Depends on `nv-store` + `serde` and nothing
+- **machine-contract** (lib): the out-of-tree implementer's surface — the three
+  synchronous bank traits (`BankProvider`, `BankActivator`, `Deactivator`) +
+  `ResetKind`. Depends on `nv-store` + `serde` and nothing
   else, so a per-board manager can implement a bank activator without taking a
   dependency on SOVDd. See `docs/reusable-component-convention.md`.
 - **machine-mgr** (lib): platform-agnostic `Machine` / `Component` trait
   layer. Connects all updatable things under a single registry. Since v0.1.3
   the bank traits above live in `machine-contract`; machine-mgr depends on it
   and re-exports every name (flat and via `bank_provider` / `bank_activator` /
-  `deactivator` / `image_record`), so import paths are unchanged.
+  `deactivator`), so import paths are unchanged.
 - **host-os-mgr** (lib): bank activators only — `DevBankActivator` (mount+copy)
   and `PartitionBankActivator` (raw partition write) implement `machine_mgr::BankActivator`.
   No `Component` impl of its own: the host OS is a `ComponentAdapter` like every
@@ -178,7 +178,6 @@ crates/machine-contract/src/   (the out-of-tree implementer's surface — nv-sto
   bank_provider.rs        — BankProvider trait + BankError, FirmwareIdentity, InstalledFile, InstalledFirmware
   bank_activator.rs       — BankActivator trait + BankActivatorError
   deactivator.rs          — Deactivator trait + DeactivateError, DeactivateOutcome
-  image_record.rs         — ImageRecord trait
   reset_kind.rs           — ResetKind, the wire enum ("none"/"local"/"requires_ecu_reset")
 
 crates/machine-mgr/src/
