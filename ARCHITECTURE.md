@@ -699,8 +699,20 @@ the next start settles an NV trial the vector does not name (`ota::settle_ended_
 execute on the node holds the coordinator's execute lock for its whole run, so no other
 execute — a disable's row pin included — stages on or writes the vector during an arming. A
 row re-pin inside the window is refused (`seal_keeping_header`). Without a boot vector on the
-coordinator, or without a coordinator, each component arms alone, as before. There is no session
-id. The phase is `Trial` while a component is in trial and none is pending. The NV
+coordinator, or without a coordinator, each component arms alone, as before.
+
+The backend names the members an execute arms to SOVDd (`execute_members`, the same rule as the
+arming: the prepared siblings when this component is itself prepared, refused while one is open).
+SOVDd so refuses a `/v1` execute before any state change while a member is open, checks the
+client's scope over every member, and starts the members' prepared updates once the
+initiator's `finalize_flash` has armed them, so all of them read EXECUTING; a repeated execute
+on a member is accepted and changes nothing. The arming stays the authority: it checks again
+under the execute lock. On `/v1`, `node_verdict_router` also serves the node execute
+(`POST {base}/operations/x-update-execute/executions`, under the verdicts' lock): refused
+(409, nothing started) while a member's update is not prepared, 403 when a present client's
+scope misses a member, else it starts every member's prepared update
+(`AppState::execute_prepared`; single-shot updates take no part). The legacy tree does not
+serve it. There is no session id. The phase is `Trial` while a component is in trial and none is pending. The NV
 reboot-owed record (`NvUpdateSession`) is still written at arming and cleared at the
 verdict; only its armed boot id is read, by the fallback above. It goes away in a later
 change.

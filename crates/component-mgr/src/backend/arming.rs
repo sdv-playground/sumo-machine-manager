@@ -141,23 +141,19 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
     }
 
-    /// Arm the node: this component, then every other prepared member in
-    /// registry order, each running its own execute work while the shared
-    /// vector holds its seal; then the one seal with every member's row, and
-    /// the members settle. Refused, nothing changed, while another member is
-    /// still open. The first failure — a member's or the seal's — undoes
-    /// every member processed, in reverse, and discards the staged rows:
-    /// nothing is armed, every member reads prepared again.
-    pub(super) async fn arm_node(
+    /// The other registered members an arming by this component arms: the
+    /// prepared ones, in registry order. Refused (`Busy`, naming them) while
+    /// another member is still open — the arming is all members or none. The
+    /// one rule for [`arm_node`](Self::arm_node) and for the members named to
+    /// SOVDd before the execute starts (`execute_members`).
+    pub(super) fn prepared_siblings(
         &self,
-        coord: &Arc<NodeCoordinator>,
-        vector: &SharedSystemBankState,
-    ) -> BackendResult<()> {
-        let me = &self.entity_info.id;
+        coord: &NodeCoordinator,
+    ) -> BackendResult<Vec<(String, ArmingMember)>> {
         let mut others = Vec::new();
         let mut open = Vec::new();
         for (id, member) in coord.members() {
-            if id == *me {
+            if id == self.entity_info.id {
                 continue;
             }
             match (member.state)() {
@@ -172,6 +168,23 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 open.join(", ")
             )));
         }
+        Ok(others)
+    }
+
+    /// Arm the node: this component, then every other prepared member in
+    /// registry order, each running its own execute work while the shared
+    /// vector holds its seal; then the one seal with every member's row, and
+    /// the members settle. Refused, nothing changed, while another member is
+    /// still open. The first failure — a member's or the seal's — undoes
+    /// every member processed, in reverse, and discards the staged rows:
+    /// nothing is armed, every member reads prepared again.
+    pub(super) async fn arm_node(
+        &self,
+        coord: &Arc<NodeCoordinator>,
+        vector: &SharedSystemBankState,
+    ) -> BackendResult<()> {
+        let me = &self.entity_info.id;
+        let others = self.prepared_siblings(coord)?;
 
         let window = ArmingWindow::open(coord, vector);
         if let Err(e) = self.finalize_local().await {

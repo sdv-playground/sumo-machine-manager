@@ -665,6 +665,61 @@
         }
       }
     },
+    "/operations/x-update-execute/executions": {
+      "post": {
+        "tags": [
+          "x-extensions"
+        ],
+        "summary": "`POST /v1/operations/x-update-execute/executions` — arm every update of\nthe node transaction in one step, all or none (SOVDd `docs/x-update.md`,\n\"Per node (operations)\"). `/v1` only: the legacy tree arms per update.",
+        "operationId": "x_update_execute",
+        "requestBody": {
+          "description": "Optional JSON body: a replay `nonce` echoed in the execution.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerdictRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Every prepared update of the node started its execute (`result.armed`; `skipped`: members with nothing to execute and single-shot ones, which take no part). A repeat changes nothing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerdictExecution"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The client's scope does not cover every member (`insufficient-access-rights`); nothing started."
+          },
+          "409": {
+            "description": "A member is not prepared, or a member refused its execute as a conflict; the error names it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerdictExecution"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A member's execute failed to start; `result.armed` lists those started before it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerdictExecution"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/operations/x-update-rollback/executions": {
       "post": {
         "tags": [
