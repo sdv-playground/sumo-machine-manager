@@ -3044,6 +3044,67 @@ async fn v1_execute_with_a_member_not_prepared_is_refused_and_changes_nothing() 
     assert_eq!(node.store.write_count(), writes, "no store write");
 }
 
+/// An execute on vm1 while vm2's manifest is uploaded but not prepared is
+/// refused, naming vm2, and arms nothing: no seal, the vector and both NV rows
+/// unchanged, both updates where they were. Once vm2 is prepared the same
+/// execute arms both under one seal — the refusal left nothing behind.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_execute_with_a_member_uploaded_but_not_prepared_is_refused_and_arms_nothing() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.prepare("vm1", 2).await;
+    let vm2 = node.upload("vm2", 2).await;
+    let writes = node.store.write_count();
+    let primary = node.store.read_primary().unwrap().unwrap().entries;
+    let banks = [slots::VM1, slots::VM2].map(|set| bank_state(&node.nv, set));
+
+    let (status, body) = put_json(
+        &node.router,
+        &format!("/v1/components/vm1/updates/{vm1}/execute"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error_code"], "precondition-not-fulfilled", "{body}");
+    assert!(body["message"].as_str().unwrap().contains("vm2"), "{body}");
+
+    assert_eq!(node.store.write_count(), writes, "no seal");
+    assert_eq!(
+        node.store.read_primary().unwrap().unwrap().entries,
+        primary,
+        "vector unchanged"
+    );
+    assert!(!node.selector.read().unwrap().is_trial());
+    for (set, before) in [slots::VM1, slots::VM2].into_iter().zip(&banks) {
+        let now = bank_state(&node.nv, set);
+        assert!(now.committed, "{set:?}");
+        assert_eq!(now.active_bank, before.active_bank, "{set:?}");
+    }
+    for (component, update_id, phase_status) in [
+        ("vm1", &vm1, ("prepare", "completed")),
+        ("vm2", &vm2, ("prepare", "pending")),
+    ] {
+        let st = node.v1_status(component, update_id).await;
+        assert_eq!(
+            (&st["phase"], &st["status"]),
+            (&phase_status.0.into(), &phase_status.1.into()),
+            "{component}: {st}"
+        );
+    }
+
+    let update = format!("/v1/components/vm2/updates/{vm2}");
+    let (status, _) = put_empty(&node.router, &format!("{update}/prepare")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let prepared = poll_status_until_terminal(&node.router, "vm2", &vm2).await;
+    assert_eq!(prepared["status"], "completed", "prepare: {prepared}");
+    let writes = node.store.write_count();
+
+    node.execute("vm1", &vm1).await;
+    let waiting = poll_status_until_awaiting_verdict(&node.router, "vm2", &vm2).await;
+    assert_eq!(waiting["x-ota-substate"], "awaiting-verdict", "{waiting}");
+    assert_eq!(node.store.write_count(), writes + one_seal_cost());
+}
+
 /// POST the node execute on `router` with `nonce`.
 #[cfg(feature = "legacy-tree")]
 async fn node_execute(router: &axum::Router, nonce: &str) -> (StatusCode, serde_json::Value) {
