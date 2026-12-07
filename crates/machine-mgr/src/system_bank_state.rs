@@ -347,10 +347,30 @@ impl SystemBankManager {
     /// staged. A failed activation returns `Err` with `pending`, `current` and
     /// `generation` untouched, so a retry seals the same selection.
     pub fn seal(&mut self, armed_boot_id: Option<&str>) -> Result<bool, SelectorError> {
+        self.seal_with(Self::armed_header(armed_boot_id))
+    }
+
+    /// [`seal`](Self::seal) for rows re-pinned outside an update transaction
+    /// (a provider moving its row to follow its bank, not a new bank): the
+    /// staged selection is activated with the transaction header the manager
+    /// holds, unchanged — its boot ids, trial-boot count and resolution — so
+    /// whatever reads that header (the owed restart of a verdict rollback, the
+    /// start-up repairs) reads the same after it. With no header held, an
+    /// unarmed one (unknown boot ids, nothing counted, no resolution). The
+    /// header is re-recorded for the new generation; [`commit`](Self::commit)
+    /// does not touch it.
+    pub fn seal_keeping_header(&mut self) -> Result<bool, SelectorError> {
+        let header = self
+            .transaction
+            .clone()
+            .unwrap_or_else(|| Self::armed_header(None));
+        self.seal_with(header)
+    }
+
+    fn seal_with(&mut self, header: Transaction) -> Result<bool, SelectorError> {
         let Some(pending) = self.pending.clone() else {
             return Ok(false);
         };
-        let header = Self::armed_header(armed_boot_id);
         let gen = self.store.activate(&pending, &header)?;
         self.pending = None;
         self.current = pending;
@@ -651,6 +671,63 @@ mod tests {
 
     fn mgr() -> SystemBankManager {
         SystemBankManager::load(Box::new(InMemorySelectorStore::new())).unwrap()
+    }
+
+    /// A row re-pinned after a verdict rollback the node still owes a restart
+    /// for: the header — boot ids, count, resolution — is the same after the
+    /// seal, after the commit, and after a reload; the owed restart stands.
+    #[test]
+    fn seal_keeping_header_leaves_the_transaction_header_as_it_was() {
+        let store = InMemorySelectorStore::new();
+        let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        m.stage("vm2", Bank::A, BTreeMap::new());
+        assert!(m.seal(None).unwrap());
+        m.commit().unwrap();
+        m.stage("vm2", Bank::B, BTreeMap::new());
+        assert!(m.seal(Some("boot-1")).unwrap());
+        m.observe_node_boot("boot-2").unwrap();
+        m.rollback(Reason::Verdict).unwrap();
+        assert!(m.rollback_restart_owed(Some("boot-2")));
+        let header = m.transaction().cloned();
+
+        let image = BTreeMap::from([(
+            "ivd-manifest.cbor".to_string(),
+            ImageEntry {
+                size: 9,
+                sha256: [9; 32],
+            },
+        )]);
+        m.stage("vm1", Bank::A, image.clone());
+        assert!(m.seal_keeping_header().unwrap());
+        assert_eq!(m.transaction().cloned(), header, "after the seal");
+        m.commit().unwrap();
+        assert!(!m.is_trial());
+        assert_eq!(m.transaction().cloned(), header, "after the commit");
+        assert!(m.rollback_restart_owed(Some("boot-2")));
+
+        let m = SystemBankManager::load(Box::new(store)).unwrap();
+        assert_eq!(m.transaction().cloned(), header, "after a reload");
+        assert!(m.rollback_restart_owed(Some("boot-2")));
+        assert_eq!(m.entry("vm1").unwrap().images, image);
+        assert_eq!(m.committed_entry("vm1").unwrap().images, image);
+        assert_eq!(
+            m.entry("vm2").unwrap().bank,
+            Bank::A,
+            "other rows as they were"
+        );
+    }
+
+    /// No header held: the seal records an unarmed one.
+    #[test]
+    fn seal_keeping_header_without_a_header_records_an_unarmed_one() {
+        let mut m = SystemBankManager::load(Box::new(InMemorySelectorStore::new())).unwrap();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        assert!(m.seal_keeping_header().unwrap());
+        let t = m.transaction().unwrap();
+        assert_eq!(t.armed_boot_id, [0; 16]);
+        assert_eq!(t.trial_boots, 0);
+        assert!(t.resolution.is_none());
     }
 
     #[test]

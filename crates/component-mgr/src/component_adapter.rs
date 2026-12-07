@@ -174,6 +174,15 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
         self.inner.bank_provider().banks()
     }
 
+    fn staged_in_place(&self) -> bool {
+        // An unreadable staged pair reads as not staged: the commit order is
+        // the only thing this decides.
+        self.inner
+            .bank_provider()
+            .staged_in_place()
+            .is_ok_and(|staged| staged.is_some())
+    }
+
     async fn start(&self) -> MachineResult<()> {
         // No-op: the HSM daemon's lifecycle is owned externally now (the host
         // spawns the link-B backend; vhsm-ssd is a separate process), so a

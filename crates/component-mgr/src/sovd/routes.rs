@@ -739,7 +739,7 @@ pub(crate) async fn device_id(machine: Arc<dyn Machine>) -> axum::response::Resp
 
 /// Which way a node-level verdict resolves the node's in-trial components.
 #[derive(Clone, Copy)]
-enum Verdict {
+pub(crate) enum Verdict {
     Commit,
     Rollback,
 }
@@ -804,16 +804,16 @@ pub(crate) struct VerdictExecution {
 }
 
 /// Outcome of fanning a verdict out across a node's components.
-struct VerdictOutcome {
+pub(crate) struct VerdictOutcome {
     /// Components the verdict acted on (committed / rolled back).
-    acted: Vec<String>,
+    pub(crate) acted: Vec<String>,
     /// Components skipped — no activation concept, singleshot, or already
     /// committed. Reported for visibility, not an error.
-    skipped: Vec<String>,
+    pub(crate) skipped: Vec<String>,
     /// Per-component failures, `"{id}: {err}"`.
-    errors: Vec<String>,
+    pub(crate) errors: Vec<String>,
     /// Every failure was a transient Busy/precondition refusal.
-    all_errors_busy: bool,
+    pub(crate) all_errors_busy: bool,
 }
 
 /// Fan a commit/rollback verdict out across a node's components.
@@ -833,8 +833,10 @@ struct VerdictOutcome {
 /// set.
 ///
 /// Each candidate is settled through the update that waits for its verdict
-/// (see [`settle_waiting`]), else directly.
-async fn run_verdict(
+/// (see [`settle_waiting`]), else directly, one after the other in the
+/// registry's order — for a commit, components with an update staged in
+/// place after every other one.
+pub(crate) async fn run_verdict(
     components: &[Arc<dyn Component>],
     verdict: Verdict,
     tree: Tree,
@@ -888,6 +890,11 @@ async fn run_verdict(
     }
 
     if let Verdict::Commit = verdict {
+        // Updates staged in place commit last: a component's in-place commit
+        // may pin its boot-vector row, which it refuses while another
+        // component's trial stands on the vector — the banked commits before
+        // it end that trial. Stable: otherwise the registry's order.
+        candidates.sort_by_key(|comp| comp.staged_in_place());
         for comp in &candidates {
             if let Err(e) = comp.preflight_commit().await {
                 out.all_errors_busy &= matches!(e, MachineError::Busy(_));

@@ -712,6 +712,117 @@ async fn one_node_verdict_rolls_back_a_rename_and_a_banked_install() {
     mixed_campaign("mixed-rollback", false).await;
 }
 
+/// A rename of vm1 whose boot-vector row names its manifest, and a banked
+/// install of vm2, in one campaign; the node restarted for vm2. The
+/// components come back in the registry's order: the in-place one first.
+async fn mixed_campaign_with_a_manifest_row(
+    tag: &str,
+) -> (Node, Vec<Arc<dyn machine_mgr::Component>>) {
+    let mut node = Node::new(tag);
+    let vm1_backend = |node: &Node| {
+        let provider = Arc::new(node.provider(slots::VM1, "vm1").with_manifest_row(true));
+        node.backend_with(
+            slots::VM1,
+            "vm1",
+            Canned {
+                secver: SECVER,
+                release: "2.0",
+            },
+            provider,
+        )
+    };
+    let vm1 = vm1_backend(&node);
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    push_manifest(
+        &vm2,
+        "u-vm2",
+        manifest_for("vm2", &[("rootfs.img", b"vm2 rootfs")]),
+    )
+    .await;
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    DiagnosticBackend::finalize_flash(&*vm2).await.unwrap();
+    drop((vm1, vm2));
+    node.restart();
+    let comps: Vec<Arc<dyn machine_mgr::Component>> = [
+        vm1_backend(&node),
+        node.backend(slots::VM2, "vm2", SECVER, "5.0"),
+    ]
+    .into_iter()
+    .map(|b| Arc::new(crate::component_adapter::ComponentAdapter::new(b)) as _)
+    .collect();
+    assert!(node.selector.read().unwrap().component_in_trial("vm2"));
+    assert!(comps[0].staged_in_place());
+    assert!(!comps[1].staged_in_place());
+    (node, comps)
+}
+
+/// vm1's row and its bank's live manifest.
+fn vm1_row_and_live(node: &Node) -> (Option<machine_mgr::ImageEntry>, machine_mgr::ImageEntry) {
+    let row = node
+        .selector
+        .read()
+        .unwrap()
+        .entry("vm1")
+        .and_then(|e| e.images.get(hsm::ivd::IVD_MANIFEST_FILE).copied());
+    let (size, sha256) = hsm::ivd::manifest_digest(&node.images().join("vm1/bank_a")).unwrap();
+    (row, machine_mgr::ImageEntry { size, sha256 })
+}
+
+/// Committed in the registry's order, the in-place commit comes while vm2's
+/// trial stands on the vector: it is refused and nothing of vm1 changes;
+/// once vm2 has committed, it goes through.
+#[tokio::test]
+async fn an_in_place_commit_before_the_banked_one_is_refused_with_a_manifest_row() {
+    let (node, comps) = mixed_campaign_with_a_manifest_row("row-bad-order").await;
+    let id = machine_mgr::FlashId::new("");
+    let row_before = vm1_row_and_live(&node).0;
+    let bank_before = snapshot(&node.images().join("vm1/bank_a"));
+
+    let err = comps[0].commit_install(&id).await.expect_err("refused");
+    assert!(err.to_string().contains("trial stands"), "{err}");
+    assert_eq!(vm1_row_and_live(&node).0, row_before);
+    assert_eq!(snapshot(&node.images().join("vm1/bank_a")), bank_before);
+    assert!(comps[0].staged_in_place());
+
+    comps[1].commit_install(&id).await.unwrap();
+    comps[0].commit_install(&id).await.unwrap();
+    let (row, live) = vm1_row_and_live(&node);
+    assert_eq!(row, Some(live));
+    assert_eq!(
+        node.launch_gate().identity.release_version.as_deref(),
+        Some("2.0")
+    );
+    assert!(!node.selector.read().unwrap().is_trial());
+}
+
+/// One node verdict over the same registry order commits the banked install
+/// first and the in-place one after: both succeed.
+#[tokio::test]
+async fn one_node_verdict_commits_the_banked_install_before_the_in_place_one() {
+    let (node, comps) = mixed_campaign_with_a_manifest_row("row-verdict").await;
+    let out = crate::sovd::routes::run_verdict(
+        &comps,
+        crate::sovd::routes::Verdict::Commit,
+        sovd_api::Tree::V1,
+        &sovd_api::AppState::new(std::collections::HashMap::new()),
+    )
+    .await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.acted, vec!["vm2".to_string(), "vm1".to_string()]);
+    let (row, live) = vm1_row_and_live(&node);
+    assert_eq!(row, Some(live));
+    assert_eq!(
+        node.launch_gate().identity.release_version.as_deref(),
+        Some("2.0")
+    );
+    assert!(!staged_files_exist(&node));
+    let vm2 = crate::ota::status(&node.nv.lock().unwrap(), slots::VM2).unwrap();
+    assert_eq!((vm2.active_bank, vm2.committed), (Bank::B, true));
+    assert!(!node.selector.read().unwrap().is_trial());
+}
+
 /// The states SOVDd's prepare takes as a settled transfer — copied from
 /// `await_flash_settled` in sovd-api `src/handlers/updates.rs` (tag v0.1.19).
 const SETTLED: &[FlashState] = &[
