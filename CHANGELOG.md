@@ -8,6 +8,24 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-mgr: the node execute, and the members an execute arms named to SOVDd (SOVDd
+  v0.1.24). The component backend implements `execute_members()`: on a node arming it names the
+  prepared siblings of a prepared component, so a `/v1` `PUT …/execute` is refused (409
+  `precondition-not-fulfilled`, naming the member) before any state change while a sibling is
+  still uploading or preparing — before, vm1's update read execute/failed — checks the client's
+  scope over every member (403), and starts the siblings' prepared updates with it: one execute
+  leaves every member awaiting its verdict, and a later execute on a member is accepted (202) and
+  changes nothing. New on `/v1` only: `POST {base}/operations/x-update-execute/executions`
+  (optional `{"nonce"}`, served by `node_verdict_router` under the verdicts' lock) starts every
+  prepared update of the node in one request; `result` is `{"armed", "skipped"}`. 409 with nothing
+  started while a member's update is not prepared (or it has several to execute); 403
+  `insufficient-access-rights` when a present `ClientContext` does not cover a member; 200 with
+  `armed` empty when nothing is prepared; a repeat answers 200 and changes nothing. Single-shot
+  updates take no part. The legacy tree does not serve it; `/v1` docs and the node's operations
+  list carry it. **Host-facing:** pin SOVDd v0.1.24 (all `sovd-*` lines). The node execute's
+  scope check applies when the host mounts `node_verdict_router` behind SOVDd's `require_auth`,
+  as for the verdicts; v0.1.24's `route_capability` asks `UpdateExecute` for it.
+
 - component-mgr / machine-mgr: arming is a node operation. On a coordinator that holds the boot
   vector, an execute of a banked dual-bank update arms every prepared member of the node in one
   step: each member's own execute work runs while the vector holds its seal, then the vector is

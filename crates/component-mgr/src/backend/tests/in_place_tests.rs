@@ -1000,6 +1000,113 @@ async fn a_rename_passes_prepare_and_commits_over_the_updates_wire() {
     assert_eq!(served(&vm1).as_deref(), Some("2.0"));
 }
 
+/// A mixed node over the `/updates` wire: vm1's rename (in place) and vm2's
+/// banked update, both prepared; the node execute starts both in one
+/// request and both await their verdict.
+#[tokio::test]
+async fn the_node_execute_starts_a_rename_and_a_banked_update() {
+    let node = Node::new("wire-mixed");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    let state = sovd_api::AppState::new(HashMap::from([
+        ("vm1".to_string(), vm1.clone() as Arc<dyn DiagnosticBackend>),
+        ("vm2".to_string(), vm2.clone() as Arc<dyn DiagnosticBackend>),
+    ]));
+    let machine = machine_mgr::MachineRegistry::builder(machine_mgr::EntityInfo {
+        id: "node".into(),
+        name: "node".into(),
+        entity_type: "node".into(),
+        description: None,
+        href: "/v1".into(),
+        status: None,
+    })
+    .with(crate::component_adapter::ComponentAdapter::new(vm1.clone()))
+    .with(crate::component_adapter::ComponentAdapter::new(vm2.clone()))
+    .build()
+    .unwrap();
+    let router = sovd_api::create_router(state.clone()).merge(
+        crate::sovd::routes::node_verdict_router(Arc::new(machine), state),
+    );
+    let rootfs: &[u8] = b"new vm2 rootfs";
+    for (component, update, manifest, parts) in [
+        ("vm1", "u-rename", manifest_for("vm1", VM1_PARTS), &[][..]),
+        (
+            "vm2",
+            "u-vm2",
+            manifest_for("vm2", &[("rootfs.img", rootfs)]),
+            &[("rootfs.img", rootfs)][..],
+        ),
+    ] {
+        let base = format!("/v1/components/{component}/updates");
+        let (code, body) = call(
+            &router,
+            "POST",
+            &base,
+            axum::body::Body::from(format!(r#"{{"id":"{update}"}}"#)),
+        )
+        .await;
+        assert_eq!(code, 201, "register {component}: {body}");
+        let uri = format!("{base}/{update}");
+        let (code, body) = call(
+            &router,
+            "PUT",
+            &format!("{uri}/bulk-data/manifest"),
+            axum::body::Body::from(manifest),
+        )
+        .await;
+        assert_eq!(code, 201, "manifest {component}: {body}");
+        for (name, content) in parts {
+            let (code, body) = call(
+                &router,
+                "PUT",
+                &format!("{uri}/bulk-data/{name}"),
+                axum::body::Body::from(content.to_vec()),
+            )
+            .await;
+            assert!(
+                code == 201 || code == 200,
+                "{component} {name}: {code} {body}"
+            );
+        }
+        let (code, body) = call(
+            &router,
+            "PUT",
+            &format!("{uri}/prepare"),
+            Default::default(),
+        )
+        .await;
+        assert_eq!(code, 202, "prepare {component}: {body}");
+        let prepared = status_until(&router, &format!("{uri}/status"), |b| {
+            b["status"] == "completed"
+        })
+        .await;
+        assert_eq!(prepared["phase"], "prepare", "{component}: {prepared}");
+    }
+
+    let (code, body) = call(
+        &router,
+        "POST",
+        "/v1/operations/x-update-execute/executions",
+        axum::body::Body::from("{}"),
+    )
+    .await;
+    assert_eq!(code, 200, "node execute: {body}");
+    assert_eq!(body["result"]["armed"], serde_json::json!(["vm1", "vm2"]));
+    for uri in [
+        "/v1/components/vm1/updates/u-rename/status",
+        "/v1/components/vm2/updates/u-vm2/status",
+    ] {
+        let paused =
+            status_until(&router, uri, |b| b["x-ota-substate"] == "awaiting-verdict").await;
+        assert_eq!(
+            paused["x-ota-substate"], "awaiting-verdict",
+            "{uri}: {paused}"
+        );
+    }
+    assert_eq!(flash_state(&vm1), Some(FlashState::Activated));
+    assert_armed(&node, &vm2, "vm2");
+}
+
 /// A provider (vm1's IVD one, the host's partition one), with in-place
 /// staging as `supports` says and `stage_in_place` left at its `Unsupported`
 /// default — a provider that does not offer it (`supports == false`), or one
@@ -2326,6 +2433,105 @@ async fn an_open_sibling_refuses_the_arming() {
     );
     assert_eq!(node.selector_state(), state, "no store write");
     assert_prepared(&node, &vm1, "vm1");
+}
+
+/// The members named to SOVDd for an execute: a prepared component names its
+/// prepared siblings.
+#[tokio::test]
+async fn execute_members_names_the_prepared_siblings() {
+    let node = Node::new("members-both");
+    let vm1 = prepare_vm1(&node).await;
+    let vm2 = prepare_vm2(&node).await;
+    assert_eq!(vm1.execute_members().unwrap(), ["vm2"]);
+    assert_eq!(vm2.execute_members().unwrap(), ["vm1"]);
+}
+
+/// An open sibling refuses with the arming's message; one without a session
+/// is not a member.
+#[tokio::test]
+async fn execute_members_refuses_an_open_sibling() {
+    let node = Node::new("members-open");
+    let vm1 = prepare_vm1(&node).await;
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    assert_eq!(vm1.execute_members().unwrap(), Vec::<String>::new());
+
+    push_manifest(
+        &vm2,
+        "u-vm2",
+        manifest_for("vm2", &[("rootfs.img", b"new vm2 rootfs")]),
+    )
+    .await;
+    let err = vm1.execute_members().expect_err("vm2 open");
+    assert!(
+        matches!(err, BackendError::Busy(ref m)
+            if m == "arming refused: vm2 not prepared — prepare or delete them first"),
+        "{err:?}"
+    );
+}
+
+/// A component that is not prepared names no member: its execute is its own.
+#[tokio::test]
+async fn execute_members_is_empty_unless_this_component_is_prepared() {
+    let node = Node::new("members-self");
+    let vm2 = prepare_vm2(&node).await;
+
+    // No session.
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    assert_eq!(vm1.execute_members().unwrap(), Vec::<String>::new());
+
+    // An update that may run in place.
+    push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    assert_eq!(
+        vm1.member_state(),
+        machine_mgr::node_update::MemberState::Other
+    );
+    assert_eq!(vm1.execute_members().unwrap(), Vec::<String>::new());
+
+    // Armed.
+    DiagnosticBackend::finalize_flash(&*vm2).await.unwrap();
+    assert_eq!(
+        vm2.member_state(),
+        machine_mgr::node_update::MemberState::Armed
+    );
+    assert_eq!(vm2.execute_members().unwrap(), Vec::<String>::new());
+}
+
+/// Without a node coordinator a component arms alone.
+#[tokio::test]
+async fn execute_members_is_empty_without_a_coordinator() {
+    let node = Node::new("members-alone");
+    let _vm2 = prepare_vm2(&node).await;
+    let vm1 = Arc::new(
+        ComponentBackend::with_options(
+            slots::VM1,
+            node.nv.clone(),
+            Arc::new(Canned {
+                secver: SECVER,
+                release: "2.0",
+            }),
+            ComponentConfig::default(),
+            None,
+            Some(node.images()),
+            Some(node.hsm.clone()),
+        )
+        .with_id("vm1".into())
+        .with_bank_spec(crate::bank_spec::BankSetSpec {
+            dir_name: "vm1".into(),
+        })
+        .with_hsm_crypto(node.crypto.clone())
+        .with_bank_provider(Arc::new(node.provider(slots::VM1, "vm1"))),
+    );
+    push_manifest(&vm1, "u-vm1", manifest_for("vm1", VM1_UPDATE)).await;
+    for (name, content) in VM1_UPDATE {
+        DiagnosticBackend::receive_package_part(&*vm1, name, stream_of(content.to_vec()), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        vm1.member_state(),
+        machine_mgr::node_update::MemberState::Prepared
+    );
+    assert_eq!(vm1.execute_members().unwrap(), Vec::<String>::new());
 }
 
 /// Fails every activation.
