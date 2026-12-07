@@ -32,6 +32,32 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         sovd_core::VerdictScope::Node
     }
 
+    /// The members this component's execute arms with it, named to SOVDd so
+    /// it refuses the execute before any state change while a sibling is
+    /// open, checks the client's scope over every member and starts their
+    /// prepared updates once this one's `finalize_flash` has armed them. The
+    /// same rule as the arming ([`Self::prepared_siblings`]), which checks
+    /// again under the execute lock and stays the authority. None without a
+    /// node arming (no coordinator or no boot vector) or when this component
+    /// is not itself prepared: its execute is then its own.
+    fn execute_members(&self) -> BackendResult<Vec<String>> {
+        let Some(coord) = self
+            .node_coordinator
+            .as_ref()
+            .filter(|c| c.boot_vector().is_some())
+        else {
+            return Ok(Vec::new());
+        };
+        if self.member_state() != machine_mgr::node_update::MemberState::Prepared {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .prepared_siblings(coord)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     // --- Data ---
 
     async fn list_parameters(&self) -> BackendResult<Vec<ParameterInfo>> {

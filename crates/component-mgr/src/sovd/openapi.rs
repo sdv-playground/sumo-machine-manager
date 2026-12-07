@@ -70,6 +70,7 @@ there."
         super::routes::x_update_commit,
         super::routes::x_update_rollback,
         super::routes::x_update_verdict,
+        super::routes::x_update_execute,
         super::pull_update::handle_post,
         super::pull_update::get_pull_update_status,
         doc::x_ota_commit,
@@ -134,8 +135,20 @@ pub fn openapi_json_pretty() -> String {
 #[cfg(feature = "sovd-docs-hook")]
 pub fn capability_extensions() -> sovd_api::CapabilityExtensions {
     let doc = serde_json::to_value(openapi()).expect("OpenApi serializes to JSON");
-    sovd_api::CapabilityExtensions::from_tree_openapi(&doc)
+    let mut extensions = sovd_api::CapabilityExtensions::from_tree_openapi(&doc);
+    // The node execute is served on `/v1` only (`node_verdict_router`).
+    let mut v1_paths = serde_json::Map::new();
+    for rest in V1_ONLY {
+        if let Some(item) = extensions.tree_paths.remove(*rest) {
+            v1_paths.insert(format!("{}{rest}", sovd_api::Tree::V1.base()), item);
+        }
+    }
+    extensions.with_v1_paths(v1_paths)
 }
+
+/// The document's tree-relative paths the routes serve on `/v1` only.
+#[cfg(feature = "sovd-docs-hook")]
+const V1_ONLY: &[&str] = &["/operations/x-update-execute/executions"];
 
 pub(crate) mod doc {
     //! Path carriers for the SOVDd-resident vendor routes: their handlers live

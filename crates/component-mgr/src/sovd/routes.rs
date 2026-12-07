@@ -1096,32 +1096,50 @@ fn verdict_response(
     out: VerdictOutcome,
 ) -> axum::response::Response {
     let failed = !out.errors.is_empty();
-    let mut result = serde_json::Map::new();
-    result.insert(
-        verdict.acted_key().to_string(),
-        serde_json::json!(out.acted),
-    );
-    result.insert("skipped".to_string(), serde_json::json!(out.skipped));
-    let now = chrono::Utc::now();
-    let execution = OperationExecution {
-        execution_id,
-        operation_id: operation_id.to_string(),
-        status: if failed {
-            OperationStatus::Failed
-        } else {
-            OperationStatus::Completed
-        },
-        result: Some(serde_json::Value::Object(result)),
-        error: failed.then(|| out.errors.join("; ")),
-        started_at: now,
-        completed_at: Some(now),
-    };
     let code = if failed && out.all_errors_busy {
         StatusCode::CONFLICT
     } else if failed {
         StatusCode::INTERNAL_SERVER_ERROR
     } else {
         StatusCode::OK
+    };
+    execution_response(
+        code,
+        operation_id,
+        execution_id,
+        nonce,
+        [(verdict.acted_key(), out.acted), ("skipped", out.skipped)],
+        failed.then(|| out.errors.join("; ")),
+    )
+}
+
+/// A node operation's execution, answered with `code`: `result` holds one
+/// list of component ids per key, `error` (if any) makes it a failed one.
+fn execution_response<const N: usize>(
+    code: StatusCode,
+    operation_id: &'static str,
+    execution_id: String,
+    nonce: Option<String>,
+    result: [(&str, Vec<String>); N],
+    error: Option<String>,
+) -> axum::response::Response {
+    let result = result
+        .into_iter()
+        .map(|(key, ids)| (key.to_string(), serde_json::json!(ids)))
+        .collect();
+    let now = chrono::Utc::now();
+    let execution = OperationExecution {
+        execution_id,
+        operation_id: operation_id.to_string(),
+        status: if error.is_some() {
+            OperationStatus::Failed
+        } else {
+            OperationStatus::Completed
+        },
+        result: Some(serde_json::Value::Object(result)),
+        error,
+        started_at: now,
+        completed_at: Some(now),
     };
     (code, Json(VerdictExecution { execution, nonce })).into_response()
 }
@@ -1356,11 +1374,160 @@ pub(crate) async fn x_update_rollback(
     .await
 }
 
+/// Where a node member's update stands for the node execute, read from the
+/// SOVDd update store.
+enum ExecuteCandidate {
+    /// Exactly one update to execute: prepared, failed in execute, or already
+    /// executing (a repeat) — SOVDd's `sole_executable` rule, which
+    /// `AppState::execute_prepared` applies.
+    Executable,
+    /// An update still before its execute and not prepared (registered,
+    /// uploading, preparing, failed to prepare), or several to execute.
+    NotReady(&'static str),
+    /// No update in either state: none registered, or only settled ones.
+    None,
+}
+
+fn execute_candidate(state: &AppState, component_id: &str) -> ExecuteCandidate {
+    use sovd_api::state::{Phase, Status};
+    let store = state.updates.0.lock();
+    let mut executable = 0;
+    let mut open = false;
+    for (key, entry) in store.iter() {
+        if key.component_id() != component_id {
+            continue;
+        }
+        match (entry.phase, entry.status) {
+            (Phase::Prepare, Status::Completed)
+            | (Phase::Execute, Status::Failed)
+            | (Phase::Execute, Status::InProgress) => executable += 1,
+            (Phase::Prepare, _) => open = true,
+            (Phase::Execute, _) => {}
+        }
+    }
+    match executable {
+        0 if open => ExecuteCandidate::NotReady("not prepared"),
+        0 => ExecuteCandidate::None,
+        1 => ExecuteCandidate::Executable,
+        _ => ExecuteCandidate::NotReady("several updates to execute"),
+    }
+}
+
+/// `POST /v1/operations/x-update-execute/executions` — arm every update of
+/// the node transaction in one step, all or none (SOVDd `docs/x-update.md`,
+/// "Per node (operations)"). `/v1` only: the legacy tree arms per update.
+#[utoipa::path(
+    post,
+    path = "/operations/x-update-execute/executions",
+    tag = "x-extensions",
+    request_body(content = VerdictRequest, description = "Optional JSON body: a replay `nonce` echoed in the execution."),
+    responses(
+        (status = 200, description = "Every prepared update of the node started its execute (`result.armed`; `skipped`: members with nothing to execute and single-shot ones, which take no part). A repeat changes nothing.", body = VerdictExecution),
+        (status = 403, description = "The client's scope does not cover every member (`insufficient-access-rights`); nothing started."),
+        (status = 409, description = "A member is not prepared, or a member refused its execute as a conflict; the error names it.", body = VerdictExecution),
+        (status = 500, description = "A member's execute failed to start; `result.armed` lists those started before it.", body = VerdictExecution),
+    ),
+)]
+pub(crate) async fn x_update_execute(
+    machine: Arc<dyn Machine>,
+    state: AppState,
+    client: Option<sovd_api::ClientContext>,
+    req: Option<VerdictRequest>,
+    verdict_lock: Arc<tokio::sync::Mutex<()>>,
+) -> axum::response::Response {
+    const OP: &str = "x-update-execute";
+    // The node operations' lock: no verdict runs while the node arms.
+    let _guard = verdict_lock.lock().await;
+    let nonce = req.and_then(|r| r.nonce);
+    let execution_id = uuid::Uuid::new_v4().to_string();
+
+    // The node transaction's members are the components whose verdict is
+    // settled by the node. A single-shot update commits on its own and takes
+    // no part: it neither blocks the arming nor is started.
+    let mut start = Vec::new();
+    let mut skipped = Vec::new();
+    let mut not_ready = Vec::new();
+    for comp in machine.components() {
+        let id = comp.id();
+        let Ok(backend) = state.get_backend(id) else {
+            continue;
+        };
+        if backend.verdict_scope() != sovd_core::VerdictScope::Node {
+            continue;
+        }
+        if backend.update_shape() == "singleshot" {
+            skipped.push(id.to_string());
+            continue;
+        }
+        match execute_candidate(&state, id) {
+            ExecuteCandidate::Executable => start.push(id.to_string()),
+            ExecuteCandidate::NotReady(why) => not_ready.push(format!("{id}: {why}")),
+            ExecuteCandidate::None => skipped.push(id.to_string()),
+        }
+    }
+    if !not_ready.is_empty() {
+        return execution_response(
+            StatusCode::CONFLICT,
+            OP,
+            execution_id,
+            nonce,
+            [("armed", Vec::new()), ("skipped", Vec::new())],
+            Some(not_ready.join("; ")),
+        );
+    }
+    // The client's scope covers every member armed, as a per-update execute
+    // that arms them checks it.
+    if let Some(uncovered) = client
+        .as_ref()
+        .and_then(|c| start.iter().find(|id| !c.can_access_component(id)))
+    {
+        return sovd_api::ApiError::Forbidden(format!(
+            "node execute refused: no access to component {uncovered}"
+        ))
+        .into_response();
+    }
+
+    // The first banked member's execute arms the rest of the node with it;
+    // the later ones are accepted as repeats or find themselves armed.
+    let mut armed = Vec::new();
+    for id in &start {
+        if let Err(e) = state.execute_prepared(id).await {
+            let code = if matches!(e, sovd_api::ApiError::Conflict(_)) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return execution_response(
+                code,
+                OP,
+                execution_id,
+                nonce,
+                [("armed", armed), ("skipped", skipped)],
+                Some(format!("{id}: {e:?}")),
+            );
+        }
+        armed.push(id.clone());
+    }
+    tracing::info!(armed = ?armed, skipped = ?skipped, "node execute: every prepared member started");
+    execution_response(
+        StatusCode::OK,
+        OP,
+        execution_id,
+        nonce,
+        [("armed", armed), ("skipped", skipped)],
+        None,
+    )
+}
+
 /// The node verdict routes over `machine`'s components. `state` is the
 /// `AppState` the server's SOVDd router is built over (a clone of it): the
 /// verdict settles each member through the update that waits for it there
 /// (`AppState::deliver_verdict`), and reads there which components belong to
-/// the node transaction (their backend's verdict scope).
+/// the node transaction (their backend's verdict scope). On `/v1` it also
+/// serves the node execute ([`x_update_execute`]), under the same lock,
+/// which starts the members' prepared updates there
+/// (`AppState::execute_prepared`). Its client scope check applies when the
+/// host wraps the router in SOVDd's `require_auth`, as for the verdicts.
 pub fn node_verdict_router(machine: Arc<dyn Machine>, state: AppState) -> Router {
     let verdict_lock = Arc::new(tokio::sync::Mutex::new(()));
     // Each route's handler clones what it needs from one shared context.
@@ -1369,7 +1536,8 @@ pub fn node_verdict_router(machine: Arc<dyn Machine>, state: AppState) -> Router
     let rollback_ctx = ctx.clone();
     let alias_ctx = ctx.clone();
     let update_commit_ctx = ctx.clone();
-    let update_rollback_ctx = ctx;
+    let update_rollback_ctx = ctx.clone();
+    let execute_ctx = ctx;
     both_trees([
         (
             "/operations/x-ota-commit-trials/executions",
@@ -1429,6 +1597,27 @@ pub fn node_verdict_router(machine: Arc<dyn Machine>, state: AppState) -> Router
             ),
         ),
     ])
+    // `/v1` only: on the legacy tree the path is not mounted and answers as an
+    // unknown operation does.
+    .route(
+        &format!("{}/operations/x-update-execute/executions", Tree::V1.base()),
+        post(
+            move |client: Option<Extension<sovd_api::ClientContext>>,
+                  req: Option<Json<VerdictRequest>>| {
+                let (machine, state, verdict_lock) = execute_ctx.clone();
+                async move {
+                    x_update_execute(
+                        machine,
+                        state,
+                        client.map(|Extension(c)| c),
+                        req.map(|Json(r)| r),
+                        verdict_lock,
+                    )
+                    .await
+                }
+            },
+        ),
+    )
 }
 
 // The onboard pull-update entry lives in its own module (async, multi-
