@@ -2378,6 +2378,130 @@ async fn a_failing_member_arms_nothing() {
     assert_armed(&node, &vm1, "vm1");
 }
 
+/// Succeeds, and counts its activations.
+struct CountingActivator(Arc<std::sync::atomic::AtomicUsize>);
+impl machine_mgr::BankActivator for CountingActivator {
+    fn activate(&self, _bank_dir: &Path) -> Result<(), machine_mgr::BankActivatorError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// An IVD provider for `id` over `set` with `activator`.
+fn provider_with_activator(
+    node: &Node,
+    set: BankSet,
+    id: &str,
+    activator: Arc<dyn machine_mgr::BankActivator>,
+) -> Arc<dyn BankProvider> {
+    Arc::new(
+        IvdBankProvider::new(
+            node.nv.clone(),
+            set,
+            false,
+            Some(node.images()),
+            id.into(),
+            Some(node.hsm.clone()),
+            Some(activator),
+            Some(node.selector.clone()),
+        )
+        .with_hsm_crypto(node.crypto.clone())
+        .with_component_id(id),
+    )
+}
+
+#[tokio::test]
+async fn a_failing_member_undoes_the_siblings_armed_before_it() {
+    let node = Node::new("arm-fail-third");
+    // A third banked member on the OS slot, committed on A like the others.
+    {
+        let mut nv = node.nv.lock().unwrap();
+        let mut boot = nv.read_boot_state().unwrap();
+        boot.banks[slots::OS.as_index()].active_bank = Bank::A;
+        boot.banks[slots::OS.as_index()].committed = true;
+        nv.write_boot_state(&mut boot).unwrap();
+        let mut meta = NvFwMeta {
+            fw_secver: SECVER,
+            min_security_ver: SECVER,
+            gen: 1,
+            ..Default::default()
+        };
+        nv.write_fw_meta(slots::OS, Bank::A, &mut meta).unwrap();
+    }
+    write_bank(
+        &node.images().join("os/bank_a"),
+        &[("rootfs.img", b"os rootfs")],
+    );
+    node.selector
+        .write()
+        .unwrap()
+        .stage("os", Bank::A, BTreeMap::new());
+    node.selector.write().unwrap().seal(None).unwrap();
+    node.selector.write().unwrap().commit().unwrap();
+
+    // Registry order: vm1 (the initiator), vm2 (arms), os (fails).
+    let vm1 = prepare_vm1(&node).await;
+    let armed_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let vm2 = prepare_vm2_with(
+        &node,
+        provider_with_activator(
+            &node,
+            slots::VM2,
+            "vm2",
+            Arc::new(CountingActivator(armed_calls.clone())),
+        ),
+    )
+    .await;
+    let os = node.backend_with(
+        slots::OS,
+        "os",
+        Canned {
+            secver: SECVER,
+            release: "7.0",
+        },
+        provider_with_activator(&node, slots::OS, "os", Arc::new(FailingActivator)),
+    );
+    let rootfs: &[u8] = b"new os rootfs";
+    push_manifest(&os, "u-os", manifest_for("os", &[("rootfs.img", rootfs)])).await;
+    DiagnosticBackend::receive_package_part(&*os, "rootfs.img", stream_of(rootfs.to_vec()), None)
+        .await
+        .unwrap();
+    assert_prepared(&node, &vm1, "vm1");
+    assert_prepared(&node, &vm2, "vm2");
+    assert_prepared(&node, &os, "os");
+    let before = node.store.write_count();
+
+    let err = DiagnosticBackend::finalize_flash(&*vm1)
+        .await
+        .expect_err("the arming fails");
+    assert!(
+        matches!(err, BackendError::Internal(ref m) if m.contains("failed at os")),
+        "{err:?}"
+    );
+
+    // vm2 armed before os failed ...
+    assert_eq!(
+        armed_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "vm2's arm ran before the failure"
+    );
+    // ... and is prepared again, as is the initiator.
+    assert_eq!(node.store.write_count(), before, "no store write");
+    for (b, id) in [(&vm1, "vm1"), (&vm2, "vm2"), (&os, "os")] {
+        assert_prepared(&node, b, id);
+        assert!(
+            matches!(
+                *b.flash_session.lock().unwrap(),
+                Some(FlashSessionState::Complete)
+            ),
+            "{id}: session complete"
+        );
+        assert!(!b.bank_provider.banks().unwrap().in_trial, "{id}");
+    }
+    assert_no_rows_staged(&node);
+    assert!(!node.coord.is_arming());
+}
+
 #[tokio::test]
 async fn a_failing_seal_arms_nothing_and_a_retry_arms_both() {
     let node = Node::new("arm-seal-fail");
