@@ -74,6 +74,11 @@ pub trait BootRecord: Send + Sync {
     fn legacy_transaction(&self) -> Result<Option<(u64, Transaction)>, SelectorError> {
         Ok(None)
     }
+    /// The rows staged for an [`activate`](Self::activate) were dropped
+    /// without it: a node arming failed or was cut. A record that keeps staged
+    /// state of its own between a stage and `activate` drops it here. Nothing
+    /// on the medium changed. A no-op by default.
+    fn discard_staged(&self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -597,6 +602,10 @@ impl<R: BootRecord + Clone> SelectorStore for RecordSelectorStore<R> {
     ) -> Result<(), SelectorError> {
         self.files
             .write_blob(TRANSACTION, &self.sign_header(generation, header)?)
+    }
+
+    fn discard_staged(&self) {
+        self.record.discard_staged();
     }
 }
 
@@ -1930,6 +1939,62 @@ mod tests {
         assert!(matches!(store.read_primary(), Err(SelectorError::Io(_))));
         assert!(store.read_secondary().is_ok(), "`committed` still reads");
         assert!(store.commit().is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- dropped staged rows reach the record ---
+
+    /// An in-memory record that counts [`BootRecord::discard_staged`] calls.
+    #[cfg(feature = "test-seams")]
+    #[derive(Clone)]
+    struct DiscardCountingRecord {
+        inner: InMemoryBootRecord,
+        discards: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "test-seams")]
+    impl BootRecord for DiscardCountingRecord {
+        fn routes(&self, component_id: &str) -> bool {
+            self.inner.routes(component_id)
+        }
+        fn read(&self, copy: RecordCopy) -> Result<Option<BootVector>, SelectorError> {
+            self.inner.read(copy)
+        }
+        fn activate(&self, rows: &BTreeMap<String, ComponentEntry>) -> Result<u64, SelectorError> {
+            self.inner.activate(rows)
+        }
+        fn commit(&self) -> Result<(), SelectorError> {
+            self.inner.commit()
+        }
+        fn rollback(&self) -> Result<u64, SelectorError> {
+            self.inner.rollback()
+        }
+        fn discard_staged(&self) {
+            self.discards
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn discard_staged_reaches_the_record_and_writes_nothing() {
+        let dir = temp_path("discard-staged");
+        let record = DiscardCountingRecord {
+            inner: InMemoryBootRecord::routing(["os"]),
+            discards: Arc::default(),
+        };
+        let store = RecordSelectorStore::over(record.clone(), &dir, Box::new(TestSigner));
+        store
+            .activate(&vector(Bank::A, Bank::A), &header())
+            .unwrap();
+        store.commit().unwrap();
+        let (writes, files) = (record.inner.write_count(), snapshot(&dir));
+
+        store.discard_staged();
+        assert_eq!(record.discards.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(record.inner.write_count(), writes, "no record write");
+        assert_eq!(snapshot(&dir), files, "no side file written");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
