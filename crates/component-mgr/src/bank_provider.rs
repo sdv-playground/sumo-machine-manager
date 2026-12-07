@@ -93,6 +93,11 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     /// The node's current boot id, recorded in the boot vector's transaction
     /// header when `activate` arms a trial. `None` = unknown (stored as zero).
     node_boot_id: Option<String>,
+    /// Whether this component's boot-vector row is the digest of its bank's
+    /// manifest (one image, [`hsm::ivd::IVD_MANIFEST_FILE`]) instead of the
+    /// manifest's per-file list. Set via
+    /// [`with_manifest_row`](Self::with_manifest_row); default off.
+    manifest_row: bool,
 }
 
 impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
@@ -139,6 +144,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             running_bank: Mutex::new(running_bank),
             selector,
             node_boot_id: None,
+            manifest_row: false,
         }
     }
 
@@ -163,6 +169,21 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// Key this provider's boot-vector entry by `id` (the component id).
     pub fn with_component_id(mut self, id: impl Into<String>) -> Self {
         self.component_id = id.into();
+        self
+    }
+
+    /// Keep the manifest digest as this component's boot-vector row. Default off.
+    ///
+    /// On: the row is one image, [`hsm::ivd::IVD_MANIFEST_FILE`] with the size
+    /// and SHA-256 of the bank's manifest bytes, and it follows the manifest —
+    /// `activate` seals it, a disable re-pins it to the sentinel (when no
+    /// trial stands), a commit in place pins the staged manifest before its
+    /// renames. [`check_manifest_row`] compares a bank with it before launch;
+    /// [`settle_manifest_row`](Self::settle_manifest_row) is the start-up step.
+    /// What the bank reports (`banks`, identity, SOVD) still comes from the
+    /// manifest's per-file list.
+    pub fn with_manifest_row(mut self, on: bool) -> Self {
+        self.manifest_row = on;
         self
     }
 
@@ -253,9 +274,199 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// The images sealed into `bank`, by part name, for its boot-vector entry.
-    /// See [`read_bank`](Self::read_bank).
+    /// See [`read_bank`](Self::read_bank). With a manifest row, the one entry
+    /// naming the live manifest ([`manifest_row_images`]).
     fn sealed_images(&self, bank: Bank) -> BTreeMap<String, ImageEntry> {
+        if self.manifest_row {
+            return self
+                .target_bank_dir(bank)
+                .map(|dir| manifest_row_images(&dir))
+                .unwrap_or_default();
+        }
         self.read_bank(bank).images
+    }
+
+    /// Seal `images` as this component's row on `bank` and commit the boot
+    /// vector — stage, seal, commit — with NV locked first and the vector
+    /// write-locked throughout, the order [`commit`](BankProvider::commit)
+    /// takes them in. Both the seal and the commit are proven possible before
+    /// the first write. [`Pinned::Held`], nothing written, while the vector
+    /// is not quiet ([`vector_busy`]). No selector: nothing to pin.
+    fn pin_row(
+        &self,
+        bank: Bank,
+        images: BTreeMap<String, ImageEntry>,
+    ) -> Result<Pinned, BankError> {
+        let Some(sel) = &self.selector else {
+            return Ok(Pinned::Done);
+        };
+        let nv = self
+            .nv
+            .lock()
+            .map_err(|_| BankError::Failed("nv lock poisoned".into()))?;
+        let mut g = sel.write().expect("selector poisoned");
+        if let Some(why) = vector_busy(&g, nv.read_update_session()) {
+            return Ok(Pinned::Held(why));
+        }
+        let fail = |what: &str, e: machine_mgr::system_bank_state::SelectorError| {
+            BankError::Failed(format!(
+                "boot-vector row of {} {what}: {e}",
+                self.component_id
+            ))
+        };
+        g.check_activate(
+            &self.component_id,
+            bank,
+            images.clone(),
+            self.node_boot_id.as_deref(),
+        )
+        .map_err(|e| fail("cannot be sealed — nothing written", e))?;
+        g.check_commit()
+            .map_err(|e| fail("cannot be committed — nothing written", e))?;
+        g.stage(&self.component_id, bank, images);
+        g.seal(self.node_boot_id.as_deref())
+            .map_err(|e| fail("not sealed", e))?;
+        // A failure here leaves the row sealed in a trial of its own, which
+        // NV does not hold: the next start's seed completes the commit.
+        g.commit().map_err(|e| {
+            fail(
+                "sealed but not committed (the next start completes the commit)",
+                e,
+            )
+        })?;
+        tracing::info!(
+            component = %self.component_id,
+            bank = ?bank,
+            generation = g.generation(),
+            "boot-vector row pinned to the bank's manifest"
+        );
+        Ok(Pinned::Done)
+    }
+
+    /// Whether this component's boot-vector row names the manifest staged in
+    /// place in `bank_dir`.
+    fn row_names_staged(&self, bank_dir: &Path) -> bool {
+        let Some(sel) = &self.selector else {
+            return false;
+        };
+        let row = sel
+            .read()
+            .expect("selector poisoned")
+            .entry(&self.component_id)
+            .and_then(manifest_row_image);
+        matches!(
+            (row, hsm::ivd::staged_manifest_digest(bank_dir)),
+            (Some(row), Ok(Some((size, sha256)))) if row == ImageEntry { size, sha256 }
+        )
+    }
+
+    /// Start-up step for a provider with a manifest row
+    /// ([`with_manifest_row`](Self::with_manifest_row)); a no-op otherwise.
+    /// Run once when the provider is built, before anything launches.
+    ///
+    /// Nothing while the vector is not quiet (a trial stands, or a restart a
+    /// rollback owes is still recorded). Otherwise, by what
+    /// [`check_manifest_row`] says of the active bank:
+    /// - `Staged` — an in-place commit cut after its vector commit: its
+    ///   renames are finished;
+    /// - `Unpinned` with an old-shape row (a missing row is left to the
+    ///   start-up seed), or `Disabled` with a row that names another
+    ///   manifest: the live manifest's signature is
+    ///   verified and its digest pinned; a manifest that does not verify
+    ///   leaves the row as it is;
+    /// - `Live`: nothing; a mismatch is left for the launch gate to refuse.
+    ///
+    /// Every failure is logged and `Ok`: the launch gate decides on the bank.
+    pub fn settle_manifest_row(&self) -> Result<(), BankError> {
+        let Some(sel) = self.selector.as_ref().filter(|_| self.manifest_row) else {
+            return Ok(());
+        };
+        let bank = self.active_bank();
+        let Some(dir) = self.target_bank_dir(bank) else {
+            return Ok(());
+        };
+        let row = {
+            let g = sel.read().expect("selector poisoned");
+            if g.is_trial() {
+                tracing::info!(component = %self.component_id, "manifest row not settled: a trial stands");
+                return Ok(());
+            }
+            g.entry(&self.component_id).cloned()
+        };
+        let state = match check_manifest_row(row.as_ref(), &dir) {
+            Ok(state) => state,
+            Err(ManifestRowError::Mismatch { row, manifest }) => {
+                tracing::warn!(
+                    component = %self.component_id,
+                    row = %hex::encode(row),
+                    manifest = %hex::encode(manifest),
+                    "manifest row names another manifest — left for the launch gate"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::info!(component = %self.component_id, error = %e, "manifest row not settled");
+                return Ok(());
+            }
+        };
+        let pin = match state {
+            ManifestRow::Live => false,
+            ManifestRow::Staged => {
+                match hsm::ivd::commit_staged(&dir) {
+                    Ok(_) => tracing::warn!(
+                        component = %self.component_id,
+                        bank_dir = %dir.display(),
+                        "commit in place cut after its boot-vector commit — finished"
+                    ),
+                    Err(e) => tracing::error!(
+                        component = %self.component_id,
+                        error = %e,
+                        "commit in place cut after its boot-vector commit could not be finished"
+                    ),
+                }
+                false
+            }
+            // A missing row is the start-up seed's to add, at the bank NV
+            // names; only an existing row is converted.
+            ManifestRow::Unpinned => row.is_some(),
+            ManifestRow::Disabled => {
+                let live = manifest_row_images(&dir);
+                row.as_ref().and_then(manifest_row_image)
+                    != live.get(hsm::ivd::IVD_MANIFEST_FILE).copied()
+            }
+        };
+        if !pin {
+            return Ok(());
+        }
+        let verified = match self.hsm_crypto.as_ref() {
+            Some(crypto) => hsm::ivd::read_manifest_verified(crypto.as_ref(), &dir)
+                .map_err(|e| e.to_string())
+                .and_then(|m| {
+                    (state != ManifestRow::Disabled || hsm::ivd::is_disabled_manifest(&m))
+                        .then_some(())
+                        .ok_or_else(|| "the manifest changed while it was read".to_string())
+                }),
+            None => Err("no HSM crypto handle to verify with".to_string()),
+        };
+        if let Err(e) = verified {
+            tracing::warn!(
+                component = %self.component_id,
+                bank_dir = %dir.display(),
+                error = %e,
+                "manifest does not verify — boot-vector row left as it is"
+            );
+            return Ok(());
+        }
+        match self.pin_row(bank, manifest_row_images(&dir)) {
+            Ok(Pinned::Done) => {}
+            Ok(Pinned::Held(why)) => {
+                tracing::info!(component = %self.component_id, reason = why, "manifest row not settled")
+            }
+            Err(e) => {
+                tracing::warn!(component = %self.component_id, error = %e, "manifest row not settled")
+            }
+        }
+        Ok(())
     }
 
     /// Whether [`activate`](BankProvider::activate) of `bank` can seal the
@@ -1344,6 +1555,24 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         hsm::ivd::sign_disabled_record_crypto(crypto.as_ref(), &bank_dir, gen, identity)
             .map_err(|e| BankError::Failed(format!("ivd disable {bank_id}: {e}")))?;
         tracing::info!(bank_id = %bank_id, gen, "ivd disable record written");
+        // The row follows the sentinel when the vector is quiet. The disable
+        // stands without it — a sentinel needs no row's consent — so a row
+        // left behind is logged and re-pinned at the next start.
+        if self.manifest_row {
+            match self.pin_row(bank, manifest_row_images(&bank_dir)) {
+                Ok(Pinned::Done) => {}
+                Ok(Pinned::Held(why)) => tracing::info!(
+                    bank_id = %bank_id,
+                    reason = why,
+                    "boot-vector row left on the replaced manifest — re-pinned at the next start"
+                ),
+                Err(e) => tracing::warn!(
+                    bank_id = %bank_id,
+                    error = %e,
+                    "boot-vector row left on the replaced manifest — re-pinned at the next start"
+                ),
+            }
+        }
         Ok(())
     }
 
@@ -1462,8 +1691,27 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         Ok(())
     }
 
+    /// With a manifest row, the boot vector is the commit point: the row is
+    /// pinned to the staged manifest first, then the staged pair renamed over
+    /// the live one. A cut between the two leaves a bank the launch check
+    /// reads as [`ManifestRow::Staged`]; the next start finishes the renames.
     fn commit_in_place(&self) -> Result<(), BankError> {
         let dir = self.in_place_dir()?;
+        if self.manifest_row {
+            let staged = hsm::ivd::staged_manifest_digest(&dir)
+                .map_err(|e| BankError::Failed(format!("commit in place: {e}")))?;
+            if let Some((size, sha256)) = staged {
+                let images = BTreeMap::from([(
+                    hsm::ivd::IVD_MANIFEST_FILE.to_string(),
+                    ImageEntry { size, sha256 },
+                )]);
+                if let Pinned::Held(why) = self.pin_row(self.active_bank(), images)? {
+                    return Err(BankError::Failed(format!(
+                        "commit in place: {why} — nothing committed; retry once it is resolved"
+                    )));
+                }
+            }
+        }
         match hsm::ivd::commit_staged(&dir) {
             Ok(true) => {
                 tracing::info!(component = %self.component_id, bank_dir = %dir.display(), "update staged in place committed");
@@ -1477,8 +1725,20 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     /// Removes the staged pair only: the bank's content and live pair stay.
+    /// With a manifest row that already names the staged manifest, the commit
+    /// in place passed its commit point: it is finished instead, and, as
+    /// `hsm::ivd::discard_staged` does for a cut commit, nothing is staged to
+    /// roll back.
     fn rollback_in_place(&self) -> Result<(), BankError> {
         let dir = self.in_place_dir()?;
+        if self.manifest_row && self.row_names_staged(&dir) {
+            hsm::ivd::commit_staged(&dir)
+                .map_err(|e| BankError::Failed(format!("roll back in place: {e}")))?;
+            tracing::warn!(component = %self.component_id, bank_dir = %dir.display(), "update staged in place was already committed in the boot vector — commit finished, nothing rolled back");
+            return Err(BankError::Failed(
+                "roll back in place: nothing staged in place".into(),
+            ));
+        }
         match hsm::ivd::discard_staged(&dir) {
             Ok(true) => {
                 tracing::info!(component = %self.component_id, bank_dir = %dir.display(), "update staged in place rolled back");
@@ -1593,6 +1853,138 @@ fn served_manifest(bank_dir: &Path) -> Result<hsm::ivd::VerifiedManifest, hsm::i
         ),
     }
     hsm::ivd::read_manifest_unverified(bank_dir)
+}
+
+/// The boot-vector row images naming `bank_dir`'s live manifest: one entry,
+/// [`hsm::ivd::IVD_MANIFEST_FILE`], with the manifest's size and SHA-256.
+/// Empty when the manifest cannot be read (a never-sealed bank), as the
+/// per-file row of such a bank is.
+fn manifest_row_images(bank_dir: &Path) -> BTreeMap<String, ImageEntry> {
+    match hsm::ivd::manifest_digest(bank_dir) {
+        Ok((size, sha256)) => BTreeMap::from([(
+            hsm::ivd::IVD_MANIFEST_FILE.to_string(),
+            ImageEntry { size, sha256 },
+        )]),
+        Err(e) => {
+            tracing::debug!(
+                bank_dir = %bank_dir.display(),
+                error = %e,
+                "no manifest to digest — no images recorded for this bank"
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+/// The manifest a row names, if it is a manifest row.
+fn manifest_row_image(row: &machine_mgr::ComponentEntry) -> Option<ImageEntry> {
+    row.images.get(hsm::ivd::IVD_MANIFEST_FILE).copied()
+}
+
+/// What [`IvdBankProvider::pin_row`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pinned {
+    /// The row is sealed and committed (or there is no boot vector).
+    Done,
+    /// Nothing written: the vector is not quiet, for the reason given.
+    Held(&'static str),
+}
+
+/// Why the boot vector cannot be re-sealed for a row alone, or `None` when it
+/// can. A seal arms a new transaction header and its commit settles the whole
+/// vector, so neither may run while a trial stands (it would commit that
+/// trial without its verdict), nor while the header records a rollback and
+/// the update session still owes a node restart: the start-up repairs and the
+/// owed-restart report read that header until the restart is released.
+fn vector_busy(
+    vector: &machine_mgr::system_bank_state::SystemBankManager,
+    session: Option<nv_store::types::NvUpdateSession>,
+) -> Option<&'static str> {
+    use machine_mgr::system_bank_state::Outcome;
+    if vector.is_trial() {
+        return Some("a boot-vector trial stands");
+    }
+    let rolled_back = vector
+        .transaction()
+        .and_then(|t| t.resolution)
+        .is_some_and(|r| r.outcome == Outcome::RolledBack);
+    if rolled_back && session.is_some_and(|s| s.reboot_pending()) {
+        return Some("a rollback still owes the node restart");
+    }
+    None
+}
+
+/// What [`check_manifest_row`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestRow {
+    /// The row names no manifest (absent, or a per-file row): nothing to compare.
+    Unpinned,
+    /// The row names the bank's live manifest.
+    Live,
+    /// The row names the manifest staged in place: a commit in place cut
+    /// after its boot-vector commit, before its renames.
+    Staged,
+    /// The bank's live manifest is the disable sentinel. A sentinel only ever
+    /// disables, so it needs no row's consent.
+    Disabled,
+}
+
+/// Why [`check_manifest_row`] refuses a bank.
+#[derive(Debug)]
+pub enum ManifestRowError {
+    /// The row names a manifest the bank does not hold, live or staged.
+    Mismatch { row: [u8; 32], manifest: [u8; 32] },
+    /// The bank's manifest could not be read.
+    Manifest(hsm::ivd::IvdError),
+}
+
+impl std::fmt::Display for ManifestRowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mismatch { row, manifest } => write!(
+                f,
+                "boot-vector row names manifest {} but the bank holds {}",
+                hex::encode(row),
+                hex::encode(manifest)
+            ),
+            Self::Manifest(e) => write!(f, "bank manifest unreadable: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestRowError {}
+
+/// Compare the bank about to launch (`bank_dir`) with its boot-vector row
+/// (`row`, the vector's entry for the component). Read-only, no HSM: the
+/// launch gate still verifies the bank itself. In order: a live disable
+/// sentinel is [`ManifestRow::Disabled`] whatever the row says; a row that
+/// names no manifest is [`ManifestRow::Unpinned`]; a row naming the live
+/// manifest (size and digest) is [`ManifestRow::Live`], one naming the
+/// manifest staged in place [`ManifestRow::Staged`]; anything else is
+/// [`ManifestRowError::Mismatch`].
+pub fn check_manifest_row(
+    row: Option<&machine_mgr::ComponentEntry>,
+    bank_dir: &Path,
+) -> Result<ManifestRow, ManifestRowError> {
+    let live = hsm::ivd::read_manifest_unverified(bank_dir).map_err(ManifestRowError::Manifest)?;
+    if hsm::ivd::is_disabled_manifest(&live.manifest) {
+        return Ok(ManifestRow::Disabled);
+    }
+    let Some(pinned) = row.and_then(manifest_row_image) else {
+        return Ok(ManifestRow::Unpinned);
+    };
+    let (size, sha256) = hsm::ivd::manifest_digest(bank_dir).map_err(ManifestRowError::Manifest)?;
+    if pinned == (ImageEntry { size, sha256 }) {
+        return Ok(ManifestRow::Live);
+    }
+    let staged = hsm::ivd::staged_manifest_digest(bank_dir).map_err(ManifestRowError::Manifest)?;
+    if staged.is_some_and(|(size, sha256)| pinned == ImageEntry { size, sha256 }) {
+        return Ok(ManifestRow::Staged);
+    }
+    Err(ManifestRowError::Mismatch {
+        row: pinned.sha256,
+        manifest: sha256,
+    })
 }
 
 /// The report-only [`InstalledFirmware`] of `bank` from its manifest `vm`.
@@ -3056,5 +3448,744 @@ mod tests {
         signer.set(SignerMode::Ok);
         p.rollback().expect("rollback");
         assert_eq!(nv_bank_state(&nv, set), (Bank::A, true));
+    }
+
+    // --- a boot-vector row that names the bank's manifest ---
+
+    /// `vm1` on a boot record routing it: committed on A with an old-shape
+    /// (empty) row, bank A signed at gen 1, NV committed on A. One SimHsm
+    /// keystore signs every bank.
+    struct RowRig {
+        _tmp: tempfile::TempDir,
+        images: PathBuf,
+        vector: PathBuf,
+        keystore: PathBuf,
+        hsm: hsm_sim_backend::SimHsm,
+        record: nv_store::InMemoryBootRecord,
+        nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
+        selector: SharedSystemBankState,
+    }
+
+    impl RowRig {
+        fn new(name: &str) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let images = tmp.path().join("images");
+            let vector = tmp.path().join("vector");
+            let (hsm, keystore) = provisioned_sim(&format!("row-{name}"));
+            let record = nv_store::InMemoryBootRecord::routing(["vm1"]);
+            let selector = record_selector(&record, &vector);
+            {
+                let mut g = selector.write().unwrap();
+                g.stage("vm1", Bank::A, BTreeMap::new());
+                assert!(g.seal(None).unwrap());
+                g.commit().unwrap();
+            }
+            let nv = nv_with_active(slots::VM1, Bank::A);
+            {
+                let mut nv = nv.lock().unwrap();
+                let mut state = nv.read_boot_state().unwrap();
+                state.banks[slots::VM1.as_index()].committed = true;
+                nv.write_boot_state(&mut state).unwrap();
+            }
+            let rig = Self {
+                _tmp: tmp,
+                images,
+                vector,
+                keystore,
+                hsm,
+                record,
+                nv,
+                selector,
+            };
+            rig.fill(Bank::A, b"kernel one", 1);
+            rig
+        }
+
+        fn bank(&self, bank: Bank) -> PathBuf {
+            self.images.join("vm1").join(bank_dir_name(bank))
+        }
+
+        /// Write `kernel` into `bank` and sign it at `gen`.
+        fn fill(&self, bank: Bank, kernel: &[u8], gen: u64) {
+            let dir = self.bank(bank);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("kernel"), kernel).unwrap();
+            hsm::ivd::sign_bank_crypto(&self.hsm, &dir, gen, hsm::ivd::IvdIdentity::default())
+                .unwrap();
+        }
+
+        fn provider(&self, manifest_row: bool) -> IvdBankProvider<MemBlockDevice> {
+            let hsm: Arc<Mutex<dyn hsm::HsmProvider>> = Arc::new(Mutex::new(
+                hsm_sim_backend::SimHsm::new(self.keystore.clone()),
+            ));
+            IvdBankProvider::new(
+                Arc::clone(&self.nv),
+                slots::VM1,
+                false,
+                Some(self.images.clone()),
+                "vm1".into(),
+                Some(hsm),
+                None,
+                Some(Arc::clone(&self.selector)),
+            )
+            .with_hsm_crypto(Arc::new(hsm_sim_backend::SimHsm::new(
+                self.keystore.clone(),
+            )))
+            .with_node_boot_id(Some("boot-1".into()))
+            .with_manifest_row(manifest_row)
+        }
+
+        /// The manifest `vm1`'s booted row names, if it names one.
+        fn row(&self) -> Option<ImageEntry> {
+            self.selector
+                .read()
+                .unwrap()
+                .entry("vm1")
+                .and_then(manifest_row_image)
+        }
+
+        fn committed_row(&self) -> Option<ImageEntry> {
+            self.selector
+                .read()
+                .unwrap()
+                .committed_entry("vm1")
+                .and_then(manifest_row_image)
+        }
+
+        /// What a node start reads: a manager loaded again over the record.
+        fn reload(&mut self) {
+            self.selector = record_selector(&self.record, &self.vector);
+        }
+
+        /// Both record copies and every side file.
+        fn vector_state(
+            &self,
+        ) -> (
+            Option<nv_store::BootVector>,
+            Option<nv_store::BootVector>,
+            BTreeMap<String, Vec<u8>>,
+        ) {
+            use nv_store::{BootRecord, RecordCopy};
+            (
+                self.record.read(RecordCopy::Primary).unwrap(),
+                self.record.read(RecordCopy::Secondary).unwrap(),
+                snapshot(&self.vector),
+            )
+        }
+
+        /// Another component's update armed as a vector trial.
+        fn other_in_trial(&self) {
+            let mut g = self.selector.write().unwrap();
+            g.stage("vm2", Bank::B, BTreeMap::new());
+            assert!(g.seal(Some("boot-1")).unwrap());
+            assert!(g.is_trial());
+        }
+
+        /// Pin `vm1`'s row on A to the manifest staged in place — the
+        /// in-place commit's vector step, without its renames.
+        fn pin_staged(&self, p: &IvdBankProvider<MemBlockDevice>) {
+            let (size, sha256) = hsm::ivd::staged_manifest_digest(&self.bank(Bank::A))
+                .unwrap()
+                .unwrap();
+            let images = BTreeMap::from([(
+                hsm::ivd::IVD_MANIFEST_FILE.to_string(),
+                ImageEntry { size, sha256 },
+            )]);
+            assert_eq!(p.pin_row(Bank::A, images).unwrap(), Pinned::Done);
+        }
+
+        fn stage_rename(&self, p: &IvdBankProvider<MemBlockDevice>) {
+            let identity = FirmwareIdentity {
+                name: Some("renamed".into()),
+                ..Default::default()
+            };
+            p.stage_in_place(identity, &["kernel".to_string()], Some("u2"))
+                .expect("stage in place");
+        }
+    }
+
+    impl Drop for RowRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.keystore);
+        }
+    }
+
+    /// The row a bank's live manifest makes.
+    fn live_row(dir: &Path) -> ImageEntry {
+        let (size, sha256) = hsm::ivd::manifest_digest(dir).unwrap();
+        ImageEntry { size, sha256 }
+    }
+
+    fn manifest_entry(bank: Bank, image: ImageEntry) -> machine_mgr::ComponentEntry {
+        machine_mgr::ComponentEntry::new(
+            bank,
+            BTreeMap::from([(hsm::ivd::IVD_MANIFEST_FILE.to_string(), image)]),
+        )
+    }
+
+    /// Without the opt-in the row is the per-file list, and a disable or a
+    /// commit in place writes nothing to the boot vector — both copies and
+    /// every side file stay byte-for-byte what they were.
+    #[test]
+    fn a_provider_without_manifest_row_is_unchanged() {
+        let rig = RowRig::new("off");
+        let p = rig.provider(false);
+        rig.fill(Bank::B, b"kernel two", 2);
+        p.activate(Bank::B).expect("activate B");
+        rig.selector.write().unwrap().commit().unwrap();
+        let entry = rig.selector.read().unwrap().entry("vm1").cloned().unwrap();
+        assert_eq!(
+            entry.images.keys().collect::<Vec<_>>(),
+            vec!["kernel"],
+            "the per-file row"
+        );
+
+        rig.stage_rename(&p);
+        let before = rig.vector_state();
+        p.commit_in_place().expect("commit in place");
+        assert_eq!(rig.vector_state(), before, "commit in place writes no row");
+        p.settle_manifest_row().unwrap();
+        assert_eq!(rig.vector_state(), before, "settle is a no-op");
+
+        p.write_disabled_record(Bank::B, 3).expect("disable");
+        assert_eq!(rig.vector_state(), before, "a disable writes no row");
+    }
+
+    #[test]
+    fn activate_stages_one_manifest_entry_when_opted_in() {
+        let rig = RowRig::new("activate");
+        let p = rig.provider(true);
+        rig.fill(Bank::B, b"kernel two", 2);
+        p.activate(Bank::B).expect("activate B");
+
+        let g = rig.selector.read().unwrap();
+        assert_eq!(
+            g.entry("vm1").unwrap(),
+            &manifest_entry(Bank::B, live_row(&rig.bank(Bank::B)))
+        );
+        assert!(g.component_in_trial("vm1"));
+    }
+
+    /// The row round-trips through the record and its side files, and the
+    /// trial structure (booted vs committed entry) clears on commit.
+    #[test]
+    fn component_in_trial_clears_after_commit_with_a_manifest_row() {
+        let mut rig = RowRig::new("trial");
+        let p = rig.provider(true);
+        ota::install(
+            &mut rig.nv.lock().unwrap(),
+            slots::VM1,
+            b"img",
+            &ota::ImageMeta::default(),
+            false,
+        )
+        .unwrap();
+        rig.fill(Bank::B, b"kernel two", 2);
+        p.activate(Bank::B).expect("activate B");
+        assert!(rig.selector.read().unwrap().component_in_trial("vm1"));
+        p.commit().expect("commit");
+        assert!(!rig.selector.read().unwrap().component_in_trial("vm1"));
+
+        rig.reload();
+        let g = rig.selector.read().unwrap();
+        assert!(!g.component_in_trial("vm1"));
+        assert!(!g.is_trial());
+        assert_eq!(
+            g.committed_entry("vm1").unwrap(),
+            &manifest_entry(Bank::B, live_row(&rig.bank(Bank::B)))
+        );
+    }
+
+    #[test]
+    fn banks_still_report_per_file_images_with_a_manifest_row() {
+        let rig = RowRig::new("banks");
+        let p = rig.provider(true);
+        rig.fill(Bank::B, b"kernel two", 2);
+        p.activate(Bank::B).expect("activate B");
+
+        let banks = p.banks().unwrap();
+        assert_eq!(banks.active.bank, Bank::B);
+        assert_eq!(
+            banks.active.images,
+            BTreeMap::from([(
+                "kernel".to_string(),
+                ImageEntry {
+                    size: b"kernel two".len() as u64,
+                    sha256: {
+                        use sha2::{Digest, Sha256};
+                        Sha256::digest(b"kernel two").into()
+                    },
+                },
+            )])
+        );
+        assert_eq!(
+            banks.inactive.unwrap().images.keys().collect::<Vec<_>>(),
+            vec!["kernel"]
+        );
+        let installed = p.read_installed(Bank::B).unwrap();
+        assert_eq!(installed.files.len(), 1);
+        assert_eq!(installed.files[0].name, "kernel");
+    }
+
+    #[test]
+    fn disable_moves_the_row_to_the_sentinel_digest_in_both_copies() {
+        let mut rig = RowRig::new("disable");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        assert_eq!(rig.row(), Some(live_row(&rig.bank(Bank::A))));
+
+        p.write_disabled_record(Bank::A, 2).expect("disable");
+        let sentinel = live_row(&rig.bank(Bank::A));
+        assert_eq!(rig.row(), Some(sentinel));
+        assert_eq!(rig.committed_row(), Some(sentinel));
+        assert!(!rig.selector.read().unwrap().is_trial());
+        assert_eq!(
+            check_manifest_row(
+                rig.selector.read().unwrap().entry("vm1"),
+                &rig.bank(Bank::A)
+            )
+            .unwrap(),
+            ManifestRow::Disabled
+        );
+
+        rig.reload();
+        assert_eq!(rig.row(), Some(sentinel));
+        assert_eq!(rig.committed_row(), Some(sentinel));
+    }
+
+    #[test]
+    fn disable_while_a_trial_stands_succeeds_and_leaves_the_row() {
+        let rig = RowRig::new("disable-trial");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        let pinned = rig.row();
+        rig.other_in_trial();
+        let before = rig.vector_state();
+
+        p.write_disabled_record(Bank::A, 2).expect("disable");
+        let m = hsm::ivd::read_manifest_unverified(&rig.bank(Bank::A)).unwrap();
+        assert!(hsm::ivd::is_disabled_manifest(&m.manifest));
+        assert_eq!(rig.vector_state(), before, "nothing written to the vector");
+        assert_eq!(rig.row(), pinned);
+        assert!(rig.selector.read().unwrap().is_trial());
+    }
+
+    #[test]
+    fn settle_repins_a_disabled_bank_after_the_trial() {
+        let mut rig = RowRig::new("disable-settle");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        rig.other_in_trial();
+        p.write_disabled_record(Bank::A, 2).expect("disable");
+        let sentinel = live_row(&rig.bank(Bank::A));
+        assert_ne!(rig.row(), Some(sentinel));
+
+        rig.selector.write().unwrap().commit().unwrap();
+        rig.reload();
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        assert_eq!(rig.row(), Some(sentinel));
+        assert_eq!(rig.committed_row(), Some(sentinel));
+    }
+
+    /// A rollback that still owes the node restart is recorded in the header
+    /// a re-seal would replace: a disable then leaves the row.
+    #[test]
+    fn disable_while_a_rollback_owes_the_restart_leaves_the_row() {
+        let rig = RowRig::new("disable-owed");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        let pinned = rig.row();
+        rig.other_in_trial();
+        rig.selector
+            .write()
+            .unwrap()
+            .rollback(machine_mgr::system_bank_state::Reason::Verdict)
+            .unwrap();
+        {
+            let mut nv = rig.nv.lock().unwrap();
+            let mut session = nv.read_update_session().unwrap_or_default();
+            session.set_owed(slots::VM2, true);
+            nv.write_update_session(&mut session).unwrap();
+        }
+        let before = rig.vector_state();
+
+        p.write_disabled_record(Bank::A, 2).expect("disable");
+        assert_eq!(rig.vector_state(), before);
+        assert_eq!(rig.row(), pinned);
+    }
+
+    #[test]
+    fn stage_and_rollback_in_place_leave_the_vector_untouched() {
+        let rig = RowRig::new("in-place-stage");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        let live = std::fs::read(rig.bank(Bank::A).join(hsm::ivd::IVD_MANIFEST_FILE)).unwrap();
+        let before = rig.vector_state();
+
+        rig.stage_rename(&p);
+        assert_eq!(rig.vector_state(), before);
+        assert_eq!(
+            check_manifest_row(
+                rig.selector.read().unwrap().entry("vm1"),
+                &rig.bank(Bank::A)
+            )
+            .unwrap(),
+            ManifestRow::Live
+        );
+        p.rollback_in_place().expect("rollback in place");
+        assert_eq!(rig.vector_state(), before);
+        assert!(p.staged_in_place().unwrap().is_none());
+        assert_eq!(
+            std::fs::read(rig.bank(Bank::A).join(hsm::ivd::IVD_MANIFEST_FILE)).unwrap(),
+            live
+        );
+    }
+
+    #[test]
+    fn commit_in_place_pins_the_row_before_the_rename() {
+        let rig = RowRig::new("in-place-commit");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        rig.stage_rename(&p);
+        let staged = hsm::ivd::staged_manifest_digest(&rig.bank(Bank::A))
+            .unwrap()
+            .unwrap();
+        let live = rig.row();
+
+        // The vector cannot be written: nothing is renamed.
+        rig.record.set_fail_writes(true);
+        p.commit_in_place().expect_err("the vector cannot pin");
+        assert_eq!(rig.row(), live);
+        assert!(p.staged_in_place().unwrap().is_some(), "still staged");
+        rig.record.set_fail_writes(false);
+
+        p.commit_in_place().expect("commit in place");
+        let pinned = ImageEntry {
+            size: staged.0,
+            sha256: staged.1,
+        };
+        assert_eq!(rig.row(), Some(pinned));
+        assert_eq!(rig.committed_row(), Some(pinned));
+        assert_eq!(
+            live_row(&rig.bank(Bank::A)),
+            pinned,
+            "the staged manifest is live"
+        );
+        assert!(p.staged_in_place().unwrap().is_none());
+        assert!(!rig.selector.read().unwrap().is_trial());
+    }
+
+    /// While another component's trial stands, a pin would commit that trial
+    /// without its verdict: the commit in place is refused, nothing changes.
+    #[test]
+    fn commit_in_place_while_a_trial_stands_is_refused_and_changes_nothing() {
+        let rig = RowRig::new("in-place-trial");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        rig.stage_rename(&p);
+        rig.other_in_trial();
+        let before = rig.vector_state();
+        let bank = snapshot(&rig.bank(Bank::A));
+
+        let err = p.commit_in_place().expect_err("refused");
+        assert!(err.to_string().contains("nothing committed"), "{err}");
+        assert_eq!(rig.vector_state(), before);
+        assert_eq!(snapshot(&rig.bank(Bank::A)), bank);
+    }
+
+    #[test]
+    fn commit_in_place_cut_after_the_vector_commit_is_accepted_as_staged_and_finished_by_settle() {
+        let mut rig = RowRig::new("in-place-cut");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        rig.stage_rename(&p);
+        rig.pin_staged(&p);
+        let dir = rig.bank(Bank::A);
+        let row = rig.selector.read().unwrap().entry("vm1").cloned();
+        assert_eq!(
+            check_manifest_row(row.as_ref(), &dir).unwrap(),
+            ManifestRow::Staged
+        );
+
+        rig.reload();
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        assert!(p.staged_in_place().unwrap().is_none(), "renames finished");
+        let row = rig.selector.read().unwrap().entry("vm1").cloned();
+        assert_eq!(
+            check_manifest_row(row.as_ref(), &dir).unwrap(),
+            ManifestRow::Live
+        );
+        assert_eq!(
+            p.read_installed(Bank::A).unwrap().identity.name.as_deref(),
+            Some("renamed")
+        );
+    }
+
+    /// The pin cut between its seal and its commit, and the boot stage then
+    /// restores the committed copy: the row names the live manifest again and
+    /// the update stays staged, launchable.
+    #[test]
+    fn a_boot_stage_rollback_of_a_cut_in_place_commit_leaves_it_staged_and_launchable() {
+        let mut rig = RowRig::new("in-place-boot-stage");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        let live = rig.row();
+        rig.stage_rename(&p);
+        let (size, sha256) = hsm::ivd::staged_manifest_digest(&rig.bank(Bank::A))
+            .unwrap()
+            .unwrap();
+        {
+            let mut g = rig.selector.write().unwrap();
+            g.stage(
+                "vm1",
+                Bank::A,
+                BTreeMap::from([(
+                    hsm::ivd::IVD_MANIFEST_FILE.to_string(),
+                    ImageEntry { size, sha256 },
+                )]),
+            );
+            assert!(g.seal(Some("boot-1")).unwrap());
+        }
+        rig.record.boot_stage_rollback();
+        rig.reload();
+        assert_eq!(rig.row(), live);
+        let p = rig.provider(true);
+        let row = rig.selector.read().unwrap().entry("vm1").cloned();
+        assert_eq!(
+            check_manifest_row(row.as_ref(), &rig.bank(Bank::A)).unwrap(),
+            ManifestRow::Live
+        );
+        assert!(p.staged_in_place().unwrap().is_some(), "still staged");
+        hsm::ivd::verify_bank_crypto(
+            &rig.hsm,
+            &rig.bank(Bank::A),
+            hsm::ivd::VerifyPins::default(),
+        )
+        .expect("the launch gate accepts the bank");
+    }
+
+    #[test]
+    fn rollback_in_place_after_the_row_named_the_staged_manifest_finishes_the_commit() {
+        let rig = RowRig::new("in-place-rollback-cut");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        rig.stage_rename(&p);
+        let staged =
+            std::fs::read(rig.bank(Bank::A).join(hsm::ivd::IVD_STAGED_MANIFEST_FILE)).unwrap();
+        rig.pin_staged(&p);
+
+        let err = p.rollback_in_place().expect_err("nothing to roll back");
+        assert!(err.to_string().contains("nothing staged in place"), "{err}");
+        assert_eq!(
+            std::fs::read(rig.bank(Bank::A).join(hsm::ivd::IVD_MANIFEST_FILE)).unwrap(),
+            staged
+        );
+        assert!(p.staged_in_place().unwrap().is_none());
+        let row = rig.selector.read().unwrap().entry("vm1").cloned();
+        assert_eq!(
+            check_manifest_row(row.as_ref(), &rig.bank(Bank::A)).unwrap(),
+            ManifestRow::Live
+        );
+    }
+
+    #[test]
+    fn settle_converts_an_old_shape_row() {
+        // An empty row (reseeded from NV) …
+        let mut rig = RowRig::new("settle-old");
+        assert_eq!(rig.row(), None);
+        rig.provider(true).settle_manifest_row().unwrap();
+        let live = live_row(&rig.bank(Bank::A));
+        assert_eq!(rig.row(), Some(live));
+        assert_eq!(rig.committed_row(), Some(live));
+        assert!(!rig.selector.read().unwrap().is_trial());
+
+        // … and a per-file row both become the manifest row.
+        rig.fill(Bank::B, b"kernel two", 2);
+        rig.provider(false).activate(Bank::B).unwrap();
+        rig.selector.write().unwrap().commit().unwrap();
+        assert_eq!(rig.row(), None);
+        rig.reload();
+        rig.provider(true).settle_manifest_row().unwrap();
+        assert_eq!(rig.row(), Some(live_row(&rig.bank(Bank::B))));
+    }
+
+    /// A component with no row at all is the start-up seed's to add.
+    #[test]
+    fn settle_leaves_a_missing_row_to_the_seed() {
+        let rig = RowRig::new("settle-missing");
+        let before = rig.vector_state();
+        rig.provider(true)
+            .with_component_id("vm-missing")
+            .settle_manifest_row()
+            .unwrap();
+        assert_eq!(rig.vector_state(), before);
+    }
+
+    #[test]
+    fn settle_does_nothing_during_a_trial() {
+        let rig = RowRig::new("settle-trial");
+        rig.other_in_trial();
+        let before = rig.vector_state();
+        rig.provider(true).settle_manifest_row().unwrap();
+        assert_eq!(rig.vector_state(), before);
+        assert_eq!(rig.row(), None);
+    }
+
+    /// A manifest that verifies is still not pinned over a row naming another
+    /// one: that is the launch gate's refusal.
+    #[test]
+    fn settle_never_repins_a_mismatching_manifest() {
+        let rig = RowRig::new("settle-mismatch");
+        let p = rig.provider(true);
+        p.settle_manifest_row().unwrap();
+        let pinned = rig.row();
+        rig.fill(Bank::A, b"kernel swapped", 1);
+        let before = rig.vector_state();
+
+        p.settle_manifest_row().unwrap();
+        assert_eq!(rig.vector_state(), before);
+        assert_eq!(rig.row(), pinned);
+        let row = rig.selector.read().unwrap().entry("vm1").cloned();
+        assert!(matches!(
+            check_manifest_row(row.as_ref(), &rig.bank(Bank::A)),
+            Err(ManifestRowError::Mismatch { .. })
+        ));
+    }
+
+    /// A manifest whose signature does not verify is never pinned.
+    #[test]
+    fn settle_leaves_the_row_when_the_manifest_does_not_verify() {
+        let rig = RowRig::new("settle-unverified");
+        let sig = rig.bank(Bank::A).join(hsm::ivd::IVD_SIGNATURE_FILE);
+        let mut bytes = std::fs::read(&sig).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&sig, bytes).unwrap();
+        let before = rig.vector_state();
+
+        rig.provider(true).settle_manifest_row().unwrap();
+        assert_eq!(rig.vector_state(), before);
+        assert_eq!(rig.row(), None);
+    }
+
+    #[test]
+    fn check_manifest_row_unpinned() {
+        let rig = RowRig::new("check-unpinned");
+        let dir = rig.bank(Bank::A);
+        assert_eq!(
+            check_manifest_row(None, &dir).unwrap(),
+            ManifestRow::Unpinned
+        );
+        let per_file = machine_mgr::ComponentEntry::new(
+            Bank::A,
+            BTreeMap::from([(
+                "kernel".to_string(),
+                ImageEntry {
+                    size: 1,
+                    sha256: [1; 32],
+                },
+            )]),
+        );
+        assert_eq!(
+            check_manifest_row(Some(&per_file), &dir).unwrap(),
+            ManifestRow::Unpinned
+        );
+    }
+
+    #[test]
+    fn check_manifest_row_live() {
+        let rig = RowRig::new("check-live");
+        let dir = rig.bank(Bank::A);
+        let row = manifest_entry(Bank::A, live_row(&dir));
+        assert_eq!(
+            check_manifest_row(Some(&row), &dir).unwrap(),
+            ManifestRow::Live
+        );
+        // The size is part of the row.
+        let row = manifest_entry(
+            Bank::A,
+            ImageEntry {
+                size: live_row(&dir).size + 1,
+                ..live_row(&dir)
+            },
+        );
+        assert!(matches!(
+            check_manifest_row(Some(&row), &dir),
+            Err(ManifestRowError::Mismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn check_manifest_row_staged() {
+        let rig = RowRig::new("check-staged");
+        let p = rig.provider(true);
+        rig.stage_rename(&p);
+        let dir = rig.bank(Bank::A);
+        let (size, sha256) = hsm::ivd::staged_manifest_digest(&dir).unwrap().unwrap();
+        let row = manifest_entry(Bank::A, ImageEntry { size, sha256 });
+        assert_eq!(
+            check_manifest_row(Some(&row), &dir).unwrap(),
+            ManifestRow::Staged
+        );
+    }
+
+    #[test]
+    fn check_manifest_row_disabled() {
+        let rig = RowRig::new("check-disabled");
+        let dir = rig.bank(Bank::A);
+        let old = manifest_entry(Bank::A, live_row(&dir));
+        rig.provider(false)
+            .write_disabled_record(Bank::A, 2)
+            .expect("disable");
+        // Whatever the row says: the old manifest, none, or garbage.
+        let garbage = manifest_entry(
+            Bank::A,
+            ImageEntry {
+                size: 7,
+                sha256: [7; 32],
+            },
+        );
+        for row in [Some(&old), None, Some(&garbage)] {
+            assert_eq!(
+                check_manifest_row(row, &dir).unwrap(),
+                ManifestRow::Disabled
+            );
+        }
+    }
+
+    #[test]
+    fn check_manifest_row_mismatch() {
+        let rig = RowRig::new("check-mismatch");
+        let dir = rig.bank(Bank::A);
+        let old = live_row(&dir);
+        rig.fill(Bank::A, b"kernel swapped", 1);
+        let row = manifest_entry(Bank::A, old);
+        match check_manifest_row(Some(&row), &dir) {
+            Err(ManifestRowError::Mismatch { row, manifest }) => {
+                assert_eq!(row, old.sha256);
+                assert_eq!(manifest, live_row(&dir).sha256);
+            }
+            other => panic!("expected a mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_manifest_row_missing_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let row = manifest_entry(
+            Bank::A,
+            ImageEntry {
+                size: 1,
+                sha256: [1; 32],
+            },
+        );
+        for row in [Some(&row), None] {
+            assert!(matches!(
+                check_manifest_row(row, tmp.path()),
+                Err(ManifestRowError::Manifest(_))
+            ));
+        }
     }
 }

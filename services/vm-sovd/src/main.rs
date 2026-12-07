@@ -324,6 +324,7 @@ async fn main() {
             host_diagnostics: true,
             attest_time: false,
             vm_principal: false,
+            manifest_row: false,
         },
         ComponentSpec {
             id: "vm1".into(),
@@ -350,6 +351,7 @@ async fn main() {
             host_diagnostics: false,
             attest_time: false,
             vm_principal: false,
+            manifest_row: false,
         },
         ComponentSpec {
             id: "vm2".into(),
@@ -376,6 +378,7 @@ async fn main() {
             host_diagnostics: false,
             attest_time: false,
             vm_principal: false,
+            manifest_row: false,
         },
         ComponentSpec {
             id: "hsm".into(),
@@ -402,6 +405,7 @@ async fn main() {
             host_diagnostics: false,
             attest_time: false,
             vm_principal: false,
+            manifest_row: false,
         },
     ];
 

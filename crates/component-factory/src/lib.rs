@@ -178,6 +178,14 @@ pub struct ComponentSpec {
     /// it — the node manager derives it from its `hsm.allow` list.
     #[serde(default)]
     pub vm_principal: bool,
+
+    /// This component's boot-vector row is the digest of its bank's manifest —
+    /// one image, `ivd-manifest.cbor` — instead of the manifest's per-file
+    /// list; the row follows the manifest through install, disable and a
+    /// commit in place (`IvdBankProvider::with_manifest_row`). File banks
+    /// only: a raw-partition bank (`parts:`) ignores it. Default false.
+    #[serde(default)]
+    pub manifest_row: bool,
 }
 
 impl ComponentSpec {
@@ -554,6 +562,11 @@ pub fn resolve_bank_set_spec(
 /// in the builder chain (after `with_bank_spec` / `with_bank_activator`, which
 /// otherwise rebuild the default provider), so it replaces the default wholesale
 /// and the override flag suppresses any later rebuild.
+///
+/// `manifest_row` (the spec's opt-in) makes a file bank's row the digest of
+/// its manifest and settles that row here, before anything launches; a
+/// raw-partition bank ignores it.
+#[allow(clippy::too_many_arguments)]
 fn selector_aware_provider<D: BlockDevice + Send + Sync + 'static>(
     deps: &FactoryDeps<D>,
     component_id: &str,
@@ -562,6 +575,7 @@ fn selector_aware_provider<D: BlockDevice + Send + Sync + 'static>(
     images_dir: Option<PathBuf>,
     dir_name: String,
     activator: Option<Arc<dyn machine_mgr::BankActivator>>,
+    manifest_row: bool,
 ) -> Option<Arc<dyn machine_mgr::BankProvider>> {
     let selector = deps.boot_selector.clone()?;
 
@@ -615,6 +629,12 @@ fn selector_aware_provider<D: BlockDevice + Send + Sync + 'static>(
         Some(crypto) => provider.with_hsm_crypto(crypto),
         None => provider,
     };
+    // Opted in: the row names the manifest, and the start-up step settles it
+    // before anything launches from this bank.
+    let provider = provider.with_manifest_row(manifest_row);
+    if let Err(e) = provider.settle_manifest_row() {
+        tracing::warn!(component = %component_id, error = %e, "manifest row not settled at start");
+    }
     Some(Arc::new(provider))
 }
 
@@ -764,6 +784,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
                 app_images_dir,
                 bank_spec.dir_name.clone(),
                 None,
+                spec.manifest_row,
             ) {
                 backend = backend.with_bank_provider(provider);
                 // A raw-partition provider accepts only its mapped parts. Tell
@@ -936,6 +957,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
                 images_dir,
                 bank_spec.dir_name.clone(),
                 activator,
+                spec.manifest_row,
             ) {
                 backend = backend.with_bank_provider(provider);
                 // A raw-partition provider accepts only its mapped parts. Tell
@@ -1069,6 +1091,7 @@ mod tests {
             host_diagnostics: false,
             attest_time: false,
             vm_principal: false,
+            manifest_row: false,
         }
     }
 
@@ -1383,6 +1406,18 @@ mod tests {
         .unwrap();
         assert!(set.attest_time);
         assert!(set.vm_principal);
+    }
+
+    /// A config written before `manifest_row` existed parses unchanged and
+    /// leaves it off.
+    #[test]
+    fn manifest_row_defaults_off_and_parses_on() {
+        let bare: ComponentSpec = serde_yaml::from_str("id: vm1\ntype: bank\nslot: 4\n").unwrap();
+        assert!(!bare.manifest_row);
+
+        let set: ComponentSpec =
+            serde_yaml::from_str("id: vm1\ntype: bank\nslot: 4\nmanifest_row: true\n").unwrap();
+        assert!(set.manifest_row);
     }
 
     /// A raw-partition bank is declared in the platform profile's YAML, so the

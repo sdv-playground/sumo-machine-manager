@@ -22,7 +22,11 @@
 //! reported to the caller. It is intentionally **separate** from each component's per-bank IVD
 //! manifest. `BankProvider::read_installed` (the signed CBOR manifest in a bank
 //! dir) stays untouched: that answers "what firmware *is* installed in bank X",
-//! this answers "which bank does the node *boot*".
+//! this answers "which bank does the node *boot*". A provider may make its row
+//! name that manifest instead of the parts: one image, `ivd-manifest.cbor`,
+//! its size and SHA-256 — the row then follows the manifest (install, disable,
+//! a commit in place), and a launch compares the bank with the row
+//! (`component_mgr::bank_provider::check_manifest_row`).
 //!
 //! # Layering
 //!
@@ -622,6 +626,16 @@ impl BootSelector {
             .read()
             .expect("selector poisoned")
             .active_bank(component_id)
+    }
+
+    /// The booted entry for `component_id` (PRIMARY), or `None` if the node
+    /// has no selection for that component. See [`SystemBankManager::entry`].
+    pub fn entry(&self, component_id: &str) -> Option<ComponentEntry> {
+        self.0
+            .read()
+            .expect("selector poisoned")
+            .entry(component_id)
+            .cloned()
     }
 
     /// Whether the node is in a trial (PRIMARY differs from SECONDARY). See

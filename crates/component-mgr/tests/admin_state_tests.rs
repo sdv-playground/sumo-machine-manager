@@ -1354,6 +1354,114 @@ async fn rollback_of_reenable_lands_disabled_and_stops_the_guest() {
     assert!(committed, "rollback must leave the bank set committed");
 }
 
+/// The same round trip with the boot-vector row naming the bank's manifest:
+/// the disable pins the sentinel, the re-enable's activate pins the flashed
+/// bank, the rollback restores the sentinel row — and at every step the
+/// launch check agrees with the bank the vector serves.
+#[tokio::test]
+async fn disable_enable_rollback_round_trip_with_a_manifest_row() {
+    use component_mgr::bank_provider::{check_manifest_row, ManifestRow};
+    let nv = make_nv();
+    let tmp = tempfile::tempdir().unwrap();
+    installed_gen(&nv, slots::VM1, Bank::A);
+    let sel = selector_for("vm1");
+    let deact = Arc::new(MockDeactivator::ok());
+    let ks = provisioned_keystore(tmp.path());
+    let hsm: Arc<Mutex<dyn hsm::HsmProvider>> =
+        Arc::new(Mutex::new(hsm_sim_backend::SimHsm::new(ks.clone())));
+    let provider = Arc::new(
+        IvdBankProvider::new(
+            nv.clone(),
+            slots::VM1,
+            false,
+            Some(tmp.path().join("images")),
+            "vm1".into(),
+            Some(hsm),
+            None,
+            Some(sel.clone()),
+        )
+        .with_hsm_crypto(Arc::new(hsm_sim_backend::SimHsm::new(ks)))
+        .with_manifest_row(true),
+    );
+    let bank_dir = |bank: Bank| {
+        tmp.path()
+            .join("images")
+            .join("vm1")
+            .join(component_mgr::bank_provider::bank_dir_name(bank))
+    };
+    let row = || sel.read().unwrap().entry("vm1").cloned().unwrap();
+    let manifest_row = |bank: Bank| {
+        let (size, sha256) = hsm::ivd::manifest_digest(&bank_dir(bank)).unwrap();
+        machine_mgr::ComponentEntry::new(
+            bank,
+            std::collections::BTreeMap::from([(
+                hsm::ivd::IVD_MANIFEST_FILE.to_string(),
+                machine_mgr::ImageEntry { size, sha256 },
+            )]),
+        )
+    };
+
+    let disabler = backend_with_manifests(
+        &nv,
+        slots::VM1,
+        "vm1",
+        Arc::new(CannedManifest {
+            component_name: "vm1".into(),
+            disable_target: Some(0),
+        }),
+    )
+    .with_bank_provider(provider.clone())
+    .with_deactivator(deact.clone());
+    disabler
+        .receive_package(b"disable-envelope")
+        .await
+        .expect("disable manifest enacted");
+    let sentinel = manifest_row(Bank::A);
+    assert_eq!(row(), sentinel, "the disable pins the sentinel");
+    assert!(!sel.read().unwrap().is_trial());
+
+    let b = backend_with_manifests(
+        &nv,
+        slots::VM1,
+        "vm1",
+        Arc::new(CannedManifest {
+            component_name: "vm1".into(),
+            disable_target: None,
+        }),
+    )
+    .with_bank_provider(provider.clone())
+    .with_deactivator(deact.clone());
+    flash_firmware(&b, b"vm1 firmware image").await;
+    assert_eq!(
+        row(),
+        manifest_row(Bank::B),
+        "the re-enable pins the flashed bank"
+    );
+    assert_eq!(
+        check_manifest_row(Some(&row()), &bank_dir(Bank::B)).unwrap(),
+        ManifestRow::Live
+    );
+    assert_eq!(
+        provider
+            .banks()
+            .unwrap()
+            .active
+            .images
+            .keys()
+            .collect::<Vec<_>>(),
+        ["firmware"],
+        "the bank still reports its parts"
+    );
+
+    b.rollback_flash().await.expect("rollback");
+    assert!(b.admin_disabled(), "disabled again");
+    assert_eq!(row(), sentinel, "the rollback restores the sentinel row");
+    assert_eq!(
+        check_manifest_row(Some(&row()), &bank_dir(Bank::A)).unwrap(),
+        ManifestRow::Disabled
+    );
+}
+
 // --- Additional sentinel-record behaviour (F9) ------------------------------
 // `non_disableable_component_ignores_sentinel` (no deactivator; a written
 // sentinel; admin_disabled() false; /status carries no admin_state) is

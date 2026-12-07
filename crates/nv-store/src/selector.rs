@@ -65,7 +65,10 @@ pub struct ImageEntry {
 
 /// One component's boot selection: the bank it boots from and what was sealed
 /// into that bank, keyed by part name. `images` may be empty (a bank whose
-/// sealed facts are unknown, e.g. one reseeded from NV).
+/// sealed facts are unknown, e.g. one reseeded from NV). A row carries only
+/// what is needed for operation, no additional metadata: a bank provider may
+/// keep one image, the bank's manifest (`ivd-manifest.cbor`), instead of its
+/// parts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentEntry {
     /// The booted bank for this component.
