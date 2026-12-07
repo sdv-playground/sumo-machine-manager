@@ -32,7 +32,7 @@ use machine_mgr::bank_provider::{
     BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
     InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
 };
-use machine_mgr::{ImageEntry, ResetKind};
+use machine_mgr::{ImageEntry, ResetKind, SealOutcome};
 
 use crate::ota;
 
@@ -1410,7 +1410,21 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             // activation, so the caller never arms NV for a bank the boot vector
             // does not name.
             match g.seal(self.node_boot_id.as_deref()) {
-                Ok(true) => tracing::info!(
+                // A node arming holds the seal: the row is staged, the arming
+                // seals every member's row at once. The staging record stays
+                // until then (`settle_armed`), so a failed arming leaves this
+                // update prepared.
+                Ok(SealOutcome::Held) => {
+                    tracing::info!(
+                        slot = self.bank_set.as_index(),
+                        label = %self.dir_name,
+                        bank_set = ?self.bank_set,
+                        bank = ?bank,
+                        "boot-vector row staged — the node arming seals it"
+                    );
+                    return Ok(self.reset_kind());
+                }
+                Ok(SealOutcome::Written) => tracing::info!(
                     slot = self.bank_set.as_index(),
                     label = %self.dir_name,
                     bank_set = ?self.bank_set,
@@ -1420,7 +1434,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
                     is_trial = g.is_trial(),
                     "boot-vector write: sealed selector PRIMARY for the activated bank"
                 ),
-                Ok(false) => tracing::warn!(
+                Ok(SealOutcome::Nothing) => tracing::warn!(
                     slot = self.bank_set.as_index(),
                     label = %self.dir_name,
                     bank_set = ?self.bank_set,
@@ -1454,6 +1468,14 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             tracing::warn!(bank = ?bank, error = %e, "staging record not removed at activate");
         }
         Ok(self.reset_kind())
+    }
+
+    fn settle_armed(&self, bank: Bank) {
+        // As at the end of `activate`: the bank is armed now that the node
+        // arming sealed its row.
+        if let Err(e) = self.store_staging_record(bank, None) {
+            tracing::warn!(bank = ?bank, error = %e, "staging record not removed at arming");
+        }
     }
 
     fn commit(&self) -> Result<(), BankError> {
@@ -2023,7 +2045,7 @@ mod tests {
         {
             let mut g = shared.write().unwrap();
             g.stage(id, bank, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
             assert_eq!(g.active_bank(id), Some(bank));
         }
         shared
@@ -2149,7 +2171,7 @@ mod tests {
         let store = InMemorySelectorStore::new();
         let mut mgr = SystemBankManager::load(Box::new(store.clone())).unwrap();
         mgr.stage(id, bank, BTreeMap::new());
-        assert!(mgr.seal(None).unwrap());
+        assert_eq!(mgr.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         mgr.commit().unwrap();
         (Arc::new(RwLock::new(mgr)), store)
     }
@@ -2188,7 +2210,7 @@ mod tests {
         {
             let mut g = selector.write().unwrap();
             g.stage("vm1", Bank::B, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         }
         let p = provider(Arc::clone(&nv), set, Some(Arc::clone(&selector)));
 
@@ -2236,7 +2258,7 @@ mod tests {
         {
             let mut g = selector.write().unwrap();
             g.stage("vm1", Bank::B, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         }
         assert!(selector.read().unwrap().is_trial());
         let p = provider(Arc::clone(&nv), set, Some(Arc::clone(&selector)));
@@ -2284,7 +2306,7 @@ mod tests {
         {
             let mut g = selector.write().unwrap();
             g.stage("vm1", Bank::B, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
         }
         let p = provider(Arc::clone(&nv), set, Some(Arc::clone(&selector)));
 
@@ -2330,7 +2352,7 @@ mod tests {
         {
             let mut g = selector.write().unwrap();
             g.stage("vm1", Bank::A, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
             g.commit().unwrap();
         }
         let p = provider(Arc::clone(&nv), set, Some(Arc::clone(&selector)));
@@ -2439,7 +2461,7 @@ mod tests {
         {
             let mut g = selector.write().unwrap();
             g.stage("os", Bank::A, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
             g.commit().unwrap();
         }
         assert_eq!(selector.read().unwrap().active_bank("rt"), None);
@@ -3456,7 +3478,7 @@ mod tests {
             {
                 let mut g = selector.write().unwrap();
                 g.stage("vm1", Bank::A, BTreeMap::new());
-                assert!(g.seal(None).unwrap());
+                assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
                 g.commit().unwrap();
             }
             let nv = nv_with_active(slots::VM1, Bank::A);
@@ -3556,7 +3578,10 @@ mod tests {
         fn other_in_trial(&self) {
             let mut g = self.selector.write().unwrap();
             g.stage("vm2", Bank::B, BTreeMap::new());
-            assert!(g.seal(Some("boot-1")).unwrap());
+            assert_eq!(
+                g.seal(Some("boot-1")).unwrap(),
+                machine_mgr::SealOutcome::Written
+            );
             assert!(g.is_trial());
         }
 
@@ -3965,7 +3990,10 @@ mod tests {
                     ImageEntry { size, sha256 },
                 )]),
             );
-            assert!(g.seal(Some("boot-1")).unwrap());
+            assert_eq!(
+                g.seal(Some("boot-1")).unwrap(),
+                machine_mgr::SealOutcome::Written
+            );
         }
         rig.record.boot_stage_rollback();
         rig.reload();

@@ -679,6 +679,15 @@ async fn flash_to_awaiting_verdict(
     component: &str,
     envelope: Vec<u8>,
 ) -> String {
+    let update_id = prepare_update(router, component, envelope).await;
+    execute_to_awaiting_verdict(router, component, &update_id).await;
+    update_id
+}
+
+/// Register, upload the manifest and prepare an update of `component`, not
+/// yet executed. Returns the update id.
+#[cfg(feature = "legacy-tree")]
+async fn prepare_update(router: &axum::Router, component: &str, envelope: Vec<u8>) -> String {
     let (status, body) = post_json(
         router,
         &format!("/vehicle/v1/components/{component}/updates"),
@@ -704,7 +713,12 @@ async fn flash_to_awaiting_verdict(
     assert_eq!(status, StatusCode::ACCEPTED);
     let prepared = poll_status_until_terminal(router, component, &update_id).await;
     assert_eq!(prepared["status"], "completed", "prepare: {prepared}");
+    update_id
+}
 
+/// Orchestrated execute of a prepared update, until it awaits its verdict.
+#[cfg(feature = "legacy-tree")]
+async fn execute_to_awaiting_verdict(router: &axum::Router, component: &str, update_id: &str) {
     let (status, _) = put_empty(
         router,
         &format!(
@@ -714,8 +728,27 @@ async fn flash_to_awaiting_verdict(
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    poll_status_until_awaiting_verdict(router, component, &update_id).await;
-    update_id
+    poll_status_until_awaiting_verdict(router, component, update_id).await;
+}
+
+/// One banked campaign step of vm1 and vm2: both prepared, then both
+/// executed — the node is closed to a new session once armed.
+#[cfg(feature = "legacy-tree")]
+async fn flash_both_to_awaiting_verdict(router: &axum::Router, keys: &TestKeys) {
+    let vm1 = prepare_update(
+        router,
+        "vm1",
+        make_test_suit_envelope(keys, "vm1", 2, &vec![0xBB; 2048]),
+    )
+    .await;
+    let vm2 = prepare_update(
+        router,
+        "vm2",
+        make_test_suit_envelope(keys, "vm2", 2, &vec![0xCC; 2048]),
+    )
+    .await;
+    execute_to_awaiting_verdict(router, "vm1", &vm1).await;
+    execute_to_awaiting_verdict(router, "vm2", &vm2).await;
 }
 
 /// Drive a full prepare+execute+verdict cycle and return the
@@ -1351,13 +1384,12 @@ async fn activation_reset(router: &axum::Router, component: &str) {
 
 #[cfg(feature = "legacy-tree")]
 #[tokio::test]
-async fn armed_pre_reboot_component_does_not_block_a_sibling_open() {
-    // FIELD REPRO (S32G3, one banked campaign step ["vm1","vm2"]): vm1 staged and
-    // executed to awaiting-verdict — armed, but the coalesced activation reboot
-    // has NOT run — and vm2's open_update came back 409 "node owes a verdict for
-    // in-trial [\"vm1\"]". That broke the engine's designed one-trial-step
-    // coalescing (flash all banked -> ONE reboot -> trial all -> ONE
-    // commit-trials). vm1 owes no verdict yet, so vm2 must be admitted.
+async fn an_armed_node_refuses_a_sibling_open_before_the_reboot() {
+    // Arming is a node operation: an execute arms every prepared member, so a
+    // node with an armed member is closed — before the activation reboot as
+    // after it. A sibling of the campaign step prepares before the first
+    // execute (`flash_both_to_awaiting_verdict`); one opened after it is
+    // refused 409, naming the armed member.
     let (router, nv, keys) = make_node_router();
 
     flash_to_awaiting_verdict(
@@ -1367,8 +1399,7 @@ async fn armed_pre_reboot_component_does_not_block_a_sibling_open() {
     )
     .await;
 
-    // The armed-pre-reboot fact the gate must distinguish: trial content staged
-    // (uncommitted) but never booted into (`boot_count == 0`).
+    // Armed, and the activation reboot has NOT run.
     let vm1_bank = bank_state(&nv, slots::VM1);
     assert!(!vm1_bank.committed, "vm1 is armed: {vm1_bank:?}");
     assert_eq!(
@@ -1382,10 +1413,12 @@ async fn armed_pre_reboot_component_does_not_block_a_sibling_open() {
         serde_json::json!({"id": next_update_id()}),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "vm2 must join the campaign step while vm1 is armed-pre-reboot: {body}"
+    assert_eq!(status, StatusCode::CONFLICT, "open_update: {body}");
+    assert_eq!(body["error_code"], "precondition-not-fulfilled", "{body}");
+    let msg = body["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("owes a verdict for in-trial") && msg.contains("vm1"),
+        "the node-gate Trial refusal naming vm1: {body}"
     );
 }
 
@@ -1437,23 +1470,12 @@ async fn live_trial_still_refuses_a_new_flash() {
 #[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn commit_trials_resolves_both_components_after_one_coalesced_reboot() {
-    // The whole banked step end to end: flash BOTH components (the sibling open
-    // that used to 409), take ONE activation reboot, then ONE node commit-trials
+    // The whole banked step end to end: prepare BOTH components, execute both,
+    // take ONE activation reboot, then ONE node commit-trials
     // resolves the pair — the multi-component node verdict the engine issues.
     let (router, nv, keys) = make_node_router();
 
-    flash_to_awaiting_verdict(
-        &router,
-        "vm1",
-        make_test_suit_envelope(&keys, "vm1", 2, &vec![0xBB; 2048]),
-    )
-    .await;
-    flash_to_awaiting_verdict(
-        &router,
-        "vm2",
-        make_test_suit_envelope(&keys, "vm2", 2, &vec![0xCC; 2048]),
-    )
-    .await;
+    flash_both_to_awaiting_verdict(&router, &keys).await;
 
     for component in ["vm1", "vm2"] {
         activation_reset(&router, component).await;
@@ -1482,23 +1504,12 @@ async fn commit_trials_resolves_both_components_after_one_coalesced_reboot() {
 #[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn x_update_verdict_resolves_both_components_after_one_coalesced_reboot() {
-    // The whole banked step end to end: flash BOTH components (the sibling open
-    // that used to 409), take ONE activation reboot, then ONE node commit-trials
+    // The whole banked step end to end: prepare BOTH components, execute both,
+    // take ONE activation reboot, then ONE node commit-trials
     // resolves the pair — the multi-component node verdict the engine issues.
     let (router, nv, keys) = make_node_router();
 
-    flash_to_awaiting_verdict(
-        &router,
-        "vm1",
-        make_test_suit_envelope(&keys, "vm1", 2, &vec![0xBB; 2048]),
-    )
-    .await;
-    flash_to_awaiting_verdict(
-        &router,
-        "vm2",
-        make_test_suit_envelope(&keys, "vm2", 2, &vec![0xCC; 2048]),
-    )
-    .await;
+    flash_both_to_awaiting_verdict(&router, &keys).await;
 
     for component in ["vm1", "vm2"] {
         activation_reset(&router, component).await;
@@ -1531,18 +1542,7 @@ async fn x_update_commit_resolves_both_components_after_one_coalesced_reboot() {
     // operation with no request body.
     let (router, nv, keys) = make_node_router();
 
-    flash_to_awaiting_verdict(
-        &router,
-        "vm1",
-        make_test_suit_envelope(&keys, "vm1", 2, &vec![0xBB; 2048]),
-    )
-    .await;
-    flash_to_awaiting_verdict(
-        &router,
-        "vm2",
-        make_test_suit_envelope(&keys, "vm2", 2, &vec![0xCC; 2048]),
-    )
-    .await;
+    flash_both_to_awaiting_verdict(&router, &keys).await;
 
     for component in ["vm1", "vm2"] {
         activation_reset(&router, component).await;
@@ -2597,7 +2597,7 @@ impl VerdictNode {
             g.seal(None).unwrap();
             g.commit().unwrap();
         }
-        let coord = Arc::new(NodeCoordinator::new());
+        let coord = Arc::new(NodeCoordinator::new().with_boot_vector(selector.clone()));
 
         let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
         let mut counted = HashMap::new();
@@ -2677,6 +2677,25 @@ impl VerdictNode {
     /// `/v1` (every `/v1` execute is orchestrated), until it awaits a verdict:
     /// staged and armed, not restarted.
     async fn stage(&self, component: &str, seq: u64) -> String {
+        self.stage_all(&[component], seq).await.remove(0)
+    }
+
+    /// [`stage`](Self::stage) for every one of `components`, as one campaign
+    /// step: all prepared first, then each executed — an armed node takes no
+    /// new session.
+    async fn stage_all(&self, components: &[&str], seq: u64) -> Vec<String> {
+        let mut ids = Vec::new();
+        for component in components {
+            ids.push(self.prepare(component, seq).await);
+        }
+        for (component, update_id) in components.iter().zip(&ids) {
+            self.execute(component, update_id).await;
+        }
+        ids
+    }
+
+    /// Register, upload and prepare an update of `component` under `/v1`.
+    async fn prepare(&self, component: &str, seq: u64) -> String {
         let (status, body) = post_json(
             &self.router,
             &format!("/v1/components/{component}/updates"),
@@ -2698,11 +2717,17 @@ impl VerdictNode {
         assert_eq!(status, StatusCode::ACCEPTED);
         let prepared = poll_status_until_terminal(&self.router, component, &update_id).await;
         assert_eq!(prepared["status"], "completed", "prepare: {prepared}");
+        update_id
+    }
+
+    /// Execute a prepared update of `component` under `/v1` until it awaits
+    /// a verdict.
+    async fn execute(&self, component: &str, update_id: &str) {
+        let update = format!("/v1/components/{component}/updates/{update_id}");
         let (status, _) = put_empty(&self.router, &format!("{update}/execute")).await;
         assert_eq!(status, StatusCode::ACCEPTED);
-        let waiting = poll_status_until_awaiting_verdict(&self.router, component, &update_id).await;
+        let waiting = poll_status_until_awaiting_verdict(&self.router, component, update_id).await;
         assert_eq!(waiting["x-ota-substate"], "awaiting-verdict", "{waiting}");
-        update_id
     }
 
     async fn v1_status(&self, component: &str, update_id: &str) -> serde_json::Value {
@@ -2793,8 +2818,7 @@ async fn v1_node_rollback_settles_the_members_waiting_update() {
 #[tokio::test]
 async fn v1_node_rollback_covers_members_staged_but_not_restarted() {
     let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
-    let vm1 = node.stage("vm1", 2).await;
-    let vm2 = node.stage("vm2", 2).await;
+    let [vm1, vm2] = <[String; 2]>::try_from(node.stage_all(&["vm1", "vm2"], 2).await).unwrap();
 
     let (status, body) = post_json(
         &node.router,
@@ -2832,8 +2856,7 @@ async fn v1_node_rollback_settles_a_trial_and_a_staged_member_on_the_vector() {
     // one run and the staged one first in the other.
     for restarted in ["vm1", "vm2"] {
         let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
-        let vm1 = node.stage("vm1", 2).await;
-        let vm2 = node.stage("vm2", 2).await;
+        let [vm1, vm2] = <[String; 2]>::try_from(node.stage_all(&["vm1", "vm2"], 2).await).unwrap();
         activation_reset(&node.router, restarted).await;
 
         let (status, body) = post_json(
@@ -2927,12 +2950,58 @@ fn one_commit_cost() -> usize {
     store.write_count() - before
 }
 
+/// The store writes of one boot-vector seal, measured on a vector of its own.
+#[cfg(feature = "legacy-tree")]
+fn one_seal_cost() -> usize {
+    let store = InMemorySelectorStore::new();
+    let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+    m.stage("vm1", Bank::A, Default::default());
+    m.seal(None).unwrap();
+    store.write_count()
+}
+
+/// Arming is a node operation: the execute on vm1 arms vm2 too, under one
+/// seal; vm2's execute finds its work done. One commit settles both.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_one_execute_arms_every_prepared_member_with_one_seal() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.prepare("vm1", 2).await;
+    let vm2 = node.prepare("vm2", 2).await;
+    let writes = node.store.write_count();
+
+    node.execute("vm1", &vm1).await;
+    assert_eq!(node.store.write_count(), writes + one_seal_cost());
+    for set in [slots::VM1, slots::VM2] {
+        assert!(!bank_state(&node.nv, set).committed, "{set:?} armed");
+    }
+    node.execute("vm2", &vm2).await;
+    assert_eq!(
+        node.store.write_count(),
+        writes + one_seal_cost(),
+        "one seal in total"
+    );
+
+    activation_reset(&node.router, "vm1").await;
+    activation_reset(&node.router, "vm2").await;
+    let writes = node.store.write_count();
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(node.store.write_count(), writes + one_commit_cost());
+    node.assert_settled("vm1", &vm1, "COMMITTED").await;
+    node.assert_settled("vm2", &vm2, "COMMITTED").await;
+}
+
 #[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_node_commit_commits_the_shared_vector_once() {
     let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
-    let vm1 = node.stage("vm1", 2).await;
-    let vm2 = node.stage("vm2", 2).await;
+    let [vm1, vm2] = <[String; 2]>::try_from(node.stage_all(&["vm1", "vm2"], 2).await).unwrap();
     activation_reset(&node.router, "vm1").await;
     activation_reset(&node.router, "vm2").await;
     let writes = node.store.write_count();
@@ -2961,8 +3030,7 @@ async fn v1_node_commit_commits_the_shared_vector_once() {
 #[tokio::test]
 async fn v1_node_commit_with_an_armed_member_is_refused_and_the_rollback_reverts_both() {
     let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
-    let vm1 = node.stage("vm1", 2).await;
-    let vm2 = node.stage("vm2", 2).await;
+    let [vm1, vm2] = <[String; 2]>::try_from(node.stage_all(&["vm1", "vm2"], 2).await).unwrap();
     activation_reset(&node.router, "vm2").await;
     let writes = node.store.write_count();
 
@@ -3005,8 +3073,7 @@ async fn v1_node_commit_with_an_armed_member_is_refused_and_the_rollback_reverts
 #[tokio::test]
 async fn v1_node_commit_whose_vector_commit_fails_is_completed_by_a_retry() {
     let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
-    node.stage("vm1", 2).await;
-    node.stage("vm2", 2).await;
+    node.stage_all(&["vm1", "vm2"], 2).await;
     activation_reset(&node.router, "vm1").await;
     activation_reset(&node.router, "vm2").await;
     let writes = node.store.write_count();
@@ -3070,8 +3137,7 @@ async fn a_direct_commit_outside_a_node_verdict_commits_the_vector() {
 #[tokio::test]
 async fn legacy_node_rollback_keeps_its_members_and_settles_the_acted_on() {
     let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
-    let vm1 = node.stage("vm1", 2).await;
-    let vm2 = node.stage("vm2", 2).await;
+    let [vm1, vm2] = <[String; 2]>::try_from(node.stage_all(&["vm1", "vm2"], 2).await).unwrap();
     activation_reset(&node.router, "vm1").await;
 
     let (status, body) = post_json(

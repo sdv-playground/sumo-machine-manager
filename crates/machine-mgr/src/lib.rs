@@ -91,9 +91,9 @@ pub use image_record::ImageRecord;
 pub use machine::{Machine, MachineRegistry, NodeBootOutcome};
 pub use system_bank_state::{
     BootRecord, BootSelector, BootVector, ComponentEntry, FileBootRecord, FileSelectorStore,
-    ImageEntry, LoadRetry, Reason, RecordCopy, RecordSelectorStore, SelectorBlob, SelectorError,
-    SelectorStore, SharedSystemBankState, Signer, SignerError, StubSelectorStore, StubSigner,
-    SystemBankManager, Transaction,
+    ImageEntry, LoadRetry, Reason, RecordCopy, RecordSelectorStore, SealOutcome, SelectorBlob,
+    SelectorError, SelectorStore, SharedSystemBankState, Signer, SignerError, StubSelectorStore,
+    StubSigner, SystemBankManager, Transaction,
 };
 // In-memory test seams: only for test builds (see `system_bank_state`).
 #[cfg(any(test, feature = "test-seams"))]

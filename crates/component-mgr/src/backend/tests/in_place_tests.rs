@@ -191,7 +191,7 @@ impl Node {
             let mut g = selector.write().unwrap();
             g.stage("vm1", Bank::A, BTreeMap::new());
             g.stage("vm2", Bank::A, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
             g.commit().unwrap();
             assert!(!g.is_trial());
         }
@@ -199,11 +199,11 @@ impl Node {
             tmp,
             nv: Arc::new(Mutex::new(nv)),
             store,
-            selector,
+            selector: selector.clone(),
             hsm,
             crypto,
             keystore,
-            coord: Arc::new(NodeCoordinator::new()),
+            coord: Arc::new(NodeCoordinator::new().with_boot_vector(selector.clone())),
             boot: None,
         }
     }
@@ -218,7 +218,7 @@ impl Node {
         self.selector = Arc::new(RwLock::new(
             SystemBankManager::load(Box::new(self.store.clone())).unwrap(),
         ));
-        self.coord = Arc::new(NodeCoordinator::new());
+        self.coord = Arc::new(NodeCoordinator::new().with_boot_vector(self.selector.clone()));
     }
 
     /// The host process starts in node boot `boot`: the boot vector reloads
@@ -1410,7 +1410,7 @@ impl Node {
         {
             let mut g = node.selector.write().unwrap();
             g.stage("host", Bank::A, BTreeMap::new());
-            assert!(g.seal(None).unwrap());
+            assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
             g.commit().unwrap();
         }
         node
@@ -1951,6 +1951,13 @@ const HOST_UPDATE: &[(&str, &[u8])] = &[
 
 /// Install [`HOST_UPDATE`] onto the host's bank B, released as `2.0`.
 async fn install_host(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
+    let host = prepare_host(node).await;
+    DiagnosticBackend::finalize_flash(&*host).await.unwrap();
+    host
+}
+
+/// Deliver [`HOST_UPDATE`], released as `2.0`, not yet executed.
+async fn prepare_host(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
     let host = node.host("2.0");
     push_manifest(&host, "u-host", manifest_for("host", HOST_UPDATE)).await;
     for (name, content) in HOST_UPDATE {
@@ -1958,7 +1965,6 @@ async fn install_host(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
             .await
             .unwrap();
     }
-    DiagnosticBackend::finalize_flash(&*host).await.unwrap();
     host
 }
 
@@ -2102,8 +2108,11 @@ async fn a_mixed_rollback_owes_the_restart_for_the_content_member_only() {
     node.start("boot-a");
     let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
     push_manifest(&vm1, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    // Every session opens before the first execute: an armed node is closed.
+    let host = prepare_host(&node).await;
     DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
-    drop((vm1, install_host(&node).await));
+    DiagnosticBackend::finalize_flash(&*host).await.unwrap();
+    drop((vm1, host));
 
     node.start("boot-b");
     let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
@@ -2119,4 +2128,476 @@ async fn a_mixed_rollback_owes_the_restart_for_the_content_member_only() {
     assert!(!super::bank_provider_injection_tests::nv_owes(&*vm1));
     assert!(!vm1.bank_provider.pending_reboot());
     assert_rollback_restart_owed(&node, &host).await;
+}
+
+// ---------------------------------------------------------------------------
+// The node arming — the first execute arms every prepared member under one
+// boot-vector seal; a failed or cut arming arms nothing.
+// ---------------------------------------------------------------------------
+
+/// A new vm1 release: its parts differ from what bank A holds.
+const VM1_UPDATE: &[(&str, &[u8])] = &[
+    ("kernel", b"new vm1 kernel"),
+    ("rootfs.img", b"new vm1 rootfs"),
+];
+
+/// What one boot-vector seal costs the node's store.
+fn one_seal_cost() -> usize {
+    let store = InMemorySelectorStore::new();
+    let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+    m.stage("vm1", Bank::B, BTreeMap::new());
+    m.seal(None).unwrap();
+    store.write_count()
+}
+
+/// Deliver [`VM1_UPDATE`] to vm1 over `provider`, not yet executed.
+async fn prepare_vm1_with(
+    node: &Node,
+    provider: Arc<dyn BankProvider>,
+) -> Arc<ComponentBackend<MemBlockDevice>> {
+    let vm1 = node.backend_with(
+        slots::VM1,
+        "vm1",
+        Canned {
+            secver: SECVER,
+            release: "2.0",
+        },
+        provider,
+    );
+    push_manifest(&vm1, "u-vm1", manifest_for("vm1", VM1_UPDATE)).await;
+    for (name, content) in VM1_UPDATE {
+        DiagnosticBackend::receive_package_part(&*vm1, name, stream_of(content.to_vec()), None)
+            .await
+            .unwrap();
+    }
+    vm1
+}
+
+async fn prepare_vm1(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
+    prepare_vm1_with(node, Arc::new(node.provider(slots::VM1, "vm1"))).await
+}
+
+/// Deliver a new vm2 rootfs over `provider`, not yet executed.
+async fn prepare_vm2_with(
+    node: &Node,
+    provider: Arc<dyn BankProvider>,
+) -> Arc<ComponentBackend<MemBlockDevice>> {
+    let vm2 = node.backend_with(
+        slots::VM2,
+        "vm2",
+        Canned {
+            secver: SECVER,
+            release: "5.0",
+        },
+        provider,
+    );
+    let rootfs: &[u8] = b"new vm2 rootfs";
+    push_manifest(
+        &vm2,
+        "u-vm2",
+        manifest_for("vm2", &[("rootfs.img", rootfs)]),
+    )
+    .await;
+    DiagnosticBackend::receive_package_part(&*vm2, "rootfs.img", stream_of(rootfs.to_vec()), None)
+        .await
+        .unwrap();
+    vm2
+}
+
+async fn prepare_vm2(node: &Node) -> Arc<ComponentBackend<MemBlockDevice>> {
+    prepare_vm2_with(node, Arc::new(node.provider(slots::VM2, "vm2"))).await
+}
+
+/// Nothing is staged on the vector: a seal outside a window writes nothing.
+fn assert_no_rows_staged(node: &Node) {
+    assert_eq!(
+        node.selector.write().unwrap().seal(None).unwrap(),
+        machine_mgr::SealOutcome::Nothing
+    );
+}
+
+fn staging_record_exists(node: &Node, id: &str) -> bool {
+    node.images()
+        .join(format!("{id}/staging-bank_b.cbor"))
+        .exists()
+}
+
+/// `b` (component `id`) is prepared: NV committed on A, no reboot owed, the
+/// transfer awaiting activation, the staging record beside bank B.
+fn assert_prepared(node: &Node, b: &ComponentBackend<MemBlockDevice>, id: &str) {
+    assert_eq!(
+        b.member_state(),
+        machine_mgr::node_update::MemberState::Prepared,
+        "{id}"
+    );
+    let s = crate::ota::status(&node.nv.lock().unwrap(), b.bank_set).unwrap();
+    assert_eq!((s.active_bank, s.committed), (Bank::A, true), "{id}");
+    assert!(!super::bank_provider_injection_tests::nv_owes(b), "{id}");
+    assert_eq!(flash_state(b), Some(FlashState::AwaitingActivation), "{id}");
+    assert!(staging_record_exists(node, id), "{id}: staging record");
+    assert!(
+        !node.selector.read().unwrap().component_in_trial(id),
+        "{id}"
+    );
+}
+
+/// `b` (component `id`) is armed: NV in trial on B, the vector names B and
+/// holds it in trial, the transfer awaits the reboot, the staging record is
+/// gone, and its banks report it as an armed member.
+fn assert_armed(node: &Node, b: &ComponentBackend<MemBlockDevice>, id: &str) {
+    let s = crate::ota::status(&node.nv.lock().unwrap(), b.bank_set).unwrap();
+    assert_eq!((s.active_bank, s.committed), (Bank::B, false), "{id}");
+    let primary = machine_mgr::SelectorStore::read_primary(&node.store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary.entries[id].bank, Bank::B, "{id}");
+    assert!(node.selector.read().unwrap().component_in_trial(id), "{id}");
+    assert_eq!(flash_state(b), Some(FlashState::AwaitingReboot), "{id}");
+    assert!(
+        !staging_record_exists(node, id),
+        "{id}: staging record gone"
+    );
+    assert!(b.bank_provider.banks().unwrap().in_trial, "{id}");
+}
+
+#[tokio::test]
+async fn one_execute_arms_every_prepared_member_with_one_seal() {
+    let node = Node::new("arm-both");
+    let vm1 = prepare_vm1(&node).await;
+    let vm2 = prepare_vm2(&node).await;
+    assert_prepared(&node, &vm1, "vm1");
+    assert_prepared(&node, &vm2, "vm2");
+    let before = node.store.write_count();
+
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+
+    assert_eq!(
+        node.store.write_count(),
+        before + one_seal_cost(),
+        "one seal"
+    );
+    assert_armed(&node, &vm1, "vm1");
+    assert_armed(&node, &vm2, "vm2");
+    assert!(!node.coord.is_arming());
+
+    // vm2's execute finds its work done.
+    let state = node.selector_state();
+    let nv = node.nv_bytes();
+    DiagnosticBackend::finalize_flash(&*vm2).await.unwrap();
+    assert_eq!(node.selector_state(), state, "no store write");
+    assert_eq!(node.nv_bytes(), nv, "nothing changed");
+    assert_armed(&node, &vm2, "vm2");
+}
+
+#[tokio::test]
+async fn a_lone_member_arms_with_one_seal() {
+    let node = Node::new("arm-one");
+    let vm1 = prepare_vm1(&node).await;
+    let before = node.store.write_count();
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    assert_eq!(node.store.write_count(), before + one_seal_cost());
+    assert_armed(&node, &vm1, "vm1");
+}
+
+#[tokio::test]
+async fn an_open_sibling_refuses_the_arming() {
+    let node = Node::new("arm-open");
+    let vm1 = prepare_vm1(&node).await;
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    // vm2 owes a payload: still uploading.
+    push_manifest(
+        &vm2,
+        "u-vm2",
+        manifest_for("vm2", &[("rootfs.img", b"new vm2 rootfs")]),
+    )
+    .await;
+    assert_eq!(
+        vm2.member_state(),
+        machine_mgr::node_update::MemberState::Open
+    );
+    let state = node.selector_state();
+
+    let err = DiagnosticBackend::finalize_flash(&*vm1)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, BackendError::Busy(ref m) if m.contains("vm2") && m.contains("not prepared")),
+        "{err:?}"
+    );
+    assert_eq!(node.selector_state(), state, "no store write");
+    assert_prepared(&node, &vm1, "vm1");
+}
+
+/// Fails every activation.
+struct FailingActivator;
+impl machine_mgr::BankActivator for FailingActivator {
+    fn activate(&self, _bank_dir: &Path) -> Result<(), machine_mgr::BankActivatorError> {
+        Err(machine_mgr::BankActivatorError::Failed(
+            "synthetic activation failure".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_failing_member_arms_nothing() {
+    let node = Node::new("arm-fail");
+    let vm1 = prepare_vm1(&node).await;
+    let failing = IvdBankProvider::new(
+        node.nv.clone(),
+        slots::VM2,
+        false,
+        Some(node.images()),
+        "vm2".into(),
+        Some(node.hsm.clone()),
+        Some(Arc::new(FailingActivator)),
+        Some(node.selector.clone()),
+    )
+    .with_hsm_crypto(node.crypto.clone())
+    .with_component_id("vm2");
+    let vm2 = prepare_vm2_with(&node, Arc::new(failing)).await;
+    assert_prepared(&node, &vm2, "vm2");
+    let before = node.store.write_count();
+
+    let err = DiagnosticBackend::finalize_flash(&*vm1)
+        .await
+        .expect_err("the arming fails");
+    assert!(
+        matches!(err, BackendError::Internal(ref m) if m.contains("failed at vm2")),
+        "{err:?}"
+    );
+    assert_eq!(node.store.write_count(), before, "no store write");
+    assert_prepared(&node, &vm1, "vm1");
+    assert_prepared(&node, &vm2, "vm2");
+    assert_no_rows_staged(&node);
+    assert!(!node.coord.is_arming());
+
+    // vm2's session aborted: vm1 arms alone, with one seal.
+    DiagnosticBackend::abort_flash(&*vm2, "").await.unwrap();
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    assert_eq!(node.store.write_count(), before + one_seal_cost());
+    assert_armed(&node, &vm1, "vm1");
+}
+
+#[tokio::test]
+async fn a_failing_seal_arms_nothing_and_a_retry_arms_both() {
+    let node = Node::new("arm-seal-fail");
+    let vm1 = prepare_vm1(&node).await;
+    let vm2 = prepare_vm2(&node).await;
+    let before = node.store.write_count();
+
+    node.store.set_fail_writes(true);
+    let err = DiagnosticBackend::finalize_flash(&*vm1)
+        .await
+        .expect_err("the seal fails");
+    assert!(err.to_string().contains("boot vector"), "{err}");
+    node.store.set_fail_writes(false);
+    assert_eq!(node.store.write_count(), before);
+    assert_prepared(&node, &vm1, "vm1");
+    assert_prepared(&node, &vm2, "vm2");
+    assert_no_rows_staged(&node);
+    assert!(!node.coord.is_arming());
+
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+    assert_eq!(node.store.write_count(), before + one_seal_cost());
+    assert_armed(&node, &vm1, "vm1");
+    assert_armed(&node, &vm2, "vm2");
+}
+
+/// A prepared member registered as `id` whose arming waits for the sender.
+fn parked_member(node: &Node, id: &str) -> futures::channel::oneshot::Sender<()> {
+    use machine_mgr::node_update::{ArmingMember, MemberState};
+    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    node.coord.register_member(
+        id,
+        ArmingMember {
+            state: Arc::new(|| MemberState::Prepared),
+            arm: Arc::new(move || {
+                let rx = rx.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(())
+                })
+            }),
+            undo: Arc::new(|| Box::pin(async {})),
+            settle: Arc::new(|| {}),
+        },
+    );
+    tx
+}
+
+/// Disables nothing, reports no reboot owed.
+struct NoopDeactivator(std::sync::atomic::AtomicUsize);
+impl machine_mgr::Deactivator for NoopDeactivator {
+    fn deactivate(&self) -> Result<machine_mgr::DeactivateOutcome, machine_mgr::DeactivateError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(machine_mgr::DeactivateOutcome {
+            reboot_required: false,
+        })
+    }
+}
+
+/// Validates anything as a disable manifest.
+struct CannedDisable;
+impl ManifestProvider for CannedDisable {
+    fn validate(&self, d: &[u8], m: u32) -> Result<ValidatedFirmware, ManifestError> {
+        let mut v = Canned {
+            secver: SECVER,
+            release: "1.0",
+        }
+        .validate(d, m)?;
+        v.component_name = "vm2".into();
+        v.disable_target = Some(0);
+        Ok(v)
+    }
+}
+
+#[tokio::test]
+async fn a_disable_waits_for_the_arming() {
+    let node = Node::new("arm-disable");
+    let vm1 = prepare_vm1(&node).await;
+    let deactivator = Arc::new(NoopDeactivator(Default::default()));
+    let vm2 = Arc::new(
+        ComponentBackend::with_options(
+            slots::VM2,
+            node.nv.clone(),
+            Arc::new(CannedDisable),
+            ComponentConfig::default(),
+            None,
+            Some(node.images()),
+            Some(node.hsm.clone()),
+        )
+        .with_id("vm2".into())
+        .with_bank_spec(crate::bank_spec::BankSetSpec {
+            dir_name: "vm2".into(),
+        })
+        .with_hsm_crypto(node.crypto.clone())
+        .with_node_coordinator(node.coord.clone())
+        .with_deactivator(deactivator.clone())
+        .with_bank_provider(Arc::new(node.provider(slots::VM2, "vm2"))),
+    );
+    crate::component_adapter::ComponentAdapter::new(vm2.clone());
+    push_manifest(
+        &vm2,
+        "u-disable",
+        manifest_for("vm2", &[("rootfs.img", b"not delivered")]),
+    )
+    .await;
+    assert_eq!(
+        vm2.member_state(),
+        machine_mgr::node_update::MemberState::Other
+    );
+    let release = parked_member(&node, "parked");
+    let before = node.store.write_count();
+
+    let mut arming = Box::pin(DiagnosticBackend::finalize_flash(&*vm1));
+    assert!(futures::poll!(&mut arming).is_pending(), "parked");
+    assert!(node.coord.is_arming());
+    let mut disable = Box::pin(DiagnosticBackend::finalize_flash(&*vm2));
+    for _ in 0..3 {
+        assert!(futures::poll!(&mut disable).is_pending(), "waits");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(deactivator.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        node.store.write_count(),
+        before,
+        "vm1's row not sealed early"
+    );
+
+    release.send(()).unwrap();
+    arming.await.unwrap();
+    assert_eq!(node.store.write_count(), before + one_seal_cost());
+    assert_armed(&node, &vm1, "vm1");
+    disable.await.unwrap();
+    assert_eq!(deactivator.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_cut_arming_closes_the_window() {
+    let node = Node::new("arm-cut");
+    let vm1 = prepare_vm1(&node).await;
+    let _release = parked_member(&node, "parked");
+    let before = node.store.write_count();
+
+    let mut arming = Box::pin(DiagnosticBackend::finalize_flash(&*vm1));
+    assert!(futures::poll!(&mut arming).is_pending(), "parked");
+    assert!(node.coord.is_arming());
+    drop(arming);
+
+    assert!(!node.coord.is_arming());
+    assert_eq!(node.store.write_count(), before);
+    assert_no_rows_staged(&node);
+    // The window is closed: a seal writes.
+    let mut g = node.selector.write().unwrap();
+    g.stage("vm2", Bank::A, BTreeMap::new());
+    assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
+}
+
+#[tokio::test]
+async fn an_armed_node_rolls_back_as_one_and_refuses_a_commit_before_the_restart() {
+    let node = Node::new("arm-verdict");
+    let vm1 = prepare_vm1(&node).await;
+    let vm2 = prepare_vm2(&node).await;
+    DiagnosticBackend::finalize_flash(&*vm1).await.unwrap();
+
+    // A new session on a third component is refused before any restart.
+    let host = node.backend(slots::OS, "host", SECVER, "2.0");
+    let err = DiagnosticBackend::start_flash(&*host)
+        .await
+        .expect_err("an armed node is closed");
+    assert!(
+        matches!(err, BackendError::Busy(ref m) if m.contains("vm1") && m.contains("vm2")),
+        "{err:?}"
+    );
+
+    let backends: std::collections::HashMap<String, Arc<dyn DiagnosticBackend>> = [
+        ("vm1".to_string(), vm1.clone() as Arc<dyn DiagnosticBackend>),
+        ("vm2".to_string(), vm2.clone() as Arc<dyn DiagnosticBackend>),
+    ]
+    .into_iter()
+    .collect();
+    let state = sovd_api::AppState::new(backends);
+    let comps: Vec<Arc<dyn machine_mgr::Component>> = [vm1.clone(), vm2.clone()]
+        .into_iter()
+        .map(|b| Arc::new(crate::component_adapter::ComponentAdapter::new(b)) as _)
+        .collect();
+
+    let out = crate::sovd::routes::run_verdict(
+        &comps,
+        crate::sovd::routes::Verdict::Commit,
+        sovd_api::Tree::V1,
+        &state,
+        Some(&node.selector),
+    )
+    .await;
+    assert!(out.acted.is_empty(), "{:?}", out.acted);
+    assert!(out.all_errors_busy);
+    for id in ["vm1", "vm2"] {
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.starts_with(id) && e.contains("commit refused")),
+            "{id}: {:?}",
+            out.errors
+        );
+    }
+
+    let out = crate::sovd::routes::run_verdict(
+        &comps,
+        crate::sovd::routes::Verdict::Rollback,
+        sovd_api::Tree::V1,
+        &state,
+        Some(&node.selector),
+    )
+    .await;
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.acted, vec!["vm1".to_string(), "vm2".to_string()]);
+    for set in [slots::VM1, slots::VM2] {
+        let s = crate::ota::status(&node.nv.lock().unwrap(), set).unwrap();
+        assert_eq!((s.active_bank, s.committed), (Bank::A, true), "{set:?}");
+    }
+    assert!(!node.selector.read().unwrap().is_trial());
 }

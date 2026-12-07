@@ -163,6 +163,24 @@ pub struct SystemBankManager {
     commit_held: bool,
     /// A `commit` was asked for inside the window; the release runs it.
     commit_owed: bool,
+    /// Inside a [`hold_seal`](Self::hold_seal) window: `seal` writes
+    /// nothing.
+    seal_held: bool,
+    /// A `seal` was asked for inside the window, with this armed boot id; the
+    /// release runs it.
+    seal_owed: Option<Option<String>>,
+}
+
+/// What [`SystemBankManager::seal`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealOutcome {
+    /// The staged selection is the PRIMARY now.
+    Written,
+    /// Inside a [`hold_seal`](SystemBankManager::hold_seal) window: nothing
+    /// written; the release seals.
+    Held,
+    /// Nothing was staged; nothing written.
+    Nothing,
 }
 
 impl SystemBankManager {
@@ -256,6 +274,8 @@ impl SystemBankManager {
             pending: None,
             commit_held: false,
             commit_owed: false,
+            seal_held: false,
+            seal_owed: None,
         })
     }
 
@@ -350,11 +370,62 @@ impl SystemBankManager {
     /// makes `pending` the new `current`. SECONDARY (the rollback floor) is
     /// deliberately untouched.
     ///
-    /// Returns `Ok(false)` (no-op, nothing written) when there is nothing
+    /// Returns `Ok(Nothing)` (no-op, nothing written) when there is nothing
     /// staged. A failed activation returns `Err` with `pending`, `current` and
     /// `generation` untouched, so a retry seals the same selection.
-    pub fn seal(&mut self, armed_boot_id: Option<&str>) -> Result<bool, SelectorError> {
+    ///
+    /// Inside a [`hold_seal`](Self::hold_seal) window it writes nothing: it
+    /// remembers `armed_boot_id` and that a seal is owed, leaves `pending` in
+    /// place and returns `Ok(Held)`; [`release_seal`](Self::release_seal)
+    /// runs it.
+    pub fn seal(&mut self, armed_boot_id: Option<&str>) -> Result<SealOutcome, SelectorError> {
+        if self.seal_held {
+            self.seal_owed = Some(armed_boot_id.map(str::to_string));
+            return Ok(SealOutcome::Held);
+        }
         self.seal_with(Self::armed_header(armed_boot_id))
+            .map(|written| {
+                if written {
+                    SealOutcome::Written
+                } else {
+                    SealOutcome::Nothing
+                }
+            })
+    }
+
+    /// Open a window in which [`seal`](Self::seal) only stages: the node
+    /// arming holds the seal while its members activate, so the shared vector
+    /// is sealed once, with every member's row, by
+    /// [`release_seal`](Self::release_seal) — or not at all,
+    /// [`discard_pending`](Self::discard_pending). Until then the stored
+    /// state is what `current`, `generation`, `is_trial` and
+    /// `component_in_trial` report.
+    pub fn hold_seal(&mut self) {
+        self.seal_held = true;
+    }
+
+    /// Close the [`hold_seal`](Self::hold_seal) window. If a seal was asked
+    /// for inside it and rows are staged, the one seal runs now, armed at the
+    /// last boot id given: `Ok(Written)`; `Ok(Nothing)` otherwise. A failed
+    /// seal still closes the window and leaves `pending` as it was — the
+    /// caller discards it.
+    pub fn release_seal(&mut self) -> Result<SealOutcome, SelectorError> {
+        self.seal_held = false;
+        let Some(armed_boot_id) = self.seal_owed.take() else {
+            return Ok(SealOutcome::Nothing);
+        };
+        self.seal(armed_boot_id.as_deref())
+    }
+
+    /// Drop the staged rows and any owed seal without a store write, close a
+    /// [`hold_seal`](Self::hold_seal) window, and tell the store
+    /// ([`SelectorStore::discard_staged`]) so a store keeping staged state of
+    /// its own drops it too.
+    pub fn discard_pending(&mut self) {
+        self.pending = None;
+        self.seal_owed = None;
+        self.seal_held = false;
+        self.store.discard_staged();
     }
 
     /// [`seal`](Self::seal) for rows re-pinned outside an update transaction
@@ -366,7 +437,15 @@ impl SystemBankManager {
     /// unarmed one (unknown boot ids, nothing counted, no resolution). The
     /// header is re-recorded for the new generation; [`commit`](Self::commit)
     /// does not touch it.
+    ///
+    /// Refused inside a [`hold_seal`](Self::hold_seal) window, nothing
+    /// written: a row pin there would seal the arming's rows early.
     pub fn seal_keeping_header(&mut self) -> Result<bool, SelectorError> {
+        if self.seal_held {
+            return Err(SelectorError::Unsignable(
+                "a row re-pin inside a node arming — the arming seals the vector".into(),
+            ));
+        }
         let header = self
             .transaction
             .clone()
@@ -719,10 +798,10 @@ mod tests {
         let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
         m.stage("vm1", Bank::A, BTreeMap::new());
         m.stage("vm2", Bank::A, BTreeMap::new());
-        assert!(m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Written);
         m.commit().unwrap();
         m.stage("vm2", Bank::B, BTreeMap::new());
-        assert!(m.seal(Some("boot-1")).unwrap());
+        assert_eq!(m.seal(Some("boot-1")).unwrap(), SealOutcome::Written);
         m.observe_node_boot("boot-2").unwrap();
         m.rollback(Reason::Verdict).unwrap();
         assert!(m.rollback_restart_owed(Some("boot-2")));
@@ -774,13 +853,13 @@ mod tests {
 
         // Establish a committed floor at A so the staged change is observable.
         m.stage("vm1", Bank::A, BTreeMap::new());
-        assert!(m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Written);
         m.commit().unwrap();
         assert!(!m.is_trial());
 
         // Stage B, seal.
         m.stage("vm1", Bank::B, BTreeMap::new());
-        assert!(m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Written);
 
         assert_eq!(m.active_bank("vm1"), Some(Bank::B));
         assert!(m.is_trial(), "current(B) != committed(A) => trial");
@@ -936,10 +1015,14 @@ mod tests {
         let mut m = SystemBankManager::load(Box::new(StubSelectorStore)).unwrap();
         assert_eq!(m.generation(), 0);
         assert_eq!(m.active_bank("vm1"), None);
-        assert!(!m.seal(None).unwrap(), "nothing staged => seal is a no-op");
+        assert_eq!(
+            m.seal(None).unwrap(),
+            SealOutcome::Nothing,
+            "nothing staged => seal is a no-op"
+        );
 
         m.stage("vm1", Bank::B, BTreeMap::new());
-        assert!(m.seal(None).unwrap()); // writes are dropped by the stub, but in-mem state advances
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Written); // writes are dropped by the stub, but in-mem state advances
         assert_eq!(m.active_bank("vm1"), Some(Bank::B));
         assert_eq!(m.generation(), 1);
     }
@@ -963,7 +1046,7 @@ mod tests {
         assert_eq!(store.read_primary().unwrap().unwrap().generation, 1);
 
         store.set_fail_writes(false);
-        assert!(m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Written);
         assert_eq!(m.active_bank("vm1"), Some(Bank::B));
         assert_eq!(
             m.generation(),
@@ -1015,7 +1098,7 @@ mod tests {
     fn seal_with_nothing_staged_writes_nothing() {
         let store = InMemorySelectorStore::new();
         let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
-        assert!(!m.seal(None).unwrap());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Nothing);
         assert_eq!(store.write_count(), 0);
         assert!(store.read_primary().unwrap().is_none());
     }
@@ -1100,6 +1183,158 @@ mod tests {
         m.commit().unwrap();
         assert_eq!(store.write_count(), before + 1, "the window is closed");
         assert!(!m.is_trial());
+    }
+
+    // --- the held seal of a node arming ---
+
+    /// A store that counts [`SelectorStore::discard_staged`] calls.
+    struct DiscardCounting {
+        inner: InMemorySelectorStore,
+        discards: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SelectorStore for DiscardCounting {
+        fn read_primary(&self) -> Result<Option<BootVector>, SelectorError> {
+            self.inner.read_primary()
+        }
+        fn read_secondary(&self) -> Result<Option<BootVector>, SelectorError> {
+            self.inner.read_secondary()
+        }
+        fn activate(
+            &self,
+            entries: &BTreeMap<String, ComponentEntry>,
+            header: &Transaction,
+        ) -> Result<u64, SelectorError> {
+            self.inner.activate(entries, header)
+        }
+        fn commit(&self) -> Result<(), SelectorError> {
+            self.inner.commit()
+        }
+        fn rollback(&self, header: &Transaction) -> Result<u64, SelectorError> {
+            self.inner.rollback(header)
+        }
+        fn read_transaction(&self) -> Result<Option<(u64, Transaction)>, SelectorError> {
+            self.inner.read_transaction()
+        }
+        fn write_transaction(
+            &self,
+            generation: u64,
+            header: &Transaction,
+        ) -> Result<(), SelectorError> {
+            self.inner.write_transaction(generation, header)
+        }
+        fn discard_staged(&self) {
+            self.discards
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// vm1 and vm2 committed on A.
+    fn committed_pair() -> (InMemorySelectorStore, SystemBankManager) {
+        let store = InMemorySelectorStore::new();
+        let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        m.stage("vm2", Bank::A, BTreeMap::new());
+        m.seal(None).unwrap();
+        m.commit().unwrap();
+        (store, m)
+    }
+
+    #[test]
+    fn seals_inside_a_held_window_write_nothing_and_the_release_seals_once() {
+        let (store, mut m) = committed_pair();
+        let before = store.write_count();
+        m.hold_seal();
+        m.stage("vm1", Bank::B, BTreeMap::new());
+        assert_eq!(m.seal(Some("boot-x")).unwrap(), SealOutcome::Held);
+        m.stage("vm2", Bank::B, BTreeMap::new());
+        assert_eq!(m.seal(Some("boot-a")).unwrap(), SealOutcome::Held);
+        assert_eq!(store.write_count(), before, "nothing written in the window");
+        assert_eq!(m.generation(), 1);
+        assert!(!m.is_trial(), "the stored state stands in the window");
+        assert!(!m.component_in_trial("vm1"));
+        assert_eq!(m.active_bank("vm1"), Some(Bank::A));
+
+        assert_eq!(m.release_seal().unwrap(), SealOutcome::Written);
+        assert_eq!(store.write_count(), before + 1, "one seal");
+        let primary = store.read_primary().unwrap().unwrap();
+        assert_eq!(primary.entries["vm1"].bank, Bank::B);
+        assert_eq!(primary.entries["vm2"].bank, Bank::B);
+        assert!(m.component_in_trial("vm1") && m.component_in_trial("vm2"));
+        assert_eq!(
+            m.transaction().unwrap().armed_boot_id,
+            boot_id_digest("boot-a"),
+            "armed at the last boot id given"
+        );
+
+        // The window is closed: a seal writes again.
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Written);
+        assert_eq!(store.write_count(), before + 2);
+    }
+
+    #[test]
+    fn a_release_with_no_seal_owed_writes_nothing() {
+        let (store, mut m) = committed_pair();
+        let before = store.write_count();
+        m.hold_seal();
+        assert_eq!(m.release_seal().unwrap(), SealOutcome::Nothing);
+        assert_eq!(store.write_count(), before);
+    }
+
+    #[test]
+    fn a_failed_release_closes_the_window_and_keeps_pending() {
+        let (store, mut m) = committed_pair();
+        m.hold_seal();
+        m.stage("vm1", Bank::B, BTreeMap::new());
+        m.seal(None).unwrap();
+        store.set_fail_writes(true);
+        assert!(m.release_seal().is_err());
+        store.set_fail_writes(false);
+        assert_eq!(m.active_bank("vm1"), Some(Bank::A));
+        // `pending` is still there: a seal outside the window writes it.
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Written);
+        assert_eq!(m.active_bank("vm1"), Some(Bank::B));
+    }
+
+    #[test]
+    fn discard_pending_writes_nothing_and_tells_the_store() {
+        let discards = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = InMemorySelectorStore::new();
+        let mut m = SystemBankManager::load(Box::new(DiscardCounting {
+            inner: inner.clone(),
+            discards: discards.clone(),
+        }))
+        .unwrap();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        m.seal(None).unwrap();
+        let before = inner.write_count();
+
+        m.hold_seal();
+        m.stage("vm1", Bank::B, BTreeMap::new());
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Held);
+        m.discard_pending();
+        assert_eq!(inner.write_count(), before, "nothing written");
+        assert_eq!(discards.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(m.release_seal().unwrap(), SealOutcome::Nothing);
+        // The window is closed and nothing is staged.
+        assert_eq!(m.seal(None).unwrap(), SealOutcome::Nothing);
+        assert_eq!(m.active_bank("vm1"), Some(Bank::A));
+    }
+
+    #[test]
+    fn a_row_repin_inside_a_held_window_is_refused() {
+        let (store, mut m) = committed_pair();
+        let before = store.write_count();
+        m.hold_seal();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        assert!(m.seal_keeping_header().is_err());
+        assert_eq!(store.write_count(), before);
+        m.discard_pending();
+        assert!(
+            !m.seal_keeping_header().unwrap(),
+            "outside the window again"
+        );
     }
 
     // --- the PRIMARY transaction header ---

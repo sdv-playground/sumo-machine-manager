@@ -672,12 +672,34 @@ neither it is unknown. Two gates refuse a new flash (409):
 - **Pending reset**: any component is `pending_reset` (its install needs a node reset that
   has not happened yet). That list is `reboot_owed` on the wire, and the phase is
   `RebootPending`.
-- **Trial after the reboot**: any component is `in_trial` and the node has rebooted since
-  arming (`rebooted_since_arming == true`): the trial awaits its verdict. Before that
-  reboot (`false` or unknown) an in-trial component is an armed sibling of the same step,
-  so a new flash joins — one step, one reboot, one verdict, for Local-reset components too.
+- **Armed is closed**: any component is `in_trial`, whether or not the node has rebooted
+  since arming, or an arming is running. Every member of a campaign step opens its session
+  before the first execute.
 
-Otherwise a new flash opens the in-memory `Staging` set or joins it. There is no session
+Otherwise a new flash opens the in-memory `Staging` set or joins it.
+
+**Arming is a node operation.** With the boot vector on the coordinator (`with_system_bank`,
+or `with_boot_vector` alone), an execute (`finalize_flash`) of a banked dual-bank update arms
+every prepared member of the node — session complete, transfer `AwaitingActivation`, not
+staged in place, not a disable — in one step: this component first, then the others in
+registration order, each running its own execute work (install into NV, the bank activator,
+armed state, reboot-owed) while the vector holds its seal
+(`SystemBankManager::hold_seal`: `seal` then only stages and reports `Held`); then the one
+seal with every member's row (`release_seal`), and each member's staging record goes
+(`BankProvider::settle_armed`). A later execute on a member armed so returns at once. While
+another member is still open (uploading, preparing) the arming is refused (409, nothing
+changed). The first failure — a member's or the seal's — undoes every member processed, in
+reverse (NV rolled back only where its install moved it, reboot-owed cleared, transfer
+`AwaitingActivation`, staging record still there), and drops the staged rows without a write
+(`discard_pending`, which tells the store through `SelectorStore::discard_staged`): nothing is
+armed, every member reads prepared. A bank activator's write to the inactive bank is not
+reversed; nothing names that bank once the rows are dropped. An arming cut mid-way (its future
+dropped) drops the staged rows and ends the arming, but cannot run the members' async undo;
+the next start settles an NV trial the vector does not name (`ota::settle_ended_trial`). Every
+execute on the node holds the coordinator's execute lock for its whole run, so no other
+execute — a disable's row pin included — stages on or writes the vector during an arming. A
+row re-pin inside the window is refused (`seal_keeping_header`). Without a boot vector on the
+coordinator, or without a coordinator, each component arms alone, as before. There is no session
 id. The phase is `Trial` while a component is in trial and none is pending. The NV
 reboot-owed record (`NvUpdateSession`) is still written at arming and cleared at the
 verdict; only its armed boot id is read, by the fallback above. It goes away in a later
