@@ -317,6 +317,7 @@ fn component_spec(member: &state::Member, layout: &Layout) -> ComponentSpec {
         host_diagnostics: false,
         attest_time: false,
         vm_principal: false,
+        manifest_row: false,
     }
 }
 

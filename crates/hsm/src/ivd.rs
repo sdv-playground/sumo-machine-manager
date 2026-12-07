@@ -1256,6 +1256,35 @@ pub fn discard_staged(bank_dir: &Path) -> Result<bool, IvdError> {
     Ok(removed)
 }
 
+/// Length and SHA-256 of the live manifest bytes of `bank_dir`
+/// ([`IVD_MANIFEST_FILE`]) — what a boot-vector row that names the manifest
+/// records. Plain file hashing: no signature check, no HSM.
+#[cfg(feature = "crypto")]
+pub fn manifest_digest(bank_dir: &Path) -> Result<(u64, [u8; 32]), IvdError> {
+    file_digest(&bank_dir.join(IVD_MANIFEST_FILE))
+}
+
+/// [`manifest_digest`] of the manifest staged in place
+/// ([`IVD_STAGED_MANIFEST_FILE`]): `Some` only when both staged files exist,
+/// as [`read_staged_manifest_unverified`] reads a staged pair.
+#[cfg(feature = "crypto")]
+pub fn staged_manifest_digest(bank_dir: &Path) -> Result<Option<(u64, [u8; 32])>, IvdError> {
+    let manifest_path = bank_dir.join(IVD_STAGED_MANIFEST_FILE);
+    if !manifest_path.exists() || !bank_dir.join(IVD_STAGED_SIGNATURE_FILE).exists() {
+        return Ok(None);
+    }
+    file_digest(&manifest_path).map(Some)
+}
+
+#[cfg(feature = "crypto")]
+fn file_digest(path: &Path) -> Result<(u64, [u8; 32]), IvdError> {
+    let (sha256, size) =
+        sha256_file(path, hash_block_size()).map_err(|e| IvdError::Io(e, path.to_path_buf()))?;
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&sha256);
+    Ok((size, digest))
+}
+
 /// Rename `dir/from` over `dir/to`, then fsync `dir` so the rename survives a
 /// power cut.
 fn rename_in(dir: &Path, from: &str, to: &str) -> Result<(), IvdError> {
@@ -2049,6 +2078,51 @@ mod tests {
         );
         assert!(!bank.join(IVD_STAGED_MANIFEST_FILE).exists());
         assert!(!bank.join(IVD_STAGED_SIGNATURE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&bank);
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    #[test]
+    fn manifest_digest_is_the_sha256_of_the_file_bytes() {
+        let (_hsm, bank, keystore) = bank_with_staged_rename("manifest-digest");
+        let live = std::fs::read(bank.join(IVD_MANIFEST_FILE)).unwrap();
+        let (size, digest) = manifest_digest(&bank).unwrap();
+        assert_eq!(size, live.len() as u64);
+        assert_eq!(digest.to_vec(), sha256(&live));
+
+        let staged = std::fs::read(bank.join(IVD_STAGED_MANIFEST_FILE)).unwrap();
+        let (size, digest) = staged_manifest_digest(&bank).unwrap().unwrap();
+        assert_eq!(size, staged.len() as u64);
+        assert_eq!(digest.to_vec(), sha256(&staged));
+        assert_ne!(staged, live);
+
+        let empty = temp_bank("manifest-digest-absent");
+        assert!(
+            matches!(manifest_digest(&empty), Err(IvdError::Io(e, _)) if e.kind() == std::io::ErrorKind::NotFound)
+        );
+        for d in [&bank, &empty, &keystore] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A staged manifest without its signature (a stage or rollback cut) and
+    /// a staged signature alone (a commit cut between its renames) are no
+    /// staged manifest.
+    #[test]
+    fn staged_manifest_digest_is_none_for_a_cut_stage() {
+        let (_hsm, bank, keystore) = bank_with_staged_rename("staged-digest-cut");
+        std::fs::remove_file(bank.join(IVD_STAGED_SIGNATURE_FILE)).unwrap();
+        assert!(staged_manifest_digest(&bank).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&bank);
+        let _ = std::fs::remove_dir_all(&keystore);
+
+        let (_hsm, bank, keystore) = bank_with_staged_rename("staged-digest-cut-commit");
+        std::fs::rename(
+            bank.join(IVD_STAGED_MANIFEST_FILE),
+            bank.join(IVD_MANIFEST_FILE),
+        )
+        .unwrap();
+        assert!(staged_manifest_digest(&bank).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&bank);
         let _ = std::fs::remove_dir_all(&keystore);
     }

@@ -8,6 +8,26 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-mgr: a bank's boot-vector row can be its manifest digest. With `manifest_row: true` on
+  a file-bank component spec (`IvdBankProvider::with_manifest_row`), the row holds one image,
+  `ivd-manifest.cbor`, with the size and SHA-256 of the bank's manifest bytes, instead of the
+  manifest's per-file list. The row follows the manifest: `activate` seals it; a disable re-pins it
+  to the sentinel when no trial stands and no rollback still owes the node restart (otherwise the
+  disable goes on as before and the next start re-pins); a commit in place pins the staged manifest
+  first — that vector write is its commit point — then renames, and is refused, with nothing
+  changed, while another trial stands. `check_manifest_row` is the read-only check a launch runs:
+  a disabled sentinel passes whatever the row says, a row naming no manifest is `Unpinned`, one
+  naming the live or the staged manifest passes, anything else is a `Mismatch`.
+  `IvdBankProvider::settle_manifest_row` (run by the factory when it builds the provider) finishes
+  an in-place commit cut after its vector write and pins an old-shape row or a disabled bank after
+  verifying the manifest's signature; it never re-pins a manifest that mismatches its row.
+  `banks`, the installed manifest and every SOVD answer still report the per-file list.
+  `hsm::ivd::{manifest_digest, staged_manifest_digest}` and `BootSelector::entry` are new.
+  **Host-facing:** none for a host that does not opt in (the field defaults to false; a config
+  without it parses unchanged). A host that sets `manifest_row: true` calls `check_manifest_row`
+  with the vector's entry before it launches the bank, and refuses the launch on `Err`. Code that
+  builds `ComponentSpec` as a struct literal adds `manifest_row: false`.
+
 - hsm: a `LinkBClient` made by `connect` survives its backend restarting. A call that meets a dead
   connection fails and drops it (the op is not retried: it may have run), and the next call
   connects to the same socket again. `link_b::spawn_backend` starts a backend without connecting,

@@ -79,6 +79,7 @@ mod tests {
             host_diagnostics: false,
             attest_time: false,
             vm_principal: false,
+            manifest_row: false,
         };
 
         let mut nv = NvStore::new(MemBlockDevice::new(nv_device_size(10) as usize));

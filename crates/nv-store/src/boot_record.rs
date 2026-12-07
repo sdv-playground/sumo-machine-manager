@@ -2,9 +2,11 @@
 //! [`SelectorStore`] over it ([`RecordSelectorStore`]).
 //!
 //! A boot stage keeps a record of its own: two copies, a generation it issues
-//! (possibly from a hardware counter), its own commit and rollback — and only
-//! the rows of the components it routes. The record stays minimal: nothing
-//! goes into it that the boot stage does not need to boot. Everything else the
+//! (possibly from a hardware counter), its own commit and rollback — and a row
+//! for every component the node verifies, which are the components the host's
+//! record routes. A row carries only what is needed for operation, no
+//! additional metadata (a bank provider may make it the digest of the bank's
+//! manifest alone). Everything else the
 //! node needs — the **manager rows** (the components whose bank the machine
 //! manager selects after boot) and the transaction header — lives in side
 //! files next to it, tied to the record by generation. That mechanism is the

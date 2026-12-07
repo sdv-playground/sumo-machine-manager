@@ -413,7 +413,8 @@ pub trait BankProvider: Send + Sync {
     /// [`DISABLED_RECORD_PATH`], zero digest, size 0) at `gen`, identity carried
     /// over from the record being replaced. Must persist or return `Err` —
     /// never a silent no-op: an unsigned or unsignable record leaves nothing for
-    /// the start gate to read.
+    /// the start gate to read. A provider may update its boot-vector row to
+    /// name the sentinel; the disable does not depend on it.
     fn write_disabled_record(&self, bank: Bank, gen: u64) -> Result<(), BankError>;
 
     /// The gen of a SIGNATURE-VERIFIED sentinel record on `bank`, else
@@ -473,8 +474,9 @@ pub trait BankProvider: Send + Sync {
         Err(BankError::Unsupported("staging an update in place".into()))
     }
 
-    /// Make the firmware staged in place the bank's installed firmware.
-    /// Default `Unsupported`.
+    /// Make the firmware staged in place the bank's installed firmware. A
+    /// provider may update its boot-vector row to name it first, making that
+    /// write the commit point. Default `Unsupported`.
     fn commit_in_place(&self) -> Result<(), BankError> {
         Err(BankError::Unsupported(
             "committing an in-place update".into(),
