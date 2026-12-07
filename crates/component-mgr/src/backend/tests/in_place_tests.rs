@@ -806,6 +806,7 @@ async fn one_node_verdict_commits_the_banked_install_before_the_in_place_one() {
         crate::sovd::routes::Verdict::Commit,
         sovd_api::Tree::V1,
         &sovd_api::AppState::new(std::collections::HashMap::new()),
+        Some(&node.selector),
     )
     .await;
 

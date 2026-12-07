@@ -2570,6 +2570,7 @@ struct VerdictNode {
     backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
     members: HashMap<String, Arc<CountingMember>>,
     nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
+    store: InMemorySelectorStore,
     selector: SharedSystemBankState,
     keys: TestKeys,
 }
@@ -2584,7 +2585,10 @@ impl VerdictNode {
         let manifest_provider: Arc<dyn ManifestProvider> = Arc::new(suit_provider);
         let nv = fresh_nv();
         // A committed generation to roll back to: every member on bank A.
-        let selector = empty_selector();
+        let store = InMemorySelectorStore::new();
+        let selector: SharedSystemBankState = Arc::new(std::sync::RwLock::new(
+            SystemBankManager::load(Box::new(store.clone())).unwrap(),
+        ));
         {
             let mut g = selector.write().unwrap();
             for &(id, _, _) in members {
@@ -2654,6 +2658,7 @@ impl VerdictNode {
             backends,
             members: counted,
             nv,
+            store,
             selector,
             keys,
         }
@@ -2881,9 +2886,56 @@ async fn v1_node_rollback_skips_a_staged_member_without_rollback() {
 
 #[cfg(feature = "legacy-tree")]
 #[tokio::test]
-async fn v1_node_commit_skips_a_staged_member() {
+async fn v1_node_commit_refuses_a_staged_member() {
     let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
     let update_id = node.stage("vm1", 2).await;
+    let writes = node.store.write_count();
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("vm1: commit refused: armed, its restart has not been observed"),
+        "{body}"
+    );
+    assert_eq!(body["result"]["committed"], serde_json::json!([]));
+    assert_eq!(node.direct("vm1"), (0, 0));
+    assert!(!bank_state(&node.nv, slots::VM1).committed);
+    assert_eq!(node.store.write_count(), writes);
+    assert!(node.selector.read().unwrap().is_trial());
+    let status = node.v1_status("vm1", &update_id).await;
+    assert_eq!(status["x-ota-substate"], "awaiting-verdict", "{status}");
+}
+
+/// The store writes of one boot-vector commit, measured on a vector of its
+/// own.
+#[cfg(feature = "legacy-tree")]
+fn one_commit_cost() -> usize {
+    let store = InMemorySelectorStore::new();
+    let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+    m.stage("vm1", Bank::A, Default::default());
+    m.seal(None).unwrap();
+    let before = store.write_count();
+    m.commit().unwrap();
+    store.write_count() - before
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_commit_commits_the_shared_vector_once() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.stage("vm1", 2).await;
+    let vm2 = node.stage("vm2", 2).await;
+    activation_reset(&node.router, "vm1").await;
+    activation_reset(&node.router, "vm2").await;
+    let writes = node.store.write_count();
 
     let (status, body) = post_json(
         &node.router,
@@ -2892,12 +2944,126 @@ async fn v1_node_commit_skips_a_staged_member() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["result"]["committed"], serde_json::json!([]));
-    assert_eq!(body["result"]["skipped"], serde_json::json!(["vm1"]));
+    assert_eq!(
+        body["result"]["committed"],
+        serde_json::json!(["vm1", "vm2"])
+    );
+    assert_eq!(node.store.write_count(), writes + one_commit_cost());
+    for set in [slots::VM1, slots::VM2] {
+        assert!(bank_state(&node.nv, set).committed, "{set:?}");
+    }
+    assert!(!node.selector.read().unwrap().is_trial());
+    node.assert_settled("vm1", &vm1, "COMMITTED").await;
+    node.assert_settled("vm2", &vm2, "COMMITTED").await;
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_commit_with_an_armed_member_is_refused_and_the_rollback_reverts_both() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    let vm1 = node.stage("vm1", 2).await;
+    let vm2 = node.stage("vm2", 2).await;
+    activation_reset(&node.router, "vm2").await;
+    let writes = node.store.write_count();
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("vm1: commit refused: armed"), "{body}");
+    assert!(!error.contains("vm2"), "{body}");
+    assert_eq!(node.store.write_count(), writes, "nothing written");
+    assert!(!bank_state(&node.nv, slots::VM2).committed);
+    assert!(node.selector.read().unwrap().is_trial());
     assert_eq!(node.direct("vm1"), (0, 0));
-    assert!(!bank_state(&node.nv, slots::VM1).committed);
-    let status = node.v1_status("vm1", &update_id).await;
-    assert_eq!(status["x-ota-substate"], "awaiting-verdict", "{status}");
+    assert_eq!(node.direct("vm2"), (0, 0));
+
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-rollback/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["result"]["rolled_back"],
+        serde_json::json!(["vm1", "vm2"])
+    );
+    for set in [slots::VM1, slots::VM2] {
+        assert!(bank_state(&node.nv, set).committed, "{set:?}");
+    }
+    assert!(!node.selector.read().unwrap().is_trial());
+    node.assert_settled("vm1", &vm1, "ROLLED_BACK").await;
+    node.assert_settled("vm2", &vm2, "ROLLED_BACK").await;
+}
+
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_commit_whose_vector_commit_fails_is_completed_by_a_retry() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true), ("vm2", slots::VM2, true)]);
+    node.stage("vm1", 2).await;
+    node.stage("vm2", 2).await;
+    activation_reset(&node.router, "vm1").await;
+    activation_reset(&node.router, "vm2").await;
+    let writes = node.store.write_count();
+
+    node.store.set_fail_writes(true);
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("boot vector: commit failed"),
+        "{body}"
+    );
+    for set in [slots::VM1, slots::VM2] {
+        assert!(bank_state(&node.nv, set).committed, "{set:?}");
+    }
+    assert!(node.selector.read().unwrap().is_trial(), "vector in trial");
+    assert_eq!(node.store.write_count(), writes);
+
+    node.store.set_fail_writes(false);
+    let (status, body) = post_json(
+        &node.router,
+        "/v1/operations/x-update-commit/executions",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["result"]["committed"],
+        serde_json::json!(["vm1", "vm2"])
+    );
+    assert_eq!(node.store.write_count(), writes + one_commit_cost());
+    assert!(!node.selector.read().unwrap().is_trial());
+}
+
+/// Outside a node verdict nothing holds the vector's commit: a member's own
+/// commit writes it.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn a_direct_commit_outside_a_node_verdict_commits_the_vector() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    node.stage("vm1", 2).await;
+    activation_reset(&node.router, "vm1").await;
+    let writes = node.store.write_count();
+
+    machine_mgr::Component::commit_install(&*node.members["vm1"], &machine_mgr::FlashId::new(""))
+        .await
+        .unwrap();
+    assert_eq!(node.store.write_count(), writes + one_commit_cost());
+    assert!(bank_state(&node.nv, slots::VM1).committed);
+    assert!(!node.selector.read().unwrap().is_trial());
 }
 
 #[cfg(feature = "legacy-tree")]

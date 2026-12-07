@@ -1393,7 +1393,10 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // not this one alone. A component on the shared vector is therefore
         // settled only by the node operation, which applies one verdict to
         // all of them (every component's verdict scope is `Node`, so a
-        // per-update verdict is refused on `/v1`).
+        // per-update verdict is refused on `/v1`). The node commit holds the
+        // vector's commit while its members settle and commits it once after
+        // them (`SystemBankManager::hold_commit`), so `commit` below then
+        // writes nothing to the vector itself.
         if let Some(sel) = &self.selector {
             let images = self.sealed_images(bank);
             let mut g = sel.write().expect("selector poisoned");

@@ -158,6 +158,11 @@ pub struct SystemBankManager {
     /// In-memory staging; `None` until `stage` is called. Never persisted until
     /// `seal`.
     pending: Option<BTreeMap<String, ComponentEntry>>,
+    /// Inside a [`hold_commit`](Self::hold_commit) window: `commit` writes
+    /// nothing.
+    commit_held: bool,
+    /// A `commit` was asked for inside the window; the release runs it.
+    commit_owed: bool,
 }
 
 impl SystemBankManager {
@@ -249,6 +254,8 @@ impl SystemBankManager {
             committed_generation,
             transaction,
             pending: None,
+            commit_held: false,
+            commit_owed: false,
         })
     }
 
@@ -389,7 +396,15 @@ impl SystemBankManager {
     /// — "the trial is over, this is now the floor" — at the *current*
     /// generation. PRIMARY is untouched. A failed commit returns `Err` with the
     /// floor untouched. Idempotent.
+    ///
+    /// Inside a [`hold_commit`](Self::hold_commit) window it writes nothing:
+    /// it records that a commit is owed and returns `Ok`, and
+    /// [`release_commit`](Self::release_commit) runs it.
     pub fn commit(&mut self) -> Result<(), SelectorError> {
+        if self.commit_held {
+            self.commit_owed = true;
+            return Ok(());
+        }
         self.store.commit()?;
         self.committed = self.current.clone();
         self.committed_generation = self.generation;
@@ -407,6 +422,28 @@ impl SystemBankManager {
     /// the commit must follow and that cannot be undone.
     pub fn check_commit(&self) -> Result<(), SelectorError> {
         self.store.check_commit()
+    }
+
+    /// Open a window in which [`commit`](Self::commit) only records that a
+    /// commit is owed. The node verdict holds the commit while it settles its
+    /// members: the vector is shared, so one store commit settles all of them,
+    /// and each member asking for its own would write the same commit again.
+    /// The trial still stands inside the window — `is_trial` and
+    /// `component_in_trial` report what the store holds.
+    pub fn hold_commit(&mut self) {
+        self.commit_held = true;
+    }
+
+    /// Close the [`hold_commit`](Self::hold_commit) window. If a commit was
+    /// asked for inside it, it runs now, once: `Ok(true)`; `Ok(false)` when
+    /// none was. A failed commit still closes the window and forgets the owed
+    /// commit — a retry of the verdict asks for it again.
+    pub fn release_commit(&mut self) -> Result<bool, SelectorError> {
+        self.commit_held = false;
+        if !std::mem::take(&mut self.commit_owed) {
+            return Ok(false);
+        }
+        self.commit().map(|()| true)
     }
 
     /// Roll the booted (PRIMARY) selection back to the committed floor
@@ -997,6 +1034,72 @@ mod tests {
         assert_eq!(store.write_count(), before + 2);
         assert!(!m.is_trial());
         assert_eq!(store.read_secondary().unwrap().unwrap().generation, 1);
+    }
+
+    // --- the held commit of a node verdict ---
+
+    /// Floor vm1=A, trial vm1=B.
+    fn in_trial() -> (InMemorySelectorStore, SystemBankManager) {
+        let store = InMemorySelectorStore::new();
+        let mut m = SystemBankManager::load(Box::new(store.clone())).unwrap();
+        m.stage("vm1", Bank::A, BTreeMap::new());
+        m.seal(None).unwrap();
+        m.commit().unwrap();
+        m.stage("vm1", Bank::B, BTreeMap::new());
+        m.seal(None).unwrap();
+        (store, m)
+    }
+
+    #[test]
+    fn commits_inside_a_held_window_write_nothing_and_the_release_writes_once() {
+        let (store, mut m) = in_trial();
+        let before = store.write_count();
+        m.hold_commit();
+        m.commit().unwrap();
+        m.commit().unwrap();
+        assert_eq!(store.write_count(), before, "nothing written in the window");
+        assert!(m.is_trial(), "the trial stands in the window");
+        assert!(m.component_in_trial("vm1"));
+        assert_eq!(m.committed_generation(), 1);
+
+        assert!(m.release_commit().unwrap());
+        assert_eq!(store.write_count(), before + 1, "one commit");
+        assert!(!m.is_trial());
+        assert_eq!(m.committed_generation(), 2);
+        assert_eq!(store.read_secondary().unwrap().unwrap().generation, 2);
+
+        // The window is closed: a commit writes again.
+        m.commit().unwrap();
+        assert_eq!(store.write_count(), before + 2);
+    }
+
+    #[test]
+    fn a_release_with_nothing_owed_writes_nothing() {
+        let (store, mut m) = in_trial();
+        let before = store.write_count();
+        m.hold_commit();
+        assert!(!m.release_commit().unwrap());
+        assert_eq!(store.write_count(), before);
+        assert!(m.is_trial());
+    }
+
+    #[test]
+    fn a_failed_release_closes_the_window_and_forgets_the_owed_commit() {
+        let (store, mut m) = in_trial();
+        let before = store.write_count();
+        m.hold_commit();
+        m.commit().unwrap();
+        store.set_fail_writes(true);
+        assert!(m.release_commit().is_err());
+        assert!(m.is_trial(), "still in trial");
+        assert_eq!(m.committed_generation(), 1);
+        store.set_fail_writes(false);
+
+        assert!(!m.release_commit().unwrap(), "nothing owed any more");
+        assert_eq!(store.write_count(), before);
+        m.commit().unwrap();
+        assert_eq!(store.write_count(), before + 1, "the window is closed");
+        assert!(!m.is_trial());
     }
 
     // --- the PRIMARY transaction header ---
