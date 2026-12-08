@@ -8,6 +8,17 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-mgr: a token's `exp` no longer reads expired in the first minute after an epoch boot.
+  jsonwebtoken (10.x) rejects a token when `exp < now - leeway` in `u64`, and its leeway is 60 s:
+  on a clockless (RTC-less, not yet time-synced) device whose clock reads under 60 s, `now - leeway`
+  wraps and every token is `ExpiredSignature`, however far ahead its `exp` — a CVC refused a
+  factory reset 25 s after booting that way. `TieredAuthorizer` now checks `exp` itself on both
+  paths (pinned issuer and delegated), with the same 60 s leeway added to `exp` instead of
+  subtracted from `now`, against `max(wall_clock, safe-time floor)` — the time the delegate chain is
+  already judged by, so a floor ahead of a token's `exp` now expires it. `exp` stays required, and
+  the error text is unchanged (`token verification failed: ExpiredSignature`). **Host-facing:**
+  nothing to change.
+
 - component-mgr: the node execute, and the members an execute arms named to SOVDd (SOVDd
   v0.1.25). The component backend implements `execute_members()`: on a node arming it names the
   prepared siblings of a prepared component, so a `/v1` `PUT …/execute` is refused (409

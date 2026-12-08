@@ -239,8 +239,8 @@ impl TieredAuthorizer {
     /// Ratchet the safe-time floor to `secs` (monotonic): bump the in-memory cell so
     /// THIS authorizer's `effective_now` reflects it immediately, and hand the value
     /// to the injected [`FloorSink`] for the durable HSM ratchet + wall-clock
-    /// discipline (so the JWT `exp`/`nbf` checks, which read the raw wall clock, and
-    /// post-reboot runs also see it). `secs` at/below the current floor is a no-op.
+    /// discipline (so post-reboot runs also see it; the JWT `exp` check reads
+    /// `effective_now_secs`, and with it this cell). `secs` at/below the current floor is a no-op.
     fn ratchet_floor(&self, secs: u64) {
         if let Some(cell) = self.time_floor_secs.as_ref() {
             // fetch_max: monotonic, lock-free — never lowers the floor.
@@ -253,6 +253,14 @@ impl TieredAuthorizer {
     /// delegated path judges certificate validity against. With no floor set,
     /// this is just wall-clock now.
     fn effective_now(&self) -> rustls::pki_types::UnixTime {
+        rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            self.effective_now_secs(),
+        ))
+    }
+
+    /// [`Self::effective_now`] in seconds since the Unix epoch — also the time
+    /// both paths judge a token's `exp` against ([`check_token_expiry`]).
+    fn effective_now_secs(&self) -> u64 {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -262,9 +270,7 @@ impl TieredAuthorizer {
             .as_ref()
             .map(|c| c.load(Ordering::Relaxed))
             .unwrap_or(0);
-        rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
-            now_secs.max(floor),
-        ))
+        now_secs.max(floor)
     }
 
     /// Freshness gate shared by both verification paths (pinned-issuer and
@@ -309,9 +315,33 @@ impl TieredAuthorizer {
     }
 }
 
+/// Clock-skew allowance on a token's `exp`, in seconds: jsonwebtoken's default
+/// `Validation::leeway`, which [`check_token_expiry`] replaces.
+const TOKEN_EXP_LEEWAY_SECS: u64 = 60;
+
+/// The `exp` check both verification paths run in place of jsonwebtoken's own.
+///
+/// jsonwebtoken (10.x) rejects a token when `exp < now - leeway`, in `u64`: on a
+/// device whose clock reads less than the leeway — an RTC-less unit in its first
+/// minute after booting at the Unix epoch — `now - leeway` wraps (release
+/// builds), and EVERY token is `ExpiredSignature`, however far ahead its `exp`.
+/// A factory reset sent 25 s after such a boot was refused that way. The same
+/// rule here adds instead of subtracting, so it cannot wrap, and `now` is
+/// [`TieredAuthorizer::effective_now_secs`]: `max(wall_clock, safe-time floor)`,
+/// which can only tighten the check, as for the delegate chain.
+fn check_token_expiry(exp: u64, now: u64) -> Result<(), String> {
+    if exp.saturating_add(TOKEN_EXP_LEEWAY_SECS) < now {
+        return Err("token verification failed: ExpiredSignature".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Claims {
     sub: String,
+    /// Expiry (seconds since the Unix epoch). Required (`set_required_spec_claims`)
+    /// and checked by [`check_token_expiry`], not by jsonwebtoken.
+    exp: u64,
     #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
@@ -406,9 +436,12 @@ impl Authorizer for TieredAuthorizer {
         validation.set_audience(&[&issuer.audience]);
         validation.set_issuer(&[&issuer.id]);
         validation.set_required_spec_claims(&["exp", "aud", "iss", "sub"]);
+        // `exp` is checked below, not by jsonwebtoken (see check_token_expiry).
+        validation.validate_exp = false;
         let claims = decode::<Claims>(token, &issuer.key, &validation)
             .map_err(|e| format!("token verification failed: {e}"))?
             .claims;
+        check_token_expiry(claims.exp, self.effective_now_secs())?;
 
         // Authority-tier ceiling — the crux. The issuer that genuinely signed
         // this token must be trusted for at least the capability's tier.
@@ -543,9 +576,12 @@ impl TieredAuthorizer {
         let mut validation = Validation::new(Algorithm::ES256);
         validation.set_audience(&[device_aud]);
         validation.set_required_spec_claims(&["exp", "aud", "sub"]);
+        // `exp` is checked below, not by jsonwebtoken (see check_token_expiry).
+        validation.validate_exp = false;
         let claims = decode::<Claims>(token, &leaf_key, &validation)
             .map_err(|e| format!("token verification failed: {e}"))?
             .claims;
+        check_token_expiry(claims.exp, self.effective_now_secs())?;
 
         // (f) Freshness — the SAME helper the pinned-issuer path uses.
         self.check_freshness(claims.boot_id.as_deref(), claims.epoch)?;
@@ -712,13 +748,18 @@ mod tests {
 
     /// Mint an ES256 token: `kid`/`iss` name the issuer, signed by `key`.
     fn mint(key: &EncodingKey, issuer: &str, aud: &str, scopes: &[&str]) -> String {
+        mint_exp(key, issuer, aud, scopes, 9_999_999_999)
+    }
+
+    /// [`mint`] with the given `exp` (seconds since the Unix epoch).
+    fn mint_exp(key: &EncodingKey, issuer: &str, aud: &str, scopes: &[&str], exp: u64) -> String {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(issuer.to_string());
         let claims = serde_json::json!({
             "sub": "operator",
             "iss": issuer,
             "aud": aud,
-            "exp": 9_999_999_999u64,
+            "exp": exp,
             "scope": scopes.join(" "),
         });
         encode(&header, &claims, key).expect("mint")
@@ -877,6 +918,79 @@ mod tests {
             matches!(&err, AuthError::Unauthenticated(m) if m.contains("verification failed")),
             "{err:?}"
         );
+    }
+
+    /// A clock in the first minute after an epoch boot (an RTC-less unit, no
+    /// time source yet) must not make every token expired: jsonwebtoken's
+    /// `exp < now - leeway` wraps there, check_token_expiry cannot.
+    #[test]
+    fn token_expiry_does_not_wrap_on_a_clock_below_the_leeway() {
+        // 25 s after booting at the Unix epoch: the factory reset that was
+        // refused with ExpiredSignature.
+        assert!(check_token_expiry(9_999_999_999, 25).is_ok());
+        assert!(check_token_expiry(1_800_000_000, 25).is_ok());
+        assert!(check_token_expiry(0, 0).is_ok());
+        assert!(check_token_expiry(u64::MAX, u64::MAX).is_ok());
+    }
+
+    /// The rule is jsonwebtoken's: expired once `exp` is more than the leeway
+    /// behind `now`.
+    #[test]
+    fn token_expiry_keeps_the_leeway() {
+        let now = 1_000_000;
+        assert!(check_token_expiry(now, now).is_ok());
+        assert!(check_token_expiry(now - TOKEN_EXP_LEEWAY_SECS, now).is_ok());
+        let err = check_token_expiry(now - TOKEN_EXP_LEEWAY_SECS - 1, now).unwrap_err();
+        assert!(err.contains("ExpiredSignature"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn expired_token_rejected() {
+        let (_op_enc, ext_enc, authz) = two_tier_authorizer();
+        // Long expired on any real clock.
+        let token = mint_exp(&ext_enc, "external", "vehicle-1", &["factory-reset"], 1_000);
+        let bearer = format!("Bearer {token}");
+        let err = authz
+            .authorize(&access(&bearer, None, Capability::FactoryReset))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Unauthenticated(m) if m.contains("token verification failed: ExpiredSignature")),
+            "{err:?}"
+        );
+    }
+
+    /// `exp` is judged against `max(wall_clock, safe-time floor)`: a floor ahead
+    /// of a token's `exp` expires it, as it does a delegate certificate.
+    #[tokio::test]
+    async fn token_expiry_is_judged_against_the_safe_time_floor() {
+        let (_op_enc, ext_enc, authz) = two_tier_authorizer();
+        let floor: u64 = 10_000_000_000; // ~2286, above any test-runner clock
+        let authz = authz.with_time_floor(Arc::new(AtomicU64::new(floor)));
+        let token = mint_exp(
+            &ext_enc,
+            "external",
+            "vehicle-1",
+            &["factory-reset"],
+            floor - TOKEN_EXP_LEEWAY_SECS - 1,
+        );
+        let bearer = format!("Bearer {token}");
+        let err = authz
+            .authorize(&access(&bearer, None, Capability::FactoryReset))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AuthError::Unauthenticated(m) if m.contains("ExpiredSignature")),
+            "{err:?}"
+        );
+
+        // A token whose `exp` is at the floor is accepted.
+        let token = mint_exp(&ext_enc, "external", "vehicle-1", &["factory-reset"], floor);
+        let bearer = format!("Bearer {token}");
+        authz
+            .authorize(&access(&bearer, None, Capability::FactoryReset))
+            .await
+            .expect("an exp at the floor is not expired");
     }
 
     #[tokio::test]
