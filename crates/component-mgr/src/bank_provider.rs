@@ -224,8 +224,11 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .is_some_and(|dir| matches!(staged_in_dir(&dir), Ok(Some(_))));
         let in_trial = in_trial || staged_in_place;
         // Sealed in the boot the node still runs: the install's reset is owed.
-        // Or a verdict rollback discarded a trial the node still runs.
+        // Or a verdict rollback discarded a trial the node still runs. A bank
+        // that only holds a prepared update (sealed, its activation failed or
+        // not run yet) owes nothing: nothing was armed, so no reset applies it.
         let pending_reset = (!staged_in_place
+            && !self.holds_prepared(active.bank)
             && reset_kind == ResetKind::RequiresEcuReset
             && active.install_boot_id.is_some()
             && active.install_boot_id.as_deref() == self.node_boot_id.as_deref())
@@ -751,6 +754,16 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 tracing::warn!(dir = %dir.display(), error = %e, "staging leftovers not removed")
             }
         }
+    }
+
+    /// `bank` holds a prepared update: its staging record is marked sealed, so
+    /// the bank was sealed and not yet armed (`activate` / `settle_armed`
+    /// remove the record). Its install owes no reset. A single-bank
+    /// component's only bank is then sealed over firmware its activation never
+    /// applied (e.g. an activator that failed in finalize), so the signed
+    /// manifest there is not installed firmware either.
+    fn holds_prepared(&self, bank: Bank) -> bool {
+        self.read_staging_record(bank).is_some_and(|r| r.sealed)
     }
 
     /// The update id `bank`'s staging record names — what its seal carries
@@ -1281,6 +1294,14 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
 
     fn read_installed(&self, bank: Bank) -> Result<InstalledFirmware, BankError> {
         let bank_dir = self.target_bank_dir(bank).ok_or(BankError::NotInstalled)?;
+        // A single-bank component serves its only bank: a prepared update
+        // there (sealed, never armed) is not installed firmware, and serving
+        // its manifest would report an update as in effect whose activation
+        // failed, so the client would see nothing left to flash. A banked
+        // component's prepared bank is the inactive one, read as sealed.
+        if self.single_bank && self.holds_prepared(bank) {
+            return Err(BankError::NotInstalled);
+        }
 
         // Report-only read: decode + return the on-disk signed manifest
         // WITHOUT an HSM signature check. We report what the bank is
@@ -2860,6 +2881,106 @@ mod tests {
         assert_eq!(b.active.bank, Bank::B);
         assert_eq!(b.active.install_boot_id.as_deref(), Some("boot-a"));
         assert!(b.pending_reset);
+
+        let _ = std::fs::remove_dir_all(&images_dir);
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    /// Activator whose activation fails, needing a node reset if it applied.
+    struct FailingNodeResetActivator;
+    impl machine_mgr::BankActivator for FailingNodeResetActivator {
+        fn activate(&self, _dir: &Path) -> Result<(), machine_mgr::BankActivatorError> {
+            Err(machine_mgr::BankActivatorError::Failed(
+                "NOR write refused".into(),
+            ))
+        }
+        fn reset_kind(&self) -> ResetKind {
+            ResetKind::RequiresEcuReset
+        }
+    }
+
+    /// A single-bank `switch` provider (NV active A, no selector) in node boot
+    /// `boot-a`, its bank A staged (a record naming the part) and sealed, then
+    /// activated through `activator`. The provider, the activation's result.
+    fn single_bank_sealed_then_activated(
+        name: &str,
+        activator: Arc<dyn machine_mgr::BankActivator>,
+    ) -> (
+        IvdBankProvider<MemBlockDevice>,
+        Result<ResetKind, BankError>,
+        PathBuf,
+        PathBuf,
+    ) {
+        let images_dir = std::env::temp_dir().join(format!("component-mgr-prepared-{name}"));
+        let _ = std::fs::remove_dir_all(&images_dir);
+        let bank_dir = images_dir.join("switch").join("bank_a");
+        std::fs::create_dir_all(&bank_dir).unwrap();
+        std::fs::write(bank_dir.join("switch"), b"switch image").unwrap();
+        let (_hsm, keystore) = provisioned_sim(&format!("prepared-{name}"));
+        let hsm: Arc<Mutex<dyn hsm::HsmProvider>> = Arc::new(Mutex::new(
+            hsm_sim_backend::SimHsm::new(keystore.to_path_buf()),
+        ));
+        let p = IvdBankProvider::new(
+            nv_with_active(slots::VM1, Bank::A),
+            slots::VM1,
+            true,
+            Some(images_dir.to_path_buf()),
+            "switch".into(),
+            Some(hsm),
+            Some(activator),
+            None,
+        )
+        .with_hsm_crypto(Arc::new(hsm_sim_backend::SimHsm::new(
+            keystore.to_path_buf(),
+        )))
+        .with_node_boot_id(Some("boot-a".to_owned()));
+        let mut rec = sample_record(Some("upd-1"));
+        rec.parts[0].name = "switch".into();
+        p.write_staging_record(Bank::A, Some(&rec)).unwrap();
+        p.seal(Bank::A, FirmwareIdentity::default(), 2, &[])
+            .expect("seal A");
+        assert!(p.read_staging_record(Bank::A).is_some_and(|r| r.sealed));
+        let activated = p.activate(Bank::A);
+        (p, activated, images_dir, keystore)
+    }
+
+    /// The switch-nor case: the activator failed after the seal. The single
+    /// bank holds a prepared update, not installed firmware, and no reset is
+    /// owed for it — else the node reads RebootPending until it reboots, and
+    /// the next flash finds the component already "installed".
+    #[test]
+    fn single_bank_failed_activation_is_prepared_not_installed() {
+        let (p, activated, images_dir, keystore) =
+            single_bank_sealed_then_activated("failed", Arc::new(FailingNodeResetActivator));
+        assert!(activated.is_err());
+
+        let b = p.banks().expect("banks");
+        assert_eq!(b.active.bank, Bank::A);
+        assert_eq!(b.active.install_boot_id.as_deref(), Some("boot-a"));
+        assert!(!b.pending_reset, "nothing was armed: no reset owed");
+        assert!(matches!(
+            p.read_installed(Bank::A),
+            Err(BankError::NotInstalled)
+        ));
+        // Still prepared: a retry can arm it again.
+        assert!(p.read_staging_record(Bank::A).is_some_and(|r| r.sealed));
+
+        let _ = std::fs::remove_dir_all(&images_dir);
+        let _ = std::fs::remove_dir_all(&keystore);
+    }
+
+    /// The control: the same install activated. Armed, so the record is gone,
+    /// the reset is owed and the sealed manifest is the installed firmware.
+    #[test]
+    fn single_bank_activated_install_owes_the_reset_and_is_installed() {
+        let (p, activated, images_dir, keystore) =
+            single_bank_sealed_then_activated("activated", Arc::new(NodeResetActivator));
+        assert_eq!(activated.expect("activate"), ResetKind::RequiresEcuReset);
+
+        let b = p.banks().expect("banks");
+        assert!(b.pending_reset);
+        assert!(p.read_installed(Bank::A).is_ok());
+        assert!(p.read_staging_record(Bank::A).is_none());
 
         let _ = std::fs::remove_dir_all(&images_dir);
         let _ = std::fs::remove_dir_all(&keystore);

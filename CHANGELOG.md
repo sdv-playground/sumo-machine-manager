@@ -8,6 +8,19 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-mgr: a prepared update is not installed firmware. A single-bank component whose
+  activator failed in finalize (e.g. a NOR install refused after the bank was sealed) left its
+  only bank sealed over the new image, with the staging record marked `sealed` (prepared, not
+  armed). `banks()` then reported the install's reset as owed (`pending_reset`: the seal's boot
+  id is the running boot), so the node read `RebootPending` and refused every new session until
+  it rebooted, and `read_installed` served that manifest, so `x-ota-installed-manifest` reported
+  the failed update as in effect and the next flash found nothing to do. A bank holding a
+  prepared update now owes no reset, and a single-bank component's prepared bank reads
+  `NotInstalled` until it is armed (`activate` / `settle_armed` remove the record, as before); a
+  banked component's prepared bank is the inactive one and still reads as sealed. The record
+  stays, so a retry arms it again.
+  **Host-facing:** none.
+
 - component-mgr: the node execute, and the members an execute arms named to SOVDd (SOVDd
   v0.1.25). The component backend implements `execute_members()`: on a node arming it names the
   prepared siblings of a prepared component, so a `/v1` `PUT …/execute` is refused (409
