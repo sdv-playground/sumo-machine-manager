@@ -8,6 +8,10 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- docs (component-mgr): `partition_bank_provider` no longer calls a partition-exact filesystem
+  image the normal case. An image shorter than its partition (CVC's ext2 host images, padded to a
+  512-byte multiple, LYNXION-10210) is attested over its delivered length, as before; only a raw
+  qnx6 mount needs a partition-exact image. No code or behaviour change.
 - component-mgr: the node execute, and the members an execute arms named to SOVDd (SOVDd
   v0.1.25). The component backend implements `execute_members()`: on a node arming it names the
   prepared siblings of a prepared component, so a `/v1` `PUT …/execute` is refused (409

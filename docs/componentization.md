@@ -55,8 +55,8 @@ the normal case, so the error naming the feature is the primary UX.
 - **Dead flags accumulate unnoticed.** `vm-service/qnx` gates nothing:
   `git grep -n 'feature = "qnx"' -- '*.rs'` returns **0 sites**.
 - **Binary size and dependency surface on a bank-constrained target.** The
-  application bank is partition-exact; code that no deployment calls still
-  costs image bytes.
+  application image must fit its bank partition; code that no deployment calls
+  still costs image bytes.
 
 ---
 
