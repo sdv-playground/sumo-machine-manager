@@ -12,12 +12,14 @@
 //! # What a part's digest covers
 //! A part is attested by the SHA-256 of the **first `size` bytes** of its
 //! partition, `size` being the length the install delivered — the same check
-//! the boot stage makes. A filesystem image is normally **partition-exact**
-//! (built to EXACTLY the partition size — mandatory for the raw qnx6 mount:
-//! `fs-qnx6.so` needs `num_sectors == medium size`), so its digest covers the
-//! whole partition, as it always did. A shorter image (a bootloader on a larger
-//! partition) is attested over its own length; whatever lies beyond it on the
-//! partition is NOT covered, by the seal, the verify or the boot stage.
+//! the boot stage makes. An image may be shorter than its partition (a
+//! bootloader, or an ext2 image padded only to a 512-byte multiple, as CVC's
+//! host images are): it is attested over its own length, and whatever lies
+//! beyond it on the partition is NOT covered, by the seal, the verify or the
+//! boot stage, so nothing may read it — an ext2 mount stays within its
+//! superblock's block count. A **partition-exact** image (built to EXACTLY the
+//! partition size) has its digest cover the whole partition. That is mandatory
+//! only for a raw qnx6 mount: `fs-qnx6.so` needs `num_sectors == medium size`.
 //!
 //! Contrast with the file path ([`IvdBankProvider`]): that streams to
 //! `target_bank_dir/<name>` and boots the bank dir. The old host path ALSO staged
