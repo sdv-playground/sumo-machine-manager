@@ -683,7 +683,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// directly (it owns the decrypt/decompress/hash stages).
     ///
     /// Always the bank itself: a single-bank component's install is staged
-    /// in [`write_dir`](Self::write_dir), beside it.
+    /// in `<set>/pending/`, beside it.
     pub fn target_bank_dir(&self, target: Bank) -> Option<PathBuf> {
         self.images_dir
             .as_ref()
@@ -756,7 +756,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
 
     /// Wipe the target bank dir (frees ~1 image worth of space) and remove any
     /// orphaned staged files left in `images_dir` root by previous flashes. A
-    /// single-bank provider wipes its pending dir ([`write_dir`](Self::write_dir));
+    /// single-bank provider wipes its pending dir (`<set>/pending/`);
     /// the live bank is not touched.
     /// `pub` so the engine's thin `prepare_target_bank_dir` delegator (which a
     /// couple of call sites use directly, separately from the bundled
