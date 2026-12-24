@@ -11,3 +11,9 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 serde_json = "1"
+
+[features]
+# The executable provider contracts (`contract`), for a provider's own tests.
+# Test builds only — dependents enable it through a [dev-dependencies]
+# re-declaration, so production builds never see it.
+test-seams = []

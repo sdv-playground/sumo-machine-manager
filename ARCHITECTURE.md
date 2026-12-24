@@ -588,7 +588,8 @@ The engine steps (`ComponentBackend` + `ota.rs`):
    manifest naming an undeclared part is rejected (415) at manifest time, never staged.
 2. **Copy-on-update**: runtime DIDs/DTCs are cloned active→target bank before write.
 3. **Finalize**: dual-bank flips the boot pointer (via the selector / NV) and needs a
-   reboot (`AwaitingReboot`); single-bank (HSM) writes live and is immediately `Activated`.
+   reboot (`AwaitingReboot`); single-bank activates the update staged beside its live bank,
+   then makes it the live bank, and is immediately `Activated` (see *Single-bank updates*).
 4. **Reboot + verify**: `vm-service`'s pre-launch hook runs `hsm::ivd::verify_bank` (HSM
    signature on `ivd-manifest.cbor` + per-file hashes + generation floor) on the
    selector-chosen bank before launching.
@@ -657,6 +658,28 @@ answers `Unsupported`, settles the target bank at that point exactly as the mani
 would have, and the update installs into the other bank as any other. The staged pair's write
 order and the launch gate's reading of every interrupted state are documented at
 `hsm::ivd::IVD_STAGED_MANIFEST_FILE`.
+
+**Single-bank updates.** A single-bank component has no idle bank, so the IVD provider stages
+its update beside the live bank, in `<set>/pending/`: payloads, the seal (the signed IVD pair at
+NV gen + 1) and the staging record all describe `pending/`, and the live `bank_a/` is not
+touched by an upload, a prune or a seal. Its installed record (`read_installed`,
+`x-ota-installed-manifest`) names exactly the update whose activation last returned `Ok`, and NV
+gen, security floor and fw meta move only with it. The execute runs, in order: the staging
+record is marked `activating` (durably); the bank activator runs on `pending/`; NV records the
+install (`install_precomputed`); `BankProvider::promote` renames `bank_a/` → `bank_a.old/`,
+`pending/` → `bank_a/` (fsync of the set dir after each), removes `bank_a.old/` and the record,
+and seals the boot-vector row. An activator that fails changes neither NV nor the live bank; the
+update stays staged with the record still marked `activating`, the activation state reads
+`Failed`, and a new execute runs it again with no upload — an activator must be safe to run
+again. An abort forgets the update and the mark (the staged parts stay as a part cache, as an A/B
+target bank's do). Building the provider recovers a cut activation: a `bank_a.old/` means the
+promotion had started, after the NV record — it is finished; a `pending/` marked `activating`
+whose sealed gen equals NV's is promoted; any other gen is an activation cut before its NV
+record — the update stays staged, reported as `Failed`, for an execute to run again. A record
+left from the layout that staged into the live bank is discarded (the client sends the update
+again), and the live record is kept only if every file it lists is intact and its gen is not
+above NV's. The provider-generic contract is `machine_contract::contract::
+exercise_single_bank_activation` (feature `test-seams`).
 
 ### Node update transaction
 

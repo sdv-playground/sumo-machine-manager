@@ -131,6 +131,14 @@ pub struct StagingRecord {
     /// field existed.
     #[serde(default)]
     pub sealed: bool,
+    /// An activation of the staged update began: set, durably, before the
+    /// bank's activator runs, and kept until the activation is recorded. On
+    /// a single-bank component a record that still says so while no
+    /// activation runs is an activation that failed or was cut — the update
+    /// stays staged and a new execute runs it again. Absent (`false`) in a
+    /// record written before the field existed.
+    #[serde(default)]
+    pub activating: bool,
 }
 
 impl StagingRecord {
@@ -243,6 +251,16 @@ impl From<std::io::Error> for BankError {
 /// An update whose parts are exactly what the active bank holds, under a new
 /// identity, may instead run in place: `stage_in_place` → (trial, no restart)
 /// → `commit_in_place` | `rollback_in_place`.
+///
+/// A single-bank component has no idle bank to stage into, so its update is
+/// staged beside the live bank and the engine drives `activate` (the
+/// activator runs on what is staged) → the NV install record → `promote`
+/// (the staged update becomes the installed one, the record goes). Until
+/// `activate` has returned `Ok` and `promote` has run, its
+/// [`Self::read_installed`] returns the bank's previous record (or
+/// `NotInstalled`), never the new one. (An A/B component stages into its
+/// idle bank, whose record is the new one from its `seal`; the bank it runs
+/// keeps its record throughout.)
 pub trait BankProvider: Send + Sync {
     /// The bank currently booted / active.
     fn active_bank(&self) -> Bank;
@@ -385,8 +403,21 @@ pub trait BankProvider: Send + Sync {
     }
 
     /// Make `bank` the active image (symlink flip / partition-selector write /
-    /// loader exec). Returns the reset needed to bring it up.
+    /// loader exec). Returns the reset needed to bring it up. Single-bank:
+    /// the activator runs on the staged update; until this returns `Ok` and
+    /// [`Self::promote`] has run, [`Self::read_installed`] returns `bank`'s
+    /// previous record (or `NotInstalled`), never the one being activated.
     fn activate(&self, bank: Bank) -> Result<ResetKind, BankError>;
+
+    /// Single-bank: the activation [`Self::activate`] ran on `bank` is
+    /// recorded in NV — make the activated update `bank`'s installed
+    /// firmware and drop its staging record. Called by the engine after the
+    /// NV install record, never before. Default `Ok` (a provider whose
+    /// `activate` already installs what it activates).
+    fn promote(&self, bank: Bank) -> Result<(), BankError> {
+        let _ = bank;
+        Ok(())
+    }
 
     /// The node arming sealed the boot vector after this provider's
     /// `activate` of `bank` only staged its row there: settle what the seal

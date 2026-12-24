@@ -8,6 +8,23 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-mgr / machine-contract: a single-bank component's update no longer touches its live
+  bank before it is activated. The IVD provider stages payloads and the seal in `<set>/pending/`
+  beside `bank_a/`; the execute marks the staging record `activating`, runs the bank activator on
+  `pending/`, then writes the NV install record, then `BankProvider::promote` makes `pending/` the
+  live bank. A failed or cut activation leaves the installed record, NV gen, security floor and
+  fw meta as they were; the activation state reads `Failed` and a new execute runs it again
+  without an upload. The provider's construction finishes a promotion cut after its NV record.
+  A staging record left mid-upload by the older layout (payloads written into the live bank) is
+  discarded at start; the live record stays only if its payloads are intact. `StagingRecord`
+  gains `activating` (`#[serde(default)]`, record version unchanged); `BankProvider::promote` is
+  new, defaulted to `Ok`. `machine_contract::contract::exercise_single_bank_activation`
+  (feature `test-seams`) is the provider contract. A/B components are unchanged.
+  **Host-facing:** a `BankActivator` of a single-bank component is handed `<set>/pending/`, not
+  `<set>/bank_a/`, and must be safe to run again after a failed or interrupted run. A
+  `StagingRecord` built by struct literal adds `activating: false`. A `BankProvider` that wraps
+  a single-bank `IvdBankProvider` forwards `promote`.
+
 - component-mgr: the node execute, and the members an execute arms named to SOVDd (SOVDd
   v0.1.25). The component backend implements `execute_members()`: on a node arming it names the
   prepared siblings of a prepared component, so a `/v1` `PUT …/execute` is refused (409

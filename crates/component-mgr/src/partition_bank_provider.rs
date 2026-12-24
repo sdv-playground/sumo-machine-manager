@@ -1426,6 +1426,7 @@ mod tests {
                 sha256: "ab".repeat(32),
             }],
             sealed: false,
+            activating: false,
         };
         p.write_staging_record(Bank::B, Some(&rec)).unwrap();
         assert_eq!(p.staging_record(Bank::B).unwrap(), Some(rec));

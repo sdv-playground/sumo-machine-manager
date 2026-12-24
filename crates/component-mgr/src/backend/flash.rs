@@ -211,10 +211,14 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// session AND resolve this component's node-transaction membership (the
     /// gate staged it at `start_flash`). Pre-finalize only — callers reject
     /// post-finalize aborts first. The verified parts the target bank holds
-    /// stay, with the staging record; the record forgets the update id, so
-    /// it is a part cache now, not a held update. The next manifest keeps
-    /// the parts it can re-verify and removes the rest. Best-effort: a record
-    /// error logs but doesn't mask the abort.
+    /// stay, with the staging record; the record forgets the update id (and,
+    /// single-bank, an activation that did not complete), so it is a part
+    /// cache now, not a held update. The next manifest keeps the parts it can
+    /// re-verify and removes the rest — a re-registration aborts the session
+    /// it replaces, so discarding them would break its resume. A single-bank
+    /// component's live bank is never touched here: its update is staged
+    /// beside it. Best-effort: a record error logs but doesn't mask the
+    /// abort.
     pub fn abort_session(&self) -> BackendResult<()> {
         let had_session = self.flash_session.lock().unwrap().is_some();
         self.clear_flash_session();
@@ -229,8 +233,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 .bank_provider
                 .staging_record(bank)
                 .and_then(|rec| match rec {
-                    Some(mut rec) if rec.update_id.is_some() => {
+                    Some(mut rec) if rec.update_id.is_some() || rec.activating => {
                         rec.update_id = None;
+                        rec.activating = false;
                         self.bank_provider.write_staging_record(bank, Some(&rec))
                     }
                     _ => Ok(()),
@@ -255,6 +260,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 .unwrap_or(0),
             parts,
             sealed: false,
+            activating: false,
         }
     }
 

@@ -356,6 +356,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 .unwrap_or_default()
         };
 
+        let mut single_bank_install = None;
         if !package_id.is_empty() {
             let packages = self.packages.lock().unwrap();
             if let Some(p) = packages.get(&package_id) {
@@ -438,7 +439,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                             p.and_then(|p| p.validated.image_size).unwrap_or(0),
                         )
                     };
-                    if let Some(meta) = meta {
+                    if self.config.single_bank {
+                        // Single-bank: recorded only once the activator has
+                        // run (`activate_single_bank` below).
+                        single_bank_install = meta.map(|meta| (sha.unwrap_or([0; 32]), size, meta));
+                    } else if let Some(meta) = meta {
                         let mut nv = self.nv_write()?;
                         match crate::ota::install_precomputed(
                             &mut *nv,
@@ -472,7 +477,20 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         // the bug for first-ever-flash on activator-backed components. For VMs
         // (no activator) `activate` only seals the selector, so this runs
         // unconditionally.
-        {
+        //
+        // Single-bank: the activator runs on the staged update first, NV
+        // records the install only after it returned `Ok`, and only then does
+        // the staged update become the installed one.
+        if self.config.single_bank {
+            self.activate_single_bank(|nv| match single_bank_install {
+                Some((sha, size, meta)) => {
+                    crate::ota::install_precomputed(nv, self.bank_set, sha, size, &meta, true)
+                        .map(|_| ())
+                        .map_err(map_ota_error)
+                }
+                None => Ok(()),
+            })?;
+        } else {
             let wrote_to = {
                 let nv = self
                     .nv
@@ -548,6 +566,45 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         // its purpose (a later commit/rollback never fetches).
         *self.install_source.lock().unwrap() = None;
         Ok(())
+    }
+
+    /// Activate a single-bank component's staged update in the order its
+    /// installed record follows: the provider marks the update activating
+    /// and runs the activator on it (`BankProvider::activate`); only after
+    /// that returns `Ok` does `record_install` write the NV install record
+    /// (gen, security floor, fw meta); only then does the staged update
+    /// become the installed one (`BankProvider::promote`). A failed
+    /// activator leaves NV and the live bank as they were and the update
+    /// staged, marked as an activation that did not complete: an execute
+    /// runs it again, no upload needed.
+    pub(super) fn activate_single_bank(
+        &self,
+        record_install: impl FnOnce(&mut NvStore<D>) -> BackendResult<()>,
+    ) -> BackendResult<()> {
+        self.activation_running.store(true, Ordering::SeqCst);
+        let activated = (|| {
+            if let Err(e) = self.bank_provider.activate(Bank::A) {
+                tracing::error!(
+                    bank_set = ?self.bank_set,
+                    error = %e,
+                    "single-bank activation failed — NV and the installed bank unchanged, the update stays staged"
+                );
+                return Err(BackendError::Internal(format!(
+                    "bank activation failed: {e}"
+                )));
+            }
+            record_install(&mut *self.nv_write()?)?;
+            self.bank_provider.promote(Bank::A).map_err(|e| {
+                BackendError::Internal(format!(
+                    "update activated and recorded in NV but not installed (the next start \
+                     finishes it): {e}"
+                ))
+            })?;
+            self.refresh_did_cache();
+            Ok(())
+        })();
+        self.activation_running.store(false, Ordering::SeqCst);
+        activated
     }
 }
 

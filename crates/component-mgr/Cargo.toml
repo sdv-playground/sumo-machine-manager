@@ -110,6 +110,8 @@ machine-mgr = { path = "../machine-mgr", features = ["test-seams"] }
 # Tests name slots through the `nv_store::slots` fixtures (production code
 # never names a slot); same re-declaration trick, test builds only.
 nv-store = { path = "../nv-store", features = ["test-seams"] }
+# The provider contracts (`machine_contract::contract`); test builds only.
+machine-contract = { path = "../machine-contract", features = ["test-seams"] }
 
 [[example]]
 name = "build_hsm_keys"

@@ -52,6 +52,13 @@ impl From<std::io::Error> for BankActivatorError {
 /// - **IFS (host-os)**: copy/write the boot image to the boot partition
 /// - **RT launcher**: exec rt-launcher with `--bank <dir> --clear-first`
 /// - **Container import**: load an OCI tarball into the container runtime
+///
+/// `bank_dir` is where the update's payload files are — the bank dir itself
+/// for an A/B component, the directory the update is staged in beside the
+/// live bank for a single-bank one; read the payloads from it, never from a
+/// path of your own. An activation can be cut (power loss) or fail and is
+/// then run again on the same `bank_dir`: an activator must be safe to run
+/// again after an interrupted or failed run.
 pub trait BankActivator: Send + Sync {
     fn activate(&self, bank_dir: &Path) -> Result<(), BankActivatorError>;
 

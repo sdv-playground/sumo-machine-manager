@@ -1955,6 +1955,38 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                         .map_err(|e| BackendError::Internal(format!("NV write: {e}")))?;
                 }
             }
+        } else if self.config.single_bank {
+            // Single-bank: the update is staged beside the live bank and sealed
+            // there first (at the gen NV will record), the activator runs on
+            // it, and only then do NV and the installed bank move
+            // (`activate_single_bank`). A buffered image is staged through the
+            // provider like a streamed one.
+            if !is_streamed && self.images_dir.is_some() {
+                use std::io::Write;
+                let mut sink = self
+                    .bank_provider
+                    .open_payload_writer(Bank::A, "rootfs.img")
+                    .map_err(|e| sink_error("open payload sink rootfs.img", e))?;
+                sink.write_all(&image_data)
+                    .and_then(|()| sink.flush())
+                    .map_err(|e| BackendError::Internal(format!("failed to stage image: {e}")))?;
+            }
+            self.ivd_sign_staged_bank(Bank::A)?;
+            self.activate_single_bank(|nv| {
+                let installed = if is_streamed {
+                    ota::install_precomputed(
+                        nv,
+                        self.bank_set,
+                        pre_sha256.unwrap_or([0; 32]),
+                        pre_size.unwrap_or(0),
+                        &meta,
+                        true,
+                    )
+                } else {
+                    ota::install(nv, self.bank_set, &image_data, &meta, true)
+                };
+                installed.map(|_| ()).map_err(map_ota_error)
+            })?;
         } else if is_streamed {
             // Streaming path — image already written to staged file, use pre-computed hash
             let mut nv = self.nv_write()?;
@@ -2024,7 +2056,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // to. For VMs (no activator) `activate` only seals the selector —
         // matching the old activator-gated block that was skipped without an
         // activator.
-        if !is_crl {
+        if !is_crl && !self.config.single_bank {
             let wrote_to = installed_bank.ok_or_else(|| {
                 BackendError::Internal("installed_bank unset — unreachable for !is_crl".into())
             })?;
@@ -2604,6 +2636,18 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             let ft = self.flash_transfer.lock().unwrap();
             ft.as_ref().map(|t| t.state)
         };
+        // A single-bank activation that began and did not complete — its
+        // activator failed, or the node went down mid-way — while none runs
+        // now: the staged update is still there to execute again. Read before
+        // the NV lock, like the provider's report below.
+        let activation_incomplete = self.config.single_bank
+            && !self.activation_running.load(Ordering::SeqCst)
+            && self
+                .bank_provider
+                .staging_record(Bank::A)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.activating);
         // Before the NV lock: the provider's report takes it.
         let banks = self.bank_provider.banks();
         let staged_in_place = self.staged_in_place()?;
@@ -2628,6 +2672,13 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         let state = match upload_state {
             Some(s) => s, // Transferring during firmware download
             None => match flash_state {
+                // Reported apart from a fresh prepared update: `Failed`,
+                // although an execute may run it again.
+                None | Some(FlashState::AwaitingActivation | FlashState::Validated)
+                    if activation_incomplete =>
+                {
+                    FlashState::Failed
+                }
                 Some(s) => s,
                 None if active_meta.is_none() && previous_meta.is_none() => FlashState::Initial,
                 // A reconstructed trial still pending its node reset is awaiting

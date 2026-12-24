@@ -131,7 +131,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 .map(|s| s.banks[bank_set.as_index()].active_bank)
                 .unwrap_or(Bank::A)
         };
-        Self {
+        let provider = Self {
             nv,
             bank_set,
             component_id: dir_name.clone(),
@@ -145,7 +145,9 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             selector,
             node_boot_id: None,
             manifest_row: false,
-        }
+        };
+        provider.settle_pending();
+        provider
     }
 
     /// Inject the crypto handle (e.g. the host's shared link-B `LinkBClient`, or
@@ -277,13 +279,15 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// See [`read_bank`](Self::read_bank). With a manifest row, the one entry
     /// naming the live manifest ([`manifest_row_images`]).
     fn sealed_images(&self, bank: Bank) -> BTreeMap<String, ImageEntry> {
+        self.sealed_images_in(bank, self.target_bank_dir(bank))
+    }
+
+    /// [`sealed_images`](Self::sealed_images) of the manifest in `dir`.
+    fn sealed_images_in(&self, bank: Bank, dir: Option<PathBuf>) -> BTreeMap<String, ImageEntry> {
         if self.manifest_row {
-            return self
-                .target_bank_dir(bank)
-                .map(|dir| manifest_row_images(&dir))
-                .unwrap_or_default();
+            return dir.map(|dir| manifest_row_images(&dir)).unwrap_or_default();
         }
-        self.read_bank(bank).images
+        self.read_bank_in(bank, dir).images
     }
 
     /// Seal `images` as this component's row on `bank` and commit the boot
@@ -476,6 +480,15 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     ///
     /// [`SystemBankManager::check_activate`]: machine_mgr::system_bank_state::SystemBankManager::check_activate
     pub(crate) fn check_activate(&self, bank: Bank) -> Result<(), BankError> {
+        self.check_activate_images(bank, self.sealed_images(bank))
+    }
+
+    /// [`check_activate`](Self::check_activate) for a row of `images`.
+    fn check_activate_images(
+        &self,
+        bank: Bank,
+        images: BTreeMap<String, ImageEntry>,
+    ) -> Result<(), BankError> {
         let Some(sel) = &self.selector else {
             return Ok(());
         };
@@ -484,7 +497,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .check_activate(
                 &self.component_id,
                 bank,
-                self.sealed_images(bank),
+                images,
                 self.node_boot_id.as_deref(),
             )
             .map_err(|e| {
@@ -503,8 +516,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// backends, a never-flashed bank). A manifest staged in place is the one
     /// read (see [`served_manifest`]).
     fn read_bank(&self, bank: Bank) -> BankContents {
-        let manifest = self
-            .target_bank_dir(bank)
+        self.read_bank_in(bank, self.target_bank_dir(bank))
+    }
+
+    /// [`read_bank`](Self::read_bank) of the manifest in `dir`.
+    fn read_bank_in(&self, bank: Bank, dir: Option<PathBuf>) -> BankContents {
+        let manifest = dir
             .ok_or_else(|| "no bank dir".to_string())
             .and_then(|dir| served_manifest(&dir).map_err(|e| e.to_string()));
         match manifest {
@@ -664,10 +681,26 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// images_dir is configured (tests / in-memory only). Exposed because the
     /// engine's streaming pipeline writes payloads to `target_bank_dir/<name>`
     /// directly (it owns the decrypt/decompress/hash stages).
+    ///
+    /// Always the bank itself: a single-bank component's install is staged
+    /// in [`write_dir`](Self::write_dir), beside it.
     pub fn target_bank_dir(&self, target: Bank) -> Option<PathBuf> {
         self.images_dir
             .as_ref()
             .map(|images_dir| images_dir.join(&self.dir_name).join(bank_dir_name(target)))
+    }
+
+    /// Where an install into `bank` is staged and sealed: the bank dir for an
+    /// A/B component (its target is the idle bank), `<set>/pending/` for a
+    /// single-bank one, whose only bank is live — the staged update becomes
+    /// the bank only when its activation is recorded
+    /// ([`promote`](BankProvider::promote)).
+    fn write_dir(&self, bank: Bank) -> Option<PathBuf> {
+        if self.single_bank {
+            self.set_dir().map(|set| set.join(PENDING_DIR))
+        } else {
+            self.target_bank_dir(bank)
+        }
     }
 
     /// The booted bank from the **fallback** source used by `active_bank()`
@@ -723,7 +756,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
 
     /// Wipe the target bank dir (frees ~1 image worth of space) and remove any
     /// orphaned staged files left in `images_dir` root by previous flashes. A
-    /// single-bank provider keeps the bank's IVD pair (see the loop).
+    /// single-bank provider wipes its pending dir ([`write_dir`](Self::write_dir));
+    /// the live bank is not touched.
     /// `pub` so the engine's thin `prepare_target_bank_dir` delegator (which a
     /// couple of call sites use directly, separately from the bundled
     /// `prepare_target`) can reach it.
@@ -769,7 +803,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         if let Some(mut record) = self.read_staging_record(bank) {
             record.sealed = true;
             record.parts = self
-                .read_bank(bank)
+                .read_bank_in(bank, self.write_dir(bank))
                 .images
                 .into_iter()
                 .map(|(name, img)| StagedPart {
@@ -793,7 +827,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         };
         self.clear_staging_dir(target);
         let set_name = &self.dir_name;
-        let bank_dir = images_dir.join(set_name).join(bank_dir_name(target));
+        let bank_dir = self.write_dir(target).expect("images_dir is set");
         std::fs::create_dir_all(&bank_dir).map_err(|e| {
             BankError::Failed(format!("create bank dir {}: {e}", bank_dir.display()))
         })?;
@@ -809,18 +843,6 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| keep.iter().any(|k| k == n))
-                    {
-                        continue;
-                    }
-                    // Single bank: the target IS the live bank, cleared here when
-                    // the manifest arrives. Keep its IVD pair — it may be the disable
-                    // sentinel, which must survive a flash that aborts before
-                    // `seal` (a seal that signs rewrites both files anyway).
-                    if self.single_bank
-                        && path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(hsm::ivd::is_ivd_record_file)
                     {
                         continue;
                     }
@@ -944,6 +966,320 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                     target_dir.display()
                 )))
             }
+        }
+    }
+
+    /// Record the activation of `bank` in the boot selector (the boot
+    /// authority): stage this component's row and seal it. `Ok(true)` when a
+    /// node arming holds the seal (the row is staged, the arming seals it).
+    /// No selector: nothing written (warned).
+    fn seal_row(&self, bank: Bank) -> Result<bool, BankError> {
+        if let Some(sel) = &self.selector {
+            let images = self.sealed_images(bank);
+            let mut g = sel.write().expect("selector poisoned");
+            g.stage(&self.component_id, bank, images);
+            // Boot-vector (selector PRIMARY) write is the load-bearing step that makes
+            // the just-activated bank the one the node boots. It was previously silent
+            // — a skipped/failed seal left the selector missing this component's slot,
+            // so on the next boot the VM/host defaulted to an empty bank and never
+            // launched (no way to tell from the log). Log EVERY seal with the outcome
+            // so a missing boot-vector write is diagnosable. A failed write fails the
+            // activation, so the caller never arms NV for a bank the boot vector
+            // does not name.
+            match g.seal(self.node_boot_id.as_deref()) {
+                // A node arming holds the seal: the row is staged, the arming
+                // seals every member's row at once. The staging record stays
+                // until then (`settle_armed`), so a failed arming leaves this
+                // update prepared.
+                Ok(SealOutcome::Held) => {
+                    tracing::info!(
+                        slot = self.bank_set.as_index(),
+                        label = %self.dir_name,
+                        bank_set = ?self.bank_set,
+                        bank = ?bank,
+                        "boot-vector row staged — the node arming seals it"
+                    );
+                    return Ok(true);
+                }
+                Ok(SealOutcome::Written) => tracing::info!(
+                    slot = self.bank_set.as_index(),
+                    label = %self.dir_name,
+                    bank_set = ?self.bank_set,
+                    bank = ?bank,
+                    wrote = true,
+                    generation = g.generation(),
+                    is_trial = g.is_trial(),
+                    "boot-vector write: sealed selector PRIMARY for the activated bank"
+                ),
+                Ok(SealOutcome::Nothing) => tracing::warn!(
+                    slot = self.bank_set.as_index(),
+                    label = %self.dir_name,
+                    bank_set = ?self.bank_set,
+                    bank = ?bank,
+                    wrote = false,
+                    generation = g.generation(),
+                    is_trial = g.is_trial(),
+                    "boot-vector NOT written — nothing staged at seal"
+                ),
+                Err(e) => {
+                    return Err(BankError::Failed(format!(
+                        "boot-vector write failed for {}: {e}",
+                        self.dir_name
+                    )))
+                }
+            }
+        } else {
+            tracing::warn!(
+                slot = self.bank_set.as_index(),
+                label = %self.dir_name,
+                bank_set = ?self.bank_set,
+                bank = ?bank,
+                "boot-vector NOT written — no selector wired to this provider (the activated \
+                 bank will not be reflected in the boot selector)"
+            );
+        }
+        Ok(false)
+    }
+
+    /// Single-bank `activate`: the update staged in `pending` is marked
+    /// activating in its staging record — durably, before anything else —
+    /// and the activator runs on `pending`. NV, the boot selector and the
+    /// live bank are not touched: the engine records the install in NV and
+    /// then calls [`promote`](BankProvider::promote). An activator that
+    /// fails leaves the mark: the update stays staged, and a record marked
+    /// activating while no activation runs is one that did not complete.
+    fn activate_pending(&self, bank: Bank, pending: &Path) -> Result<ResetKind, BankError> {
+        self.check_activate_images(
+            bank,
+            self.sealed_images_in(bank, Some(pending.to_path_buf())),
+        )?;
+        let mut record = self.read_staging_record(bank).unwrap_or_else(|| {
+            // Staged without a record (the legacy envelope path): what the
+            // pending dir holds, as the seal recorded it.
+            let images = self.read_bank_in(bank, Some(pending.to_path_buf()));
+            StagingRecord {
+                version: StagingRecord::VERSION,
+                update_id: None,
+                node_boot_id: self.node_boot_id.clone(),
+                started_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                parts: images
+                    .images
+                    .into_iter()
+                    .map(|(name, img)| StagedPart {
+                        name,
+                        size: img.size,
+                        sha256: hex::encode(img.sha256),
+                    })
+                    .collect(),
+                sealed: images.sealed,
+                activating: false,
+            }
+        });
+        record.activating = true;
+        self.store_staging_record(bank, Some(&record))?;
+        if let Some(activator) = &self.bank_activator {
+            activator.activate(pending).map_err(|e| {
+                tracing::error!(
+                    component = %self.component_id,
+                    pending = %pending.display(),
+                    error = %e,
+                    "activator failed — the staged update stays staged, the installed one stays"
+                );
+                BankError::Failed(format!("bank activation failed: {e}"))
+            })?;
+        }
+        tracing::info!(
+            component = %self.component_id,
+            pending = %pending.display(),
+            "staged update activated — awaiting its NV record"
+        );
+        Ok(self.reset_kind())
+    }
+
+    /// Make the staged update in `<set>/pending/` the live bank: rename the
+    /// live bank to `bank_a.old`, `pending` to the live bank, fsync the set
+    /// dir after each rename, remove `bank_a.old`. Every step is idempotent
+    /// and resumes a promotion a power cut stopped at any point; at each point
+    /// the old bank is whole (as the live bank or `bank_a.old`) until the new
+    /// one is the live bank. A `bank_a.old` beside a live bank is a finished
+    /// promotion's leftover and only removed. Run only once the activation is
+    /// recorded in NV.
+    fn promote_pending(&self, set: &Path) -> std::io::Result<()> {
+        let live = set.join(bank_dir_name(Bank::A));
+        let retired = set.join(RETIRED_DIR);
+        let pending = set.join(PENDING_DIR);
+        let sync_set = || std::fs::File::open(set).and_then(|d| d.sync_all());
+        if pending.is_dir() {
+            if live.is_dir() {
+                if retired.exists() {
+                    std::fs::remove_dir_all(&retired)?;
+                }
+                std::fs::rename(&live, &retired)?;
+                sync_set()?;
+            }
+            std::fs::rename(&pending, &live)?;
+            sync_set()?;
+        } else if !live.is_dir() && retired.is_dir() {
+            // Not reachable through the steps above (`pending` goes only by
+            // becoming the live bank); kept so no state loses the old bank.
+            std::fs::rename(&retired, &live)?;
+            sync_set()?;
+        }
+        if retired.exists() {
+            std::fs::remove_dir_all(&retired)?;
+            sync_set()?;
+        }
+        Ok(())
+    }
+
+    /// Start-up recovery of a single-bank component's staged update, run when
+    /// the provider is built. By what the set dir holds:
+    /// - `bank_a.old` and no live bank: a promotion was cut — it only starts
+    ///   after the NV record, so it is finished;
+    /// - `bank_a.old` beside the live bank: a finished promotion's leftover,
+    ///   removed;
+    /// - `pending/` whose staging record is marked activating: its sealed
+    ///   manifest's gen equal to the NV gen of bank A means NV recorded the
+    ///   activation — the promotion is finished; any other gen (normally NV
+    ///   gen + 1) means the activation was cut before its NV record — the
+    ///   update stays staged, reported as an activation that did not
+    ///   complete, for an execute to run again;
+    /// - a record marked activating without `pending/`: the promotion
+    ///   finished and only the record's removal was cut — it goes;
+    /// - a record not marked activating without `pending/`: written by a
+    ///   version that staged into the live bank. The half-staged update is
+    ///   discarded (the client sends it again); the live bank's record stays
+    ///   only if every file it lists is still there, intact, and its gen is
+    ///   not above NV's — else the record is removed and the bank reads
+    ///   `NotInstalled`.
+    ///
+    /// Anything else (`pending/` not marked activating) is an ordinary
+    /// staged or prepared update, left as it is. Failures are logged.
+    fn settle_pending(&self) {
+        let Some(set) = self.set_dir().filter(|_| self.single_bank) else {
+            return;
+        };
+        let live = set.join(bank_dir_name(Bank::A));
+        let retired = set.join(RETIRED_DIR);
+        let pending = set.join(PENDING_DIR);
+        if retired.exists() {
+            let cut = !live.is_dir();
+            match self.promote_pending(&set) {
+                Ok(()) if cut => tracing::warn!(
+                    component = %self.component_id,
+                    "single-bank promotion cut after its NV record — finished"
+                ),
+                Ok(()) => {}
+                Err(e) => tracing::error!(
+                    component = %self.component_id,
+                    error = %e,
+                    "single-bank promotion could not be finished"
+                ),
+            }
+        }
+        let record = self.read_staging_record(Bank::A);
+        let activating = record.as_ref().is_some_and(|r| r.activating);
+        if pending.is_dir() {
+            if !activating {
+                return;
+            }
+            let staged_gen = hsm::ivd::read_manifest_unverified(&pending).map(|m| m.manifest.gen);
+            let nv_gen = self.nv_gen();
+            match staged_gen {
+                Ok(gen) if gen == nv_gen => match self.promote_pending(&set) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            component = %self.component_id,
+                            gen,
+                            "single-bank activation cut after its NV record — staged update installed"
+                        );
+                        self.drop_staging_record();
+                    }
+                    Err(e) => tracing::error!(
+                        component = %self.component_id,
+                        error = %e,
+                        "single-bank promotion could not be finished"
+                    ),
+                },
+                staged => tracing::warn!(
+                    component = %self.component_id,
+                    staged_gen = ?staged.ok(),
+                    nv_gen,
+                    "single-bank activation interrupted before its NV record — the update stays \
+                     staged; execute it again"
+                ),
+            }
+        } else if activating {
+            self.drop_staging_record();
+        } else if record.is_some() {
+            self.settle_old_layout_staging(&live);
+        }
+    }
+
+    /// See [`settle_pending`](Self::settle_pending): a staging record from a
+    /// version that staged a single-bank update into the live bank.
+    fn settle_old_layout_staging(&self, live: &Path) {
+        tracing::warn!(
+            component = %self.component_id,
+            "staging record of an update staged into the live bank (older layout) — discarded; \
+             the update is sent again"
+        );
+        let intact = match hsm::ivd::read_manifest_unverified(live) {
+            Ok(m) => {
+                m.manifest.gen <= self.nv_gen()
+                    && m.manifest
+                        .files
+                        .iter()
+                        .filter(|f| !hsm::ivd::is_disabled_record(f))
+                        .all(|f| {
+                            std::fs::File::open(live.join(&f.relative_path))
+                                .map_err(|e| e.to_string())
+                                .and_then(|file| {
+                                    crate::streaming::hash_reader(std::io::BufReader::new(file))
+                                })
+                                .is_ok_and(|(len, sha)| len == f.size && sha.as_slice() == f.sha256)
+                        })
+            }
+            Err(_) => true,
+        };
+        if !intact {
+            tracing::warn!(
+                component = %self.component_id,
+                "the live bank's record no longer describes its payloads — record removed, the \
+                 bank reads NotInstalled"
+            );
+            for name in [hsm::ivd::IVD_MANIFEST_FILE, hsm::ivd::IVD_SIGNATURE_FILE] {
+                match std::fs::remove_file(live.join(name)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => tracing::error!(
+                        component = %self.component_id,
+                        error = %e,
+                        "stale live record not removed"
+                    ),
+                }
+            }
+        }
+        self.drop_staging_record();
+    }
+
+    /// Bank A's gen in NV (`0` when NV holds none): what a single-bank
+    /// update's seal ratchets from, and what its NV record raises.
+    fn nv_gen(&self) -> u64 {
+        self.nv
+            .lock()
+            .ok()
+            .and_then(|nv| nv.read_fw_meta(self.bank_set, Bank::A))
+            .map_or(0, |m| m.gen)
+    }
+
+    /// Remove bank A's staging record, logging a failure.
+    fn drop_staging_record(&self) {
+        if let Err(e) = self.store_staging_record(Bank::A, None) {
+            tracing::warn!(component = %self.component_id, error = %e, "staging record not removed");
         }
     }
 
@@ -1127,7 +1463,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             .ok_or_else(|| BankError::Failed("no images_dir configured".into()))?
             .join(&handle.0);
         let bank_dir = self
-            .target_bank_dir(bank)
+            .write_dir(bank)
             .ok_or_else(|| BankError::Failed("no images_dir configured".into()))?;
         let dest = bank_dir.join(name);
         let dest_dir = dest.parent().unwrap_or(&bank_dir).to_path_buf();
@@ -1163,7 +1499,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         name: &str,
     ) -> Result<Box<dyn std::io::Write + Send>, BankError> {
         let bank_dir = self
-            .target_bank_dir(bank)
+            .write_dir(bank)
             .ok_or_else(|| BankError::Failed("no images_dir configured".into()))?;
         std::fs::create_dir_all(&bank_dir)?;
         let path = bank_dir.join(name);
@@ -1195,7 +1531,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
 
         // (1) Test-mode / legitimate no-op skips first — independent of HSM
         //     state (mirrors `ivd_sign_staged_bank`).
-        let Some(bank_dir) = self.target_bank_dir(bank) else {
+        let Some(bank_dir) = self.write_dir(bank) else {
             tracing::debug!("ivd sign: no images_dir; skipping (in-memory test mode)");
             return Ok(());
         };
@@ -1214,7 +1550,11 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             return Ok(());
         }
 
-        let bank_id = format!("{}/{}", &self.dir_name, bank_dir_name(bank));
+        let bank_id = format!(
+            "{}/{}",
+            &self.dir_name,
+            bank_dir.file_name().and_then(|n| n.to_str()).unwrap_or("")
+        );
 
         // (2) Real bank with real payloads → HSM attachment required.
         let hsm_arc = self.hsm.as_ref().ok_or_else(|| {
@@ -1313,7 +1653,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         expected_sha256: &[u8; 32],
     ) -> Result<(), BankError> {
         let bank_dir = self
-            .target_bank_dir(bank)
+            .write_dir(bank)
             .ok_or_else(|| BankError::Failed("no images_dir configured".into()))?;
         let path = bank_dir.join(name);
         // Stream the hash in 64 KiB chunks — NEVER `std::fs::read` the whole
@@ -1351,12 +1691,20 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         name: &str,
     ) -> Result<Box<dyn std::io::Read + Send>, BankError> {
         let bank_dir = self
-            .target_bank_dir(bank)
+            .write_dir(bank)
             .ok_or_else(|| BankError::Failed("no images_dir configured".into()))?;
         Ok(Box::new(std::fs::File::open(bank_dir.join(name))?))
     }
 
     fn activate(&self, bank: Bank) -> Result<ResetKind, BankError> {
+        // Single-bank: the update staged beside the live bank is what is
+        // activated; the bank itself moves only at `promote`.
+        if let Some(pending) = self
+            .write_dir(bank)
+            .filter(|dir| self.single_bank && dir.is_dir())
+        {
+            return self.activate_pending(bank, &pending);
+        }
         // The activator below cannot be undone, and the seal must follow it,
         // so the boot vector proves first that its seal can run (its copies
         // read and verify, what it writes can be signed): a vector that
@@ -1393,69 +1741,8 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // vector's commit while its members settle and commits it once after
         // them (`SystemBankManager::hold_commit`), so `commit` below then
         // writes nothing to the vector itself.
-        if let Some(sel) = &self.selector {
-            let images = self.sealed_images(bank);
-            let mut g = sel.write().expect("selector poisoned");
-            g.stage(&self.component_id, bank, images);
-            // Boot-vector (selector PRIMARY) write is the load-bearing step that makes
-            // the just-activated bank the one the node boots. It was previously silent
-            // — a skipped/failed seal left the selector missing this component's slot,
-            // so on the next boot the VM/host defaulted to an empty bank and never
-            // launched (no way to tell from the log). Log EVERY seal with the outcome
-            // so a missing boot-vector write is diagnosable. A failed write fails the
-            // activation, so the caller never arms NV for a bank the boot vector
-            // does not name.
-            match g.seal(self.node_boot_id.as_deref()) {
-                // A node arming holds the seal: the row is staged, the arming
-                // seals every member's row at once. The staging record stays
-                // until then (`settle_armed`), so a failed arming leaves this
-                // update prepared.
-                Ok(SealOutcome::Held) => {
-                    tracing::info!(
-                        slot = self.bank_set.as_index(),
-                        label = %self.dir_name,
-                        bank_set = ?self.bank_set,
-                        bank = ?bank,
-                        "boot-vector row staged — the node arming seals it"
-                    );
-                    return Ok(self.reset_kind());
-                }
-                Ok(SealOutcome::Written) => tracing::info!(
-                    slot = self.bank_set.as_index(),
-                    label = %self.dir_name,
-                    bank_set = ?self.bank_set,
-                    bank = ?bank,
-                    wrote = true,
-                    generation = g.generation(),
-                    is_trial = g.is_trial(),
-                    "boot-vector write: sealed selector PRIMARY for the activated bank"
-                ),
-                Ok(SealOutcome::Nothing) => tracing::warn!(
-                    slot = self.bank_set.as_index(),
-                    label = %self.dir_name,
-                    bank_set = ?self.bank_set,
-                    bank = ?bank,
-                    wrote = false,
-                    generation = g.generation(),
-                    is_trial = g.is_trial(),
-                    "boot-vector NOT written — nothing staged at seal"
-                ),
-                Err(e) => {
-                    return Err(BankError::Failed(format!(
-                        "boot-vector write failed for {}: {e}",
-                        self.dir_name
-                    )))
-                }
-            }
-        } else {
-            tracing::warn!(
-                slot = self.bank_set.as_index(),
-                label = %self.dir_name,
-                bank_set = ?self.bank_set,
-                bank = ?bank,
-                "boot-vector NOT written — no selector wired to this provider (the activated \
-                 bank will not be reflected in the boot selector)"
-            );
+        if self.seal_row(bank)? {
+            return Ok(self.reset_kind());
         }
         // The bank is armed: the update is no longer staged or prepared, and
         // its record is no longer a fact about it. Best-effort — the bank's
@@ -1472,6 +1759,29 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         if let Err(e) = self.store_staging_record(bank, None) {
             tracing::warn!(bank = ?bank, error = %e, "staging record not removed at arming");
         }
+    }
+
+    /// Single-bank: the staged update becomes the live bank
+    /// (`promote_pending`), its staging record goes, and the boot selector
+    /// records the activation, as `activate` does for an A/B bank. Nothing
+    /// staged (a provider with two banks, or an activation that ran on the
+    /// live bank): nothing to do.
+    fn promote(&self, bank: Bank) -> Result<(), BankError> {
+        let Some(set) = self
+            .set_dir()
+            .filter(|set| self.single_bank && set.join(PENDING_DIR).is_dir())
+        else {
+            return Ok(());
+        };
+        self.promote_pending(&set).map_err(|e| {
+            BankError::Failed(format!(
+                "promote the staged update of {} to its live bank: {e}",
+                self.dir_name
+            ))
+        })?;
+        tracing::info!(component = %self.component_id, "staged update installed");
+        self.drop_staging_record();
+        self.seal_row(bank).map(|_| ())
     }
 
     fn commit(&self) -> Result<(), BankError> {
@@ -1795,6 +2105,14 @@ pub fn bank_dir_name(bank: Bank) -> &'static str {
 /// The set-level dir payloads stage under: `<set>/staging/<bank>/`.
 const STAGING_DIR: &str = "staging";
 
+/// Where a single-bank component's update is staged and sealed, beside its
+/// live bank: `<set>/pending/`.
+const PENDING_DIR: &str = "pending";
+
+/// The live bank of a single-bank component while a promotion replaces it:
+/// `<set>/bank_a.old/`.
+const RETIRED_DIR: &str = "bank_a.old";
+
 /// `<set>/staging-<bank>.cbor` — `bank`'s staging record.
 fn staging_record_path(set_dir: &Path, bank: Bank) -> PathBuf {
     set_dir.join(format!("staging-{}.cbor", bank_dir_name(bank)))
@@ -1806,8 +2124,9 @@ fn staging_record_tmp_path(record: &Path) -> PathBuf {
 }
 
 /// Forget `set_dir`'s staging state: both banks' staging records (and any
-/// temp file a torn record write left) and the whole `staging/` dir, each
-/// only if present, then fsync `set_dir`. For a factory reset or any
+/// temp file a torn record write left), the whole `staging/` dir and a
+/// single-bank update staged in `pending/`, each only if present, then fsync
+/// `set_dir`. For a factory reset or any
 /// "forget this set" path; the bank dirs themselves are the caller's.
 pub fn wipe_staging(set_dir: &Path) -> std::io::Result<()> {
     let ignore_absent = |r: std::io::Result<()>| match r {
@@ -1820,6 +2139,7 @@ pub fn wipe_staging(set_dir: &Path) -> std::io::Result<()> {
         ignore_absent(std::fs::remove_file(staging_record_tmp_path(&record)))?;
     }
     ignore_absent(std::fs::remove_dir_all(set_dir.join(STAGING_DIR)))?;
+    ignore_absent(std::fs::remove_dir_all(set_dir.join(PENDING_DIR)))?;
     if let Err(e) = std::fs::File::open(set_dir).and_then(|d| d.sync_all()) {
         tracing::debug!(dir = %set_dir.display(), error = %e, "staging wipe dir fsync skipped");
     }
@@ -3099,6 +3419,7 @@ mod tests {
                 sha256: "00".repeat(32),
             }],
             sealed: false,
+            activating: false,
         }
     }
 

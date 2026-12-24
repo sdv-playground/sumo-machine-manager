@@ -298,6 +298,10 @@ pub struct ComponentBackend<D: BlockDevice + Send + 'static> {
     /// (`undo_local`). An unconditional NV rollback could revert an
     /// unrelated trial.
     arm_installed: AtomicBool,
+    /// A single-bank activation is running ([`Self::activate_single_bank`]):
+    /// the staging record's `activating` marker is its own, not a failed or
+    /// cut one.
+    activation_running: AtomicBool,
 }
 
 impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
@@ -474,6 +478,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             script_executions: Mutex::new(HashMap::new()),
             script_exec_seq: AtomicU64::new(1),
             arm_installed: AtomicBool::new(false),
+            activation_running: AtomicBool::new(false),
         };
         // Populate DID cache from NV once at construction time. After this,
         // SOVD reads of NV-backed DIDs hit RAM only — see refresh_did_cache.

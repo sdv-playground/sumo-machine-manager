@@ -57,6 +57,8 @@
 
 pub mod bank_activator;
 pub mod bank_provider;
+#[cfg(feature = "test-seams")]
+pub mod contract;
 pub mod deactivator;
 pub mod floor_sink;
 pub mod host_reboot;

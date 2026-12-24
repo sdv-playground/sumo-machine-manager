@@ -211,11 +211,12 @@ fn disabled_record_reads_gen_of_a_valid_sentinel() {
     }
 }
 
-/// A single bank's `prepare_target` wipes the LIVE bank at flash start, so it
-/// keeps the IVD pair: a disable survives a flash that never reaches `seal`.
-/// An A/B target is the idle sibling and is wiped whole.
+/// A single bank's `prepare_target` clears only what an update staged beside
+/// the live bank (`pending/`): the live bank — payloads and IVD pair, here a
+/// disable — is whole after it. An A/B target is the idle sibling and is
+/// wiped whole.
 #[test]
-fn prepare_target_spares_the_ivd_pair_only_for_single_bank() {
+fn prepare_target_leaves_a_single_banks_live_bank_whole() {
     let tmp = tempfile::tempdir().unwrap();
     let ks = provisioned_keystore(tmp.path());
 
@@ -223,10 +224,21 @@ fn prepare_target_spares_the_ivd_pair_only_for_single_bank() {
     let p = provider(Some(images.clone()), true, Some(&ks));
     let bank = p.target_bank();
     let bank_dir = images.join("vm1").join(bank_dir_name(bank));
+    let pending = images.join("vm1").join("pending");
     p.write_disabled_record(bank, 4).unwrap();
     std::fs::write(bank_dir.join("kernel"), b"old kernel").unwrap();
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(pending.join("kernel"), b"new kernel").unwrap();
     p.prepare_target(bank).unwrap();
-    assert!(!bank_dir.join("kernel").exists(), "payloads are wiped");
+    assert!(
+        !pending.join("kernel").exists(),
+        "the staged payload is wiped"
+    );
+    assert_eq!(
+        std::fs::read(bank_dir.join("kernel")).unwrap(),
+        b"old kernel",
+        "the live payload stays"
+    );
     assert_eq!(p.disabled_record(bank).unwrap(), Some(4), "sentinel kept");
 
     let images = tmp.path().join("ab");
