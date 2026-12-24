@@ -52,8 +52,9 @@ fn installed(provider: &dyn BankProvider, bank: Bank) -> Installed {
 ///
 /// Stages and seals `update` through the provider (`prune_target`,
 /// `open_payload_writer`, `seal`), then activates it with the activator
-/// failing — `activate` must return `Err`, and the installed record and the
-/// NV state must be as before — then again, with no new upload, with it
+/// failing — `activate` must return `Err`, the installed record and the NV
+/// state must be as before, and `settle_recorded` must find nothing owed,
+/// before and after — then again, with no new upload, with it
 /// succeeding: the installed record stays the previous one through
 /// `activate`, the NV install record (`record_install`) and up to `promote`,
 /// after which it is the update (`gen`, and the part by name and digest).
@@ -91,10 +92,20 @@ pub fn exercise_single_bank_activation<S: PartialEq + Debug>(
         "a staged, sealed update reads as installed before its activation"
     );
 
+    assert!(
+        !provider.settle_recorded(bank).expect("settle_recorded"),
+        "settle_recorded installed an update nothing activated"
+    );
     (update.fail_activator)(true);
     assert!(
         provider.activate(bank).is_err(),
         "activate returned Ok although the activator failed"
+    );
+    assert!(
+        !provider
+            .settle_recorded(bank)
+            .expect("settle_recorded after a failed activation"),
+        "settle_recorded installed an update whose activation failed"
     );
     assert_eq!(
         installed(provider, bank),

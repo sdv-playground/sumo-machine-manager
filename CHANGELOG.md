@@ -22,9 +22,10 @@ what a consumer has to touch when it moves its pin.
   update whose promote failed in-process (no second activation or NV record). A first install
   cut before its NV record reads `Failed` and can be executed again, replaced or aborted; only
   an unusable NV handle refuses replacing it. A staged update sealed at a gen other than NV's
-  next is stale: never installed, its execute refused, a new manifest replaces it. A staging record left mid-upload by the older
-  layout (payloads written into the live bank) is discarded at start; the live record is removed
-  only if a file it lists is missing or changed, or NV's gen is known and below it. A factory
+  next is stale: never installed, its execute refused, a new manifest replaces it. A staging
+  record left mid-upload by the older layout (payloads written into the live bank) is discarded
+  at start; the live record is removed only if a file it lists is missing or changed, or NV's
+  gen is known and below it. A factory
   reset also removes a promotion's leftover `bank_a.old/`. The factory refuses a single-bank
   component that declares raw-partition `parts`. `StagingRecord` gains `activating`
   (`#[serde(default)]`, record version unchanged).

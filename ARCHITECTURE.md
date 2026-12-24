@@ -682,6 +682,13 @@ gen, security floor and fw meta move only with it. The execute runs, in order:
 5. `BankProvider::promote` renames `bank_a/` → `bank_a.old/`, `pending/` → `bank_a/` (fsync of
    the set dir after each), removes `bank_a.old/` and the record, and seals the boot-vector row.
 
+The admission check (1) and the NV write (4) each take the NV lock on their own, around the
+activator: a floor raise or a gen ratchet landing between them can still refuse the NV write
+after an activation that cannot be undone. With a node coordinator every `finalize_flash` — a
+disable's included — holds the node's execute lock for its whole run, so no other execute on the
+node runs between them; the legacy `start_flash` install path (a CRL's floor raise included)
+does not take that lock.
+
 An activator that fails changes neither NV nor the live bank; the update stays staged with the
 record still marked `activating`, the activation state reads `Failed`, and a new execute runs it
 again with no upload — an activator must be safe to run again. (`Failed` is retryable here,
