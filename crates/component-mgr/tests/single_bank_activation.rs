@@ -1051,3 +1051,86 @@ fn an_old_layout_record_over_a_changed_payload_is_removed_even_with_an_unknown_n
     assert_eq!(p.staging_record(Bank::A).unwrap(), None);
     assert_eq!(installed(&p), None);
 }
+
+/// Install `old` (gen 1), stage `new` (sealed gen 2) and fail its activator
+/// (the record stays marked), then disable the live bank as the disable
+/// path does: the sentinel at gen 2 into the live bank, then — unless
+/// `cut_before_nv` — NV ratcheted to gen 2.
+fn disable_after_a_failed_activation(
+    tmp: &Path,
+    cut_before_nv: bool,
+) -> (SharedNv, Arc<SwitchActivator>) {
+    let nv = make_nv();
+    let activator = Arc::new(SwitchActivator::default());
+    let p = provider(&nv, tmp, activator.clone(), true);
+    install(&p, &nv, b"old firmware", 1);
+    stage(&p, &nv, b"new firmware");
+    activator.set_fail(true);
+    p.activate(Bank::A).expect_err("the activator fails");
+    activator.set_fail(false);
+    p.write_disabled_record(Bank::A, 2).unwrap();
+    if !cut_before_nv {
+        let mut nv = nv.lock().unwrap();
+        let mut meta = nv.read_fw_meta(SET, Bank::A).unwrap();
+        meta.gen = 2;
+        nv.write_fw_meta(SET, Bank::A, &mut meta).unwrap();
+    }
+    (nv, activator)
+}
+
+/// What the disable left: the live bank's sentinel at gen 2 and its old
+/// payload, untouched.
+fn assert_disable_intact(p: &IvdBankProvider<MemBlockDevice>, tmp: &Path, what: &str) {
+    assert_eq!(p.disabled_record(Bank::A).unwrap(), Some(2), "{what}");
+    let live = set_dir(tmp).join(bank_dir_name(Bank::A));
+    assert_eq!(
+        std::fs::read(live.join(PART)).unwrap(),
+        b"old firmware",
+        "{what}"
+    );
+}
+
+/// A disable that ratchets NV to the gen a failed update was sealed at does
+/// not make NV record that update: it is never promoted over the live bank
+/// and its sentinel — not at restart, not by a new manifest, not by an
+/// abort. It stays staged, marked, until replaced.
+#[test]
+fn a_disable_after_a_failed_activation_never_promotes_it() {
+    for way in ["restart", "new manifest", "abort"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (nv, activator) = disable_after_a_failed_activation(tmp.path(), false);
+        let p = provider(&nv, tmp.path(), activator, true);
+        assert_disable_intact(&p, tmp.path(), way);
+        let set = set_dir(tmp.path());
+        match way {
+            "restart" => {
+                assert_eq!(manifest_gen(&set.join("pending")), Some(2));
+                assert!(p.staging_record(Bank::A).unwrap().unwrap().activating);
+                assert!(p.activate(Bank::A).is_err(), "stale: never activated");
+            }
+            "new manifest" => p.prune_target(Bank::A, &[]).unwrap(),
+            _ => {
+                let mut cleared = p.staging_record(Bank::A).unwrap().unwrap();
+                cleared.activating = false;
+                p.write_staging_record(Bank::A, Some(&cleared)).unwrap();
+            }
+        }
+        assert_disable_intact(&p, tmp.path(), way);
+        assert_eq!(nv_state(&nv).unwrap().0, 2, "{way}");
+    }
+}
+
+/// The disable cut between its sentinel and its NV ratchet, a failed update
+/// staged: NV stays below the staged gen — not promoted at restart or by a
+/// new manifest; the sentinel is intact.
+#[test]
+fn a_disable_cut_before_its_nv_ratchet_never_promotes_a_failed_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (nv, activator) = disable_after_a_failed_activation(tmp.path(), true);
+    let p = provider(&nv, tmp.path(), activator, true);
+    assert_disable_intact(&p, tmp.path(), "restart");
+    assert_eq!(manifest_gen(&set_dir(tmp.path()).join("pending")), Some(2));
+    p.prune_target(Bank::A, &[]).unwrap();
+    assert_disable_intact(&p, tmp.path(), "new manifest");
+    assert_eq!(nv_state(&nv).unwrap().0, 1);
+}

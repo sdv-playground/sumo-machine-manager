@@ -1246,9 +1246,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     ///   after the NV record, so it is finished;
     /// - `bank_a.old` beside the live bank: a finished promotion's leftover,
     ///   removed; `pending/` is then judged as below;
-    /// - `pending/` whose staging record is marked activating: its sealed
-    ///   manifest's gen equal to NV's gen of bank A means NV recorded the
-    ///   activation — the promotion is finished; a gen below NV's is a stale
+    /// - `pending/` whose staging record is marked activating: NV recording
+    ///   its install ([`nv_records_pending`](Self::nv_records_pending)) means
+    ///   the promotion is finished; a gen at or below NV's that NV does not
+    ///   record as its install (a disable ratcheted NV past it) is a stale
     ///   update, never installed; any other gen (normally NV gen + 1), no NV
     ///   record for the bank (a first install), or no sealed manifest means
     ///   the activation was cut before its NV record. Either way the update
@@ -1291,8 +1292,9 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let staged_gen = hsm::ivd::read_manifest_unverified(&pending)
             .ok()
             .map(|m| m.manifest.gen);
-        match (staged_gen, self.nv_gen()?) {
-            (Some(gen), Some(nv_gen)) if gen == nv_gen => {
+        let nv_gen = self.nv_gen()?;
+        match (staged_gen, nv_gen) {
+            (Some(gen), _) if self.nv_records_pending(set, gen)? => {
                 self.promote_pending(set)?;
                 tracing::warn!(
                     component = %self.component_id,
@@ -1302,12 +1304,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 self.store_staging_record(Bank::A, None)?;
                 Ok(true)
             }
-            (Some(gen), Some(nv_gen)) if gen < nv_gen => {
+            (Some(gen), Some(nv_gen)) if gen <= nv_gen => {
                 tracing::warn!(
                     component = %self.component_id,
                     staged_gen = gen,
                     nv_gen,
-                    "single-bank staged update is stale (sealed below NV's gen) — never \
+                    "single-bank staged update is stale (NV's gen is not its install) — never \
                      installed; a new manifest replaces it"
                 );
                 Ok(promoted)
@@ -1323,6 +1325,36 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 Ok(promoted)
             }
         }
+    }
+
+    /// Whether NV's record of bank A is the install of the update staged in
+    /// `<set>/pending/`, sealed at `staged_gen` — the one test every
+    /// promotion in [`settle_promotion`](Self::settle_promotion) passes.
+    /// True only if NV's gen is `staged_gen` AND the live bank's own record
+    /// (its installed manifest or a disable sentinel) is not at that gen; no
+    /// live record (a first install) is not at it.
+    ///
+    /// It binds NV to `pending/` by gen and by which bank holds it, not by
+    /// content: NV's fw meta carries no digest of the staged update. It relies
+    /// on this invariant — every writer of bank A's NV gen other than a
+    /// single-bank install puts the live bank's record at that gen first:
+    /// - `ota::install` / `install_precomputed` (single-bank): the gen of the
+    ///   update staged in `pending/`, which only then becomes the live bank;
+    /// - the disable (`enact_disable_manifest`): writes the sentinel at
+    ///   gen + 1 into the live bank, THEN ratchets NV to it — a cut between
+    ///   the two leaves NV below `staged_gen`, never promotable;
+    /// - `ota::commit` and app-mgr's commit raise only the security floor,
+    ///   never the gen;
+    /// - an A/B install writes the idle bank's fw meta, never a single-bank
+    ///   set's bank A.
+    fn nv_records_pending(&self, set: &Path, staged_gen: u64) -> Result<bool, BankError> {
+        if self.nv_gen()? != Some(staged_gen) {
+            return Ok(false);
+        }
+        let live_gen = hsm::ivd::read_manifest_unverified(&set.join(bank_dir_name(Bank::A)))
+            .ok()
+            .map(|m| m.manifest.gen);
+        Ok(live_gen != Some(staged_gen))
     }
 
     /// See [`settle_pending`](Self::settle_pending): a staging record from a

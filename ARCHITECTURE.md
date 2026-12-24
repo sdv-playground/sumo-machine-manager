@@ -704,10 +704,20 @@ ahead of the live bank:
   record — it is finished;
 - `bank_a.old/` beside the live bank: a finished promotion's leftover — removed; `pending/` is
   then judged as below, never promoted for the leftover's sake;
-- `pending/` marked `activating` whose sealed gen equals NV's: NV recorded it — promoted (parts a
-  new manifest keeps are copied back into the new `pending/`);
-- a sealed gen below NV's: stale, never installed — it stays staged, reported as `Failed`, until
-  a new manifest replaces it;
+- `pending/` marked `activating` that NV records as installed — promoted (parts a new manifest
+  keeps are copied back into the new `pending/`). NV records it when NV's gen of the bank equals
+  the sealed gen AND the live bank's own record (installed manifest or disable sentinel) is not at
+  that gen; no live record (a first install) is not at it. This is the one test every promotion
+  passes (`nv_records_pending`). It relies on every other writer of the bank's NV gen putting the
+  live bank's record at that gen first: a disable writes its sentinel at gen + 1, then ratchets NV
+  (a cut between leaves NV below the sealed gen); a commit (`ota::commit`, app-mgr's) raises only
+  the floor; an A/B install writes the idle bank. **Open point for the owner:** this binds NV to
+  `pending/` by gen and by which bank holds it, not by content — NV's fw meta carries no digest
+  of the staged update (`image_sha256` is zeros on the session path and an image hash on the
+  legacy path, read by vm-boot). A true content binding needs an NV field: a format change;
+- a sealed gen at or below NV's that NV does not record (a disable ratcheted NV past it): stale,
+  never installed — it stays staged, reported as `Failed`, its execute refused, until a new
+  manifest replaces it;
 - any other gen, or NV recording no install for the bank (a first install): cut before its NV
   record — the update stays staged, reported as `Failed`; an execute runs it again, a new
   manifest may replace it, an abort clears the mark. NvStore cannot tell a fw meta never written
