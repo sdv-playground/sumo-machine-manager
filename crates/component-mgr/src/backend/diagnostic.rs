@@ -1972,7 +1972,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                     .map_err(|e| BackendError::Internal(format!("failed to stage image: {e}")))?;
             }
             self.ivd_sign_staged_bank(Bank::A)?;
-            self.activate_single_bank(|nv| {
+            self.activate_single_bank(Some(&meta), |nv| {
                 let installed = if is_streamed {
                     ota::install_precomputed(
                         nv,

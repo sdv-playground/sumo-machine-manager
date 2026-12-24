@@ -226,6 +226,12 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
     fn settle_armed(&self, bank: Bank) {
         self.inner.settle_armed(bank)
     }
+    /// Nothing to install: a partition bank is A/B (each part has an `a` and
+    /// a `b` device; the factory refuses one that is single-bank), and the
+    /// engine promotes only a single-bank component's update.
+    fn promote(&self, _bank: Bank) -> Result<(), BankError> {
+        Ok(())
+    }
     fn commit(&self) -> Result<(), BankError> {
         self.inner.commit()
     }

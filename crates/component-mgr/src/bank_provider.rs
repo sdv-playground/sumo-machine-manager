@@ -98,7 +98,31 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     /// manifest's per-file list. Set via
     /// [`with_manifest_row`](Self::with_manifest_row); default off.
     manifest_row: bool,
+    /// Test seam: fails a single-bank activation at a step boundary.
+    #[cfg(test)]
+    step_hook: Option<StepHook>,
 }
+
+/// The step boundaries of a single-bank activation, in order — where a test
+/// injects a cut (`IvdBankProvider::at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The staging record is marked activating; the activator has not run.
+    Marked,
+    /// The activator returned `Ok`; NV not written.
+    Activated,
+    /// `promote` was called: NV records the install; nothing renamed.
+    Promoting,
+    /// The live bank is `bank_a.old`; `pending/` not renamed yet.
+    Retired,
+    /// `pending/` is the live bank; `bank_a.old` still there.
+    Installed,
+    /// `bank_a.old` removed; the staging record not yet.
+    RetiredRemoved,
+}
+
+#[cfg(test)]
+pub(crate) type StepHook = Arc<dyn Fn(Step) -> std::io::Result<()> + Send + Sync>;
 
 impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// Build a provider from the backend's current state. `running_bank` is
@@ -145,9 +169,19 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             selector,
             node_boot_id: None,
             manifest_row: false,
+            #[cfg(test)]
+            step_hook: None,
         };
         provider.settle_pending();
         provider
+    }
+
+    /// Test seam: `hook` sees every step boundary of a single-bank
+    /// activation; an `Err` fails the step there.
+    #[cfg(test)]
+    pub(crate) fn with_step_hook(mut self, hook: StepHook) -> Self {
+        self.step_hook = Some(hook);
+        self
     }
 
     /// Inject the crypto handle (e.g. the host's shared link-B `LinkBClient`, or
@@ -828,6 +862,22 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         self.clear_staging_dir(target);
         let set_name = &self.dir_name;
         let bank_dir = self.write_dir(target).expect("images_dir is set");
+        if self.single_bank {
+            // A staged update whose activation NV recorded is installed before
+            // anything replaces it — NV is never left ahead of the live bank.
+            // The parts the caller keeps were verified in `pending/`; if it
+            // just became the live bank they are copied back.
+            let set = self.set_dir().expect("images_dir is set");
+            if self.settle_promotion(&set)? {
+                let live = set.join(bank_dir_name(target));
+                std::fs::create_dir_all(&bank_dir)?;
+                for name in keep {
+                    if live.join(name).is_file() {
+                        std::fs::copy(live.join(name), bank_dir.join(name))?;
+                    }
+                }
+            }
+        }
         std::fs::create_dir_all(&bank_dir).map_err(|e| {
             BankError::Failed(format!("create bank dir {}: {e}", bank_dir.display()))
         })?;
@@ -1041,18 +1091,21 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         Ok(false)
     }
 
-    /// Single-bank `activate`: the update staged in `pending` is marked
-    /// activating in its staging record — durably, before anything else —
-    /// and the activator runs on `pending`. NV, the boot selector and the
-    /// live bank are not touched: the engine records the install in NV and
-    /// then calls [`promote`](BankProvider::promote). An activator that
-    /// fails leaves the mark: the update stays staged, and a record marked
-    /// activating while no activation runs is one that did not complete.
+    /// Single-bank `activate`: the update staged in `pending` is made durable
+    /// — every file in it and the dir itself fsync'd — then marked activating
+    /// in its staging record, durably (a failed fsync of the set dir refuses
+    /// the activation), and the activator runs on `pending`. NV, the boot
+    /// selector and the live bank are not touched: the engine records the
+    /// install in NV and then calls [`promote`](BankProvider::promote). An
+    /// activator that fails leaves the mark: the update stays staged, and a
+    /// record marked activating while no activation runs is one that did not
+    /// complete.
     fn activate_pending(&self, bank: Bank, pending: &Path) -> Result<ResetKind, BankError> {
         self.check_activate_images(
             bank,
             self.sealed_images_in(bank, Some(pending.to_path_buf())),
         )?;
+        sync_dir_files(pending)?;
         let mut record = self.read_staging_record(bank).unwrap_or_else(|| {
             // Staged without a record (the legacy envelope path): what the
             // pending dir holds, as the seal recorded it.
@@ -1080,6 +1133,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         });
         record.activating = true;
         self.store_staging_record(bank, Some(&record))?;
+        if let Some(set) = pending.parent() {
+            sync_dir(set)?;
+        }
+        self.at(Step::Marked)?;
         if let Some(activator) = &self.bank_activator {
             activator.activate(pending).map_err(|e| {
                 tracing::error!(
@@ -1091,6 +1148,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 BankError::Failed(format!("bank activation failed: {e}"))
             })?;
         }
+        self.at(Step::Activated)?;
         tracing::info!(
             component = %self.component_id,
             pending = %pending.display(),
@@ -1104,118 +1162,147 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// dir after each rename, remove `bank_a.old`. Every step is idempotent
     /// and resumes a promotion a power cut stopped at any point; at each point
     /// the old bank is whole (as the live bank or `bank_a.old`) until the new
-    /// one is the live bank. A `bank_a.old` beside a live bank is a finished
-    /// promotion's leftover and only removed. Run only once the activation is
-    /// recorded in NV.
+    /// one is the live bank. Run only once the activation is recorded in NV —
+    /// a `bank_a.old` beside a live bank is then the leftover of this
+    /// promotion, and removed.
     fn promote_pending(&self, set: &Path) -> std::io::Result<()> {
         let live = set.join(bank_dir_name(Bank::A));
         let retired = set.join(RETIRED_DIR);
         let pending = set.join(PENDING_DIR);
-        let sync_set = || std::fs::File::open(set).and_then(|d| d.sync_all());
         if pending.is_dir() {
             if live.is_dir() {
                 if retired.exists() {
                     std::fs::remove_dir_all(&retired)?;
                 }
                 std::fs::rename(&live, &retired)?;
-                sync_set()?;
+                sync_dir(set)?;
+                self.at(Step::Retired)?;
             }
             std::fs::rename(&pending, &live)?;
-            sync_set()?;
+            sync_dir(set)?;
+            self.at(Step::Installed)?;
         } else if !live.is_dir() && retired.is_dir() {
             // Not reachable through the steps above (`pending` goes only by
             // becoming the live bank); kept so no state loses the old bank.
             std::fs::rename(&retired, &live)?;
-            sync_set()?;
+            sync_dir(set)?;
         }
         if retired.exists() {
             std::fs::remove_dir_all(&retired)?;
-            sync_set()?;
+            sync_dir(set)?;
+            self.at(Step::RetiredRemoved)?;
         }
         Ok(())
     }
 
     /// Start-up recovery of a single-bank component's staged update, run when
-    /// the provider is built. By what the set dir holds:
-    /// - `bank_a.old` and no live bank: a promotion was cut — it only starts
-    ///   after the NV record, so it is finished;
-    /// - `bank_a.old` beside the live bank: a finished promotion's leftover,
-    ///   removed;
-    /// - `pending/` whose staging record is marked activating: its sealed
-    ///   manifest's gen equal to the NV gen of bank A means NV recorded the
-    ///   activation — the promotion is finished; any other gen (normally NV
-    ///   gen + 1) means the activation was cut before its NV record — the
-    ///   update stays staged, reported as an activation that did not
-    ///   complete, for an execute to run again;
-    /// - a record marked activating without `pending/`: the promotion
-    ///   finished and only the record's removal was cut — it goes;
-    /// - a record not marked activating without `pending/`: written by a
-    ///   version that staged into the live bank. The half-staged update is
-    ///   discarded (the client sends it again); the live bank's record stays
-    ///   only if every file it lists is still there, intact, and its gen is
-    ///   not above NV's — else the record is removed and the bank reads
-    ///   `NotInstalled`.
+    /// the provider is built: [`settle_promotion`](Self::settle_promotion),
+    /// then a staging record left by the older layout. Failures are logged.
     ///
-    /// Anything else (`pending/` not marked activating) is an ordinary
-    /// staged or prepared update, left as it is. Failures are logged.
+    /// A record not marked activating without `pending/` was written by a
+    /// version that staged into the live bank. The half-staged update is
+    /// discarded — the record goes, the client sends the update again — and
+    /// the live bank's record is judged on its own:
+    /// - a file it lists is missing or does not hash to it: the record is
+    ///   untrue — removed, the bank reads `NotInstalled`;
+    /// - all intact and its gen above NV's: never activated — removed;
+    /// - all intact and its gen not above NV's: kept;
+    /// - all intact and NV's gen unknown (no fw meta, or unreadable): kept,
+    ///   warned — NV cannot vouch for it, and a fielded unit's good record
+    ///   is not removed for that.
     fn settle_pending(&self) {
         let Some(set) = self.set_dir().filter(|_| self.single_bank) else {
             return;
         };
+        if let Err(e) = self.settle_promotion(&set) {
+            tracing::error!(component = %self.component_id, error = %e, "single-bank staged update not settled");
+        }
+        if !set.join(PENDING_DIR).is_dir()
+            && self
+                .read_staging_record(Bank::A)
+                .is_some_and(|r| !r.activating)
+        {
+            self.settle_old_layout_staging(&set.join(bank_dir_name(Bank::A)));
+        }
+    }
+
+    /// Settle a single-bank activation that did not complete, by what the set
+    /// dir holds — at start, and in-process before anything replaces or
+    /// forgets the staged update (a prune, clearing the record's mark):
+    /// - `bank_a.old` and no live bank: a promotion was cut — it only starts
+    ///   after the NV record, so it is finished;
+    /// - `bank_a.old` beside the live bank: a finished promotion's leftover,
+    ///   removed; `pending/` is then judged as below;
+    /// - `pending/` whose staging record is marked activating: its sealed
+    ///   manifest's gen equal to NV's gen of bank A means NV recorded the
+    ///   activation — the promotion is finished; NV's gen unknown (no fw meta
+    ///   or unreadable) is refused, nothing promoted or removed; any other
+    ///   gen (normally NV gen + 1), or no sealed manifest, means the
+    ///   activation was cut before its NV record — the update stays staged,
+    ///   reported as an activation that did not complete;
+    /// - a record marked activating without `pending/`: the promotion
+    ///   finished and only the record's removal was cut — it goes.
+    ///
+    /// `Ok(true)` when `pending/` became the live bank here. The boot-vector
+    /// row is not sealed here.
+    fn settle_promotion(&self, set: &Path) -> Result<bool, BankError> {
         let live = set.join(bank_dir_name(Bank::A));
         let retired = set.join(RETIRED_DIR);
         let pending = set.join(PENDING_DIR);
+        let mut promoted = false;
         if retired.exists() {
-            let cut = !live.is_dir();
-            match self.promote_pending(&set) {
-                Ok(()) if cut => tracing::warn!(
+            if live.is_dir() {
+                std::fs::remove_dir_all(&retired)?;
+                sync_dir(set)?;
+            } else {
+                promoted = pending.is_dir();
+                self.promote_pending(set)?;
+                tracing::warn!(
                     component = %self.component_id,
                     "single-bank promotion cut after its NV record — finished"
-                ),
-                Ok(()) => {}
-                Err(e) => tracing::error!(
-                    component = %self.component_id,
-                    error = %e,
-                    "single-bank promotion could not be finished"
-                ),
+                );
             }
         }
-        let record = self.read_staging_record(Bank::A);
-        let activating = record.as_ref().is_some_and(|r| r.activating);
-        if pending.is_dir() {
-            if !activating {
-                return;
-            }
-            let staged_gen = hsm::ivd::read_manifest_unverified(&pending).map(|m| m.manifest.gen);
-            let nv_gen = self.nv_gen();
-            match staged_gen {
-                Ok(gen) if gen == nv_gen => match self.promote_pending(&set) {
-                    Ok(()) => {
-                        tracing::warn!(
-                            component = %self.component_id,
-                            gen,
-                            "single-bank activation cut after its NV record — staged update installed"
-                        );
-                        self.drop_staging_record();
-                    }
-                    Err(e) => tracing::error!(
-                        component = %self.component_id,
-                        error = %e,
-                        "single-bank promotion could not be finished"
-                    ),
-                },
-                staged => tracing::warn!(
+        let activating = self
+            .read_staging_record(Bank::A)
+            .is_some_and(|r| r.activating);
+        if !activating {
+            return Ok(promoted);
+        }
+        if !pending.is_dir() {
+            self.store_staging_record(Bank::A, None)?;
+            return Ok(promoted);
+        }
+        let staged_gen = hsm::ivd::read_manifest_unverified(&pending)
+            .ok()
+            .map(|m| m.manifest.gen);
+        match (staged_gen, self.nv_gen()) {
+            (Some(gen), Some(nv_gen)) if gen == nv_gen => {
+                self.promote_pending(set)?;
+                tracing::warn!(
                     component = %self.component_id,
-                    staged_gen = ?staged.ok(),
-                    nv_gen,
+                    gen,
+                    "single-bank activation cut after its NV record — staged update installed"
+                );
+                self.store_staging_record(Bank::A, None)?;
+                Ok(true)
+            }
+            (Some(gen), None) => Err(BankError::Failed(format!(
+                "{}: the staged update (gen {gen}) was being activated and NV holds no readable \
+                 gen for the bank — whether NV recorded it is unknown, so it is neither installed \
+                 nor discarded; execute it again",
+                self.dir_name
+            ))),
+            (staged_gen, nv_gen) => {
+                tracing::warn!(
+                    component = %self.component_id,
+                    ?staged_gen,
+                    ?nv_gen,
                     "single-bank activation interrupted before its NV record — the update stays \
                      staged; execute it again"
-                ),
+                );
+                Ok(promoted)
             }
-        } else if activating {
-            self.drop_staging_record();
-        } else if record.is_some() {
-            self.settle_old_layout_staging(&live);
         }
     }
 
@@ -1227,53 +1314,64 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             "staging record of an update staged into the live bank (older layout) — discarded; \
              the update is sent again"
         );
-        let intact = match hsm::ivd::read_manifest_unverified(live) {
-            Ok(m) => {
-                m.manifest.gen <= self.nv_gen()
-                    && m.manifest
-                        .files
-                        .iter()
-                        .filter(|f| !hsm::ivd::is_disabled_record(f))
-                        .all(|f| {
-                            std::fs::File::open(live.join(&f.relative_path))
-                                .map_err(|e| e.to_string())
-                                .and_then(|file| {
-                                    crate::streaming::hash_reader(std::io::BufReader::new(file))
-                                })
-                                .is_ok_and(|(len, sha)| len == f.size && sha.as_slice() == f.sha256)
-                        })
-            }
-            Err(_) => true,
+        self.drop_staging_record();
+        let Ok(installed) = hsm::ivd::read_manifest_unverified(live) else {
+            return;
         };
-        if !intact {
-            tracing::warn!(
-                component = %self.component_id,
-                "the live bank's record no longer describes its payloads — record removed, the \
-                 bank reads NotInstalled"
-            );
-            for name in [hsm::ivd::IVD_MANIFEST_FILE, hsm::ivd::IVD_SIGNATURE_FILE] {
-                match std::fs::remove_file(live.join(name)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::error!(
-                        component = %self.component_id,
-                        error = %e,
-                        "stale live record not removed"
-                    ),
-                }
+        // Hashed with no NV lock held.
+        let intact = installed
+            .manifest
+            .files
+            .iter()
+            .filter(|f| !hsm::ivd::is_disabled_record(f))
+            .all(|f| {
+                std::fs::File::open(live.join(&f.relative_path))
+                    .map_err(|e| e.to_string())
+                    .and_then(|file| crate::streaming::hash_reader(std::io::BufReader::new(file)))
+                    .is_ok_and(|(len, sha)| len == f.size && sha.as_slice() == f.sha256)
+            });
+        let gen = installed.manifest.gen;
+        let why = match self.nv_gen() {
+            _ if !intact => "a file it lists is missing or changed",
+            Some(nv_gen) if gen > nv_gen => "it was sealed and never activated",
+            Some(_) => return,
+            None => {
+                tracing::warn!(
+                    component = %self.component_id,
+                    gen,
+                    "NV holds no readable gen for the live bank — its record, intact, is kept"
+                );
+                return;
+            }
+        };
+        tracing::warn!(
+            component = %self.component_id,
+            gen,
+            "the live bank's record is removed ({why}) — the bank reads NotInstalled"
+        );
+        for name in [hsm::ivd::IVD_MANIFEST_FILE, hsm::ivd::IVD_SIGNATURE_FILE] {
+            match std::fs::remove_file(live.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::error!(
+                    component = %self.component_id,
+                    error = %e,
+                    "stale live record not removed"
+                ),
             }
         }
-        self.drop_staging_record();
     }
 
-    /// Bank A's gen in NV (`0` when NV holds none): what a single-bank
-    /// update's seal ratchets from, and what its NV record raises.
-    fn nv_gen(&self) -> u64 {
+    /// Bank A's gen in NV: what a single-bank update's seal ratchets from,
+    /// and what its NV record raises. `None` when unknown — NV holds no fw
+    /// meta for the bank, or it cannot be read — never `0`: an unknown gen
+    /// neither promotes a staged update nor removes a record.
+    fn nv_gen(&self) -> Option<u64> {
         self.nv
             .lock()
-            .ok()
-            .and_then(|nv| nv.read_fw_meta(self.bank_set, Bank::A))
-            .map_or(0, |m| m.gen)
+            .ok()?
+            .read_fw_meta(self.bank_set, Bank::A)
+            .map(|m| m.gen)
     }
 
     /// Remove bank A's staging record, logging a failure.
@@ -1281,6 +1379,17 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         if let Err(e) = self.store_staging_record(Bank::A, None) {
             tracing::warn!(component = %self.component_id, error = %e, "staging record not removed");
         }
+    }
+
+    /// A step boundary of a single-bank activation: a test's fault hook may
+    /// fail it, as a power cut there would stop the activation.
+    fn at(&self, step: Step) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.step_hook {
+            return hook(step);
+        }
+        let _ = step;
+        Ok(())
     }
 
     /// The HSM half of the disable-record gate, shared by
@@ -1767,18 +1876,19 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     /// staged (a provider with two banks, or an activation that ran on the
     /// live bank): nothing to do.
     fn promote(&self, bank: Bank) -> Result<(), BankError> {
-        let Some(set) = self
-            .set_dir()
-            .filter(|set| self.single_bank && set.join(PENDING_DIR).is_dir())
-        else {
+        let Some(set) = self.set_dir().filter(|set| {
+            self.single_bank && (set.join(PENDING_DIR).is_dir() || set.join(RETIRED_DIR).exists())
+        }) else {
             return Ok(());
         };
-        self.promote_pending(&set).map_err(|e| {
-            BankError::Failed(format!(
-                "promote the staged update of {} to its live bank: {e}",
-                self.dir_name
-            ))
-        })?;
+        self.at(Step::Promoting)
+            .and_then(|()| self.promote_pending(&set))
+            .map_err(|e| {
+                BankError::Failed(format!(
+                    "promote the staged update of {} to its live bank: {e}",
+                    self.dir_name
+                ))
+            })?;
         tracing::info!(component = %self.component_id, "staged update installed");
         self.drop_staging_record();
         self.seal_row(bank).map(|_| ())
@@ -1956,11 +2066,22 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         Ok(self.read_staging_record(bank))
     }
 
+    /// Single-bank: a write that clears an activation's mark (an abort, a
+    /// new record) first settles it — an activation NV recorded is installed
+    /// first, one NV cannot vouch for is refused.
     fn write_staging_record(
         &self,
         bank: Bank,
         record: Option<&StagingRecord>,
     ) -> Result<(), BankError> {
+        if self.single_bank
+            && !record.is_some_and(|r| r.activating)
+            && self.read_staging_record(bank).is_some_and(|r| r.activating)
+        {
+            if let Some(set) = self.set_dir() {
+                self.settle_promotion(&set)?;
+            }
+        }
         self.store_staging_record(bank, record)
     }
 
@@ -2118,14 +2239,32 @@ fn staging_record_path(set_dir: &Path, bank: Bank) -> PathBuf {
     set_dir.join(format!("staging-{}.cbor", bank_dir_name(bank)))
 }
 
+/// fsync `dir` — its entries (a rename into it, a file created in it).
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// fsync every regular file directly in `dir`, then `dir` itself: what was
+/// written there survives a power cut.
+fn sync_dir_files(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            std::fs::File::open(&path)?.sync_all()?;
+        }
+    }
+    sync_dir(dir)
+}
+
 /// The temp file a staging record is written to before its rename.
 fn staging_record_tmp_path(record: &Path) -> PathBuf {
     record.with_extension("cbor.tmp")
 }
 
 /// Forget `set_dir`'s staging state: both banks' staging records (and any
-/// temp file a torn record write left), the whole `staging/` dir and a
-/// single-bank update staged in `pending/`, each only if present, then fsync
+/// temp file a torn record write left), the whole `staging/` dir, a
+/// single-bank update staged in `pending/` and a promotion's leftover
+/// `bank_a.old/`, each only if present, then fsync
 /// `set_dir`. For a factory reset or any
 /// "forget this set" path; the bank dirs themselves are the caller's.
 pub fn wipe_staging(set_dir: &Path) -> std::io::Result<()> {
@@ -2140,6 +2279,7 @@ pub fn wipe_staging(set_dir: &Path) -> std::io::Result<()> {
     }
     ignore_absent(std::fs::remove_dir_all(set_dir.join(STAGING_DIR)))?;
     ignore_absent(std::fs::remove_dir_all(set_dir.join(PENDING_DIR)))?;
+    ignore_absent(std::fs::remove_dir_all(set_dir.join(RETIRED_DIR)))?;
     if let Err(e) = std::fs::File::open(set_dir).and_then(|d| d.sync_all()) {
         tracing::debug!(dir = %set_dir.display(), error = %e, "staging wipe dir fsync skipped");
     }
@@ -3460,7 +3600,8 @@ mod tests {
     }
 
     /// `wipe_staging` removes both records and the staging dir (a torn
-    /// payload included) and leaves the bank dirs alone; a set without
+    /// payload included), a single-bank `pending/` and a promotion's leftover
+    /// `bank_a.old/`, and leaves the bank dirs alone; a set without
     /// staging state wipes as Ok.
     #[test]
     fn wipe_staging_forgets_only_the_staging_state() {
@@ -3477,6 +3618,10 @@ mod tests {
         let torn = p.staging_dir(Bank::B).unwrap();
         std::fs::create_dir_all(&torn).unwrap();
         std::fs::write(torn.join("torn.part"), b"half").unwrap();
+        for leftover in [PENDING_DIR, RETIRED_DIR] {
+            std::fs::create_dir_all(set.join(leftover)).unwrap();
+            std::fs::write(set.join(leftover).join("rootfs.img"), b"left").unwrap();
+        }
 
         wipe_staging(&set).unwrap();
 

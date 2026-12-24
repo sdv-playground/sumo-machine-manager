@@ -78,6 +78,9 @@ impl BankProvider for UnknownPartProvider {
     fn activate(&self, _bank: Bank) -> Result<ResetKind, BankError> {
         Ok(ResetKind::RequiresEcuReset)
     }
+    fn promote(&self, _bank: Bank) -> Result<(), BankError> {
+        Ok(())
+    }
     fn commit(&self) -> Result<(), BankError> {
         Ok(())
     }

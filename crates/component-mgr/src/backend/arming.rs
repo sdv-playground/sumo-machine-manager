@@ -482,9 +482,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         // records the install only after it returned `Ok`, and only then does
         // the staged update become the installed one.
         if self.config.single_bank {
-            self.activate_single_bank(|nv| match single_bank_install {
+            let meta = single_bank_install.as_ref().map(|(_, _, meta)| meta);
+            self.activate_single_bank(meta, |nv| match &single_bank_install {
                 Some((sha, size, meta)) => {
-                    crate::ota::install_precomputed(nv, self.bank_set, sha, size, &meta, true)
+                    crate::ota::install_precomputed(nv, self.bank_set, *sha, *size, meta, true)
                         .map(|_| ())
                         .map_err(map_ota_error)
                 }
@@ -569,18 +570,33 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     }
 
     /// Activate a single-bank component's staged update in the order its
-    /// installed record follows: the provider marks the update activating
+    /// installed record follows: first every refusal the NV install record
+    /// could answer for `meta` (`ota::check_install` — in trial, below the
+    /// security floor, no boot state) is asked, before anything that cannot
+    /// be undone; then the provider marks the update activating
     /// and runs the activator on it (`BankProvider::activate`); only after
     /// that returns `Ok` does `record_install` write the NV install record
     /// (gen, security floor, fw meta); only then does the staged update
     /// become the installed one (`BankProvider::promote`). A failed
     /// activator leaves NV and the live bank as they were and the update
     /// staged, marked as an activation that did not complete: an execute
-    /// runs it again, no upload needed.
+    /// runs it again, no upload needed. After the activator, the NV record
+    /// can fail only on NV I/O.
     pub(super) fn activate_single_bank(
         &self,
+        meta: Option<&crate::ota::ImageMeta>,
         record_install: impl FnOnce(&mut NvStore<D>) -> BackendResult<()>,
     ) -> BackendResult<()> {
+        if let Some(meta) = meta {
+            crate::ota::check_install(&*self.nv_write()?, self.bank_set, meta).map_err(|e| {
+                tracing::error!(
+                    bank_set = ?self.bank_set,
+                    error = %e,
+                    "single-bank update refused before its activation — nothing changed"
+                );
+                map_ota_error(e)
+            })?;
+        }
         self.activation_running.store(true, Ordering::SeqCst);
         let activated = (|| {
             if let Err(e) = self.bank_provider.activate(Bank::A) {

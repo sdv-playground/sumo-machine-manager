@@ -412,12 +412,12 @@ pub trait BankProvider: Send + Sync {
     /// Single-bank: the activation [`Self::activate`] ran on `bank` is
     /// recorded in NV — make the activated update `bank`'s installed
     /// firmware and drop its staging record. Called by the engine after the
-    /// NV install record, never before. Default `Ok` (a provider whose
-    /// `activate` already installs what it activates).
-    fn promote(&self, bank: Bank) -> Result<(), BankError> {
-        let _ = bank;
-        Ok(())
-    }
+    /// NV install record, never before, and only for a single-bank
+    /// component. Required, not defaulted: a provider whose `activate` already
+    /// installs what it activates answers `Ok`, and one that wraps another
+    /// forwards it — forgetting to would leave a single-bank update
+    /// activated and recorded but never installed.
+    fn promote(&self, bank: Bank) -> Result<(), BankError>;
 
     /// The node arming sealed the boot vector after this provider's
     /// `activate` of `bank` only staged its row there: settle what the seal

@@ -170,6 +170,46 @@ pub fn install<D: BlockDevice>(
     meta: &ImageMeta,
     single_bank: bool,
 ) -> Result<InstallResult, OtaError> {
+    let (state, idx, active) = admit(nv, set, meta)?;
+
+    // Compute image hash and CRC
+    let image_sha256: [u8; 32] = Sha256::digest(image_data).into();
+    let fw_crc = crc32fast::hash(image_data);
+
+    install_inner(
+        nv,
+        set,
+        state,
+        idx,
+        active,
+        image_sha256,
+        fw_crc,
+        meta,
+        single_bank,
+    )
+}
+
+/// Whether [`install`] / [`install_precomputed`] of `meta` into `set` would
+/// be admitted — the same checks, nothing written. Once this is `Ok`, an
+/// install that follows (with no NV write between) can fail only on NV
+/// I/O: a single-bank engine asks it before an activation it cannot undo.
+pub fn check_install<D: BlockDevice>(
+    nv: &NvStore<D>,
+    set: BankSet,
+    meta: &ImageMeta,
+) -> Result<(), OtaError> {
+    admit(nv, set, meta).map(|_| ())
+}
+
+/// Every refusal of an install, before anything is written: the set has a
+/// boot state, is committed (not in trial), and `meta`'s security version
+/// is not below the active bank's floor. Returns the boot state, the set's
+/// index in it and its active bank.
+fn admit<D: BlockDevice>(
+    nv: &NvStore<D>,
+    set: BankSet,
+    meta: &ImageMeta,
+) -> Result<(NvBootState, usize, Bank), OtaError> {
     let state = nv.read_boot_state().ok_or(OtaError::NoBootState)?;
     let idx = set.as_index();
 
@@ -189,22 +229,7 @@ pub fn install<D: BlockDevice>(
             });
         }
     }
-
-    // Compute image hash and CRC
-    let image_sha256: [u8; 32] = Sha256::digest(image_data).into();
-    let fw_crc = crc32fast::hash(image_data);
-
-    install_inner(
-        nv,
-        set,
-        state,
-        idx,
-        active,
-        image_sha256,
-        fw_crc,
-        meta,
-        single_bank,
-    )
+    Ok((state, idx, active))
 }
 
 /// Install with pre-computed hash (streaming path — image already on disk).
@@ -216,23 +241,7 @@ pub fn install_precomputed<D: BlockDevice>(
     meta: &ImageMeta,
     single_bank: bool,
 ) -> Result<InstallResult, OtaError> {
-    let state = nv.read_boot_state().ok_or(OtaError::NoBootState)?;
-    let idx = set.as_index();
-
-    if !state.banks[idx].committed {
-        return Err(OtaError::InTrial);
-    }
-
-    let active = state.banks[idx].active_bank;
-
-    if let Some(current_meta) = nv.read_fw_meta(set, active) {
-        if meta.fw_secver < current_meta.min_security_ver {
-            return Err(OtaError::SecurityVersionTooLow {
-                image: meta.fw_secver,
-                floor: current_meta.min_security_ver,
-            });
-        }
-    }
+    let (state, idx, active) = admit(nv, set, meta)?;
 
     let fw_crc = crc32fast::hash(&image_size.to_le_bytes()); // Placeholder CRC for streamed data
 

@@ -390,9 +390,20 @@ pub fn partition_parts(
 /// provider, where a duplicate name silently shadows and a shared device has one
 /// part overwriting another.
 ///
+/// A single-bank component declares no parts: a raw-partition bank is A/B by
+/// construction (each part has an `a` and a `b` device), and a single-bank
+/// component has no idle bank to stream into.
+///
 /// Called first thing in [`build_component`], so a platform that never calls it
 /// still fails closed.
 pub fn validate_parts(spec: &ComponentSpec) -> Result<(), String> {
+    if spec.single_bank && !spec.parts.is_empty() {
+        return Err(format!(
+            "component '{}' is single-bank and declares raw-partition parts — a partition bank \
+             is A/B; a single-bank component is file-backed",
+            spec.id,
+        ));
+    }
     let mut names: Vec<&str> = Vec::with_capacity(spec.parts.len());
     let mut devices: Vec<&str> = Vec::with_capacity(spec.parts.len() * 2);
     for part in &spec.parts {
@@ -1533,6 +1544,15 @@ parts:
 
         // Well-formed (and an empty list — a file-backed bank) is accepted.
         assert!(validate_parts(&spec_on_slot("vm1", 4)).is_ok());
+        let mut single = spec_on_slot("vm1", 4);
+        single.single_bank = true;
+        assert!(validate_parts(&single).is_ok(), "single-bank, file-backed");
+        single.parts = vec![part("application.img", "/dev/blk0p3", "/dev/blk0p4")];
+        assert_eq!(
+            validate_parts(&single).unwrap_err(),
+            "component 'vm1' is single-bank and declares raw-partition parts — a partition bank \
+             is A/B; a single-bank component is file-backed"
+        );
         assert!(validate_parts(&with_parts(vec![
             part("application.img", "/dev/blk0p3", "/dev/blk0p4"),
             part("boot.ifs", "/dev/blk0p5", "/dev/blk0p6"),

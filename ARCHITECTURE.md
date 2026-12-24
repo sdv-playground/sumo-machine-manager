@@ -664,22 +664,54 @@ its update beside the live bank, in `<set>/pending/`: payloads, the seal (the si
 NV gen + 1) and the staging record all describe `pending/`, and the live `bank_a/` is not
 touched by an upload, a prune or a seal. Its installed record (`read_installed`,
 `x-ota-installed-manifest`) names exactly the update whose activation last returned `Ok`, and NV
-gen, security floor and fw meta move only with it. The execute runs, in order: the staging
-record is marked `activating` (durably); the bank activator runs on `pending/`; NV records the
-install (`install_precomputed`); `BankProvider::promote` renames `bank_a/` → `bank_a.old/`,
-`pending/` → `bank_a/` (fsync of the set dir after each), removes `bank_a.old/` and the record,
-and seals the boot-vector row. An activator that fails changes neither NV nor the live bank; the
-update stays staged with the record still marked `activating`, the activation state reads
-`Failed`, and a new execute runs it again with no upload — an activator must be safe to run
-again. An abort forgets the update and the mark (the staged parts stay as a part cache, as an A/B
-target bank's do). Building the provider recovers a cut activation: a `bank_a.old/` means the
-promotion had started, after the NV record — it is finished; a `pending/` marked `activating`
-whose sealed gen equals NV's is promoted; any other gen is an activation cut before its NV
-record — the update stays staged, reported as `Failed`, for an execute to run again. A record
-left from the layout that staged into the live bank is discarded (the client sends the update
-again), and the live record is kept only if every file it lists is intact and its gen is not
-above NV's. The provider-generic contract is `machine_contract::contract::
-exercise_single_bank_activation` (feature `test-seams`).
+gen, security floor and fw meta move only with it. The execute runs, in order:
+
+1. every refusal the NV install record could answer is asked first (`ota::check_install` — the
+   same checks `install` runs: boot state, not in trial, not below the security floor), so a
+   package NV would refuse never reaches an activation it cannot undo;
+2. every file in `pending/` and the dir itself are fsync'd, the staging record is marked
+   `activating`, and the set dir fsync'd — a failed fsync refuses the activation;
+3. the bank activator runs on `pending/`;
+4. NV records the install (`install_precomputed`) — after the check above it can fail only on NV
+   I/O;
+5. `BankProvider::promote` renames `bank_a/` → `bank_a.old/`, `pending/` → `bank_a/` (fsync of
+   the set dir after each), removes `bank_a.old/` and the record, and seals the boot-vector row.
+
+An activator that fails changes neither NV nor the live bank; the update stays staged with the
+record still marked `activating`, the activation state reads `Failed`, and a new execute runs it
+again with no upload — an activator must be safe to run again. (`Failed` is retryable here,
+though sovd-core documents it as terminal; the wording, or a distinct state, is open.) An abort
+forgets the update and the mark (the staged parts stay as a part cache, as an A/B target bank's
+do).
+
+A cut activation is settled by what the set dir holds — when the provider is built, and before a
+new manifest prunes `pending/` or a record write clears the mark (an abort), so NV is never left
+ahead of the live bank:
+
+- `bank_a.old/` without a live bank: the promotion had started, which it does only after the NV
+  record — it is finished;
+- `bank_a.old/` beside the live bank: a finished promotion's leftover — removed; `pending/` is
+  then judged as below, never promoted for the leftover's sake;
+- `pending/` marked `activating` whose sealed gen equals NV's: NV recorded it — promoted (parts a
+  new manifest keeps are copied back into the new `pending/`);
+- NV's gen unknown (no fw meta, or unreadable): neither promoted nor discarded — a new manifest
+  and clearing the mark are refused; an execute installs it;
+- any other gen: cut before its NV record — the update stays staged, reported as `Failed`.
+
+The boot-vector row is not re-sealed by this recovery. A `pending/` with no sealed manifest (an
+unprovisioned HSM cannot seal) has no gen to compare, so one cut after its NV record is not
+promoted. Between the two renames a reader sees no live bank for that instant (`NotInstalled`).
+
+A staging record left by the layout that staged into the live bank (no `pending/`, not marked)
+is discarded at start — the client sends the update again — and the live record is judged on
+its own: removed if a file it lists is missing or changed, or if NV's gen is known and below the
+record's (sealed, never activated); kept if intact and NV's gen is at or above it, or unknown (NV
+recreated — a fielded unit's good record is not removed because NV cannot vouch for it). A
+factory reset's `wipe_staging` removes `pending/` and a leftover `bank_a.old/`. The factory
+refuses a single-bank component that declares raw-partition `parts` (a partition bank is A/B).
+`BankProvider::promote` is required, so a wrapping provider cannot forget to forward it. The
+provider-generic contract is `machine_contract::contract::exercise_single_bank_activation`
+(feature `test-seams`).
 
 ### Node update transaction
 

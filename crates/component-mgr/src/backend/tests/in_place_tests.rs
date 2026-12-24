@@ -1177,6 +1177,9 @@ impl<P: BankProvider> BankProvider for NoInPlace<P> {
     fn activate(&self, bank: Bank) -> Result<machine_mgr::ResetKind, BankError> {
         self.inner.activate(bank)
     }
+    fn promote(&self, bank: Bank) -> Result<(), BankError> {
+        self.inner.promote(bank)
+    }
     fn commit(&self) -> Result<(), BankError> {
         self.inner.commit()
     }
