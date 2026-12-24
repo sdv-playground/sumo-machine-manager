@@ -587,6 +587,17 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         meta: Option<&crate::ota::ImageMeta>,
         record_install: impl FnOnce(&mut NvStore<D>) -> BackendResult<()>,
     ) -> BackendResult<()> {
+        // An update NV recorded whose promotion failed in this process: the
+        // execute of it again installs it, and activates and records nothing.
+        if self
+            .bank_provider
+            .settle_recorded(Bank::A)
+            .map_err(|e| BackendError::Internal(format!("settle the staged update: {e}")))?
+        {
+            tracing::info!(bank_set = ?self.bank_set, "single-bank update NV had recorded — installed");
+            self.refresh_did_cache();
+            return Ok(());
+        }
         if let Some(meta) = meta {
             crate::ota::check_install(&*self.nv_write()?, self.bank_set, meta).map_err(|e| {
                 tracing::error!(

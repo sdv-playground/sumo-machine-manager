@@ -1180,6 +1180,9 @@ impl<P: BankProvider> BankProvider for NoInPlace<P> {
     fn promote(&self, bank: Bank) -> Result<(), BankError> {
         self.inner.promote(bank)
     }
+    fn settle_recorded(&self, bank: Bank) -> Result<bool, BankError> {
+        self.inner.settle_recorded(bank)
+    }
     fn commit(&self) -> Result<(), BankError> {
         self.inner.commit()
     }

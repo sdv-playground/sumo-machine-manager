@@ -874,20 +874,30 @@ fn a_leftover_retired_bank_never_promotes_pending_without_the_nv_gen() {
     }
 }
 
-/// A staged update marked activating, NV holding no gen for the bank (a
-/// first install cut after its activator, or NV recreated): whether NV
-/// recorded it is unknown. The restart neither installs nor discards it, a
-/// new manifest is refused rather than replace it, and an execute installs
-/// it.
-#[tokio::test]
-async fn an_unknown_nv_gen_neither_installs_nor_discards_the_staged_update() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (p, nv, activator) = cut_at(tmp.path(), Cut::AfterActivator, true);
-    let set = set_dir(tmp.path());
-    assert_eq!(installed(&p), None);
-    assert_eq!(manifest_gen(&set.join("pending")), Some(1));
-    assert!(p.staging_record(Bank::A).unwrap().unwrap().activating);
+/// Poison `nv`'s lock, as a thread that panicked holding it leaves it.
+fn poison(nv: &SharedNv) {
+    let held = nv.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        panic!("poison the NV lock");
+    })
+    .join();
+    assert!(nv.is_poisoned());
+}
 
+/// A staged update marked activating while the NV handle is unusable
+/// (poisoned): whether NV recorded it cannot be read, so it is neither
+/// installed nor discarded — a prune and clearing the mark are refused.
+#[test]
+fn an_unusable_nv_neither_installs_nor_discards_the_staged_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (p, nv, activator) = cut_at(tmp.path(), Cut::AfterActivator, false);
+    drop(p);
+    poison(&nv);
+    let set = set_dir(tmp.path());
+    let p = provider(&nv, tmp.path(), activator, true);
+    assert_eq!(installed(&p), Some((1, sha(b"old firmware"))));
+    assert_eq!(manifest_gen(&set.join("pending")), Some(2));
     assert!(p.prune_target(Bank::A, &[]).is_err(), "not replaced");
     let mut cleared = p.staging_record(Bank::A).unwrap().unwrap();
     cleared.activating = false;
@@ -895,20 +905,113 @@ async fn an_unknown_nv_gen_neither_installs_nor_discards_the_staged_update() {
         p.write_staging_record(Bank::A, Some(&cleared)).is_err(),
         "the mark is not cleared"
     );
-    assert_eq!(manifest_gen(&set.join("pending")), Some(1));
+    assert!(p.staging_record(Bank::A).unwrap().unwrap().activating);
+    assert_eq!(manifest_gen(&set.join("pending")), Some(2));
+}
 
-    drop(p);
-    let p = provider(&nv, tmp.path(), activator, true);
+/// A first install cut after its activator, before NV: NV records nothing
+/// for the bank, which is "not recorded" — never "unknown". After the
+/// restart it reads `Failed`, and any of the three ways on works: the same
+/// manifest again and an execute installs it; a different update replaces
+/// it and installs; an abort clears the failure.
+#[tokio::test]
+async fn a_first_install_cut_before_nv_never_gets_stuck() {
+    for way in ["same", "different", "abort"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, nv, _) = cut_at(tmp.path(), Cut::AfterActivator, true);
+        assert_eq!(installed(&p), None, "{way}");
+        let b = backend(&nv, 1, p.clone());
+        assert_eq!(
+            b.get_activation_state().await.unwrap().state,
+            FlashState::Failed,
+            "{way}"
+        );
+        match way {
+            "same" => {
+                b.start_flash().await.unwrap();
+                b.receive_package_stream(stream(firmware_envelope(b"new firmware")), None)
+                    .await
+                    .unwrap();
+                b.finalize_flash().await.unwrap();
+                assert_eq!(installed(&p), Some((1, sha(b"new firmware"))));
+            }
+            "different" => {
+                upload(&b, b"other firmware").await;
+                b.finalize_flash().await.unwrap();
+                assert_eq!(installed(&p), Some((1, sha(b"other firmware"))));
+            }
+            _ => {
+                b.start_flash().await.unwrap();
+                b.abort_flash("t").await.unwrap();
+                assert_ne!(
+                    b.get_activation_state().await.unwrap().state,
+                    FlashState::Failed
+                );
+                assert_eq!(installed(&p), None);
+            }
+        }
+        assert_eq!(
+            nv_state(&nv).map(|s| s.0),
+            (way != "abort").then_some(1),
+            "{way}"
+        );
+    }
+}
+
+/// A first install whose activator always fails does not hold the
+/// component: a different update is installed after it.
+#[tokio::test]
+async fn a_first_install_that_always_fails_does_not_block_another_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nv = make_nv();
+    let activator = Arc::new(SwitchActivator::default());
+    let p = provider(&nv, tmp.path(), activator.clone(), true);
     let b = backend(&nv, 1, p.clone());
-    b.start_flash().await.unwrap();
-    b.receive_package_stream(stream(firmware_envelope(b"new firmware")), None)
-        .await
-        .expect_err("a new manifest would replace it");
-    drop(b);
+    upload(&b, b"bad firmware").await;
+    activator.set_fail(true);
+    b.finalize_flash().await.expect_err("the activator fails");
+    b.finalize_flash().await.expect_err("and again");
+    assert_eq!(nv_state(&nv), None);
+
+    activator.set_fail(false);
+    upload(&b, b"good firmware").await;
+    b.finalize_flash().await.unwrap();
+    assert_eq!(installed(&p), Some((1, sha(b"good firmware"))));
+    assert_eq!(nv_state(&nv).unwrap().0, 1);
+}
+
+/// A staged update marked activating whose sealed gen is below NV's (NV
+/// moved on past it): stale. The restart neither installs nor discards it,
+/// an execute of it is refused (it would install at a gen NV does not
+/// hold), and a new manifest replaces it.
+#[test]
+fn a_stale_staged_update_is_never_installed_and_a_new_manifest_replaces_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nv = make_nv();
+    let activator = Arc::new(SwitchActivator::default());
+    let p = provider(&nv, tmp.path(), activator.clone(), true);
+    install(&p, &nv, b"old firmware", 1);
+    stage(&p, &nv, b"new firmware");
     p.activate(Bank::A).unwrap();
-    record_install(&nv, b"new firmware", 1);
+    record_install(&nv, b"x", 2);
+    record_install(&nv, b"y", 2);
+    drop(p);
+
+    let set = set_dir(tmp.path());
+    let p = provider(&nv, tmp.path(), activator.clone(), true);
+    assert_eq!(installed(&p), Some((1, sha(b"old firmware"))));
+    assert_eq!(manifest_gen(&set.join("pending")), Some(2));
+    let runs = activator.runs().len();
+    let err = p.activate(Bank::A).expect_err("stale");
+    assert!(err.to_string().contains("stale"), "{err}");
+    assert_eq!(activator.runs().len(), runs, "the activator never ran");
+
+    let gen = stage(&p, &nv, b"newer firmware");
+    assert_eq!(gen, 4);
+    p.activate(Bank::A).unwrap();
+    record_install(&nv, b"newer firmware", 2);
     p.promote(Bank::A).unwrap();
-    assert_eq!(installed(&p), Some((1, sha(b"new firmware"))));
+    assert_eq!(installed(&p), Some((4, sha(b"newer firmware"))));
 }
 
 /// An old-layout record beside an intact live bank whose gen NV cannot

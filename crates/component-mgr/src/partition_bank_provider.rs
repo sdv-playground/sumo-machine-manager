@@ -232,6 +232,10 @@ impl<D: BlockDevice + Send + 'static> BankProvider for PartitionBankProvider<D> 
     fn promote(&self, _bank: Bank) -> Result<(), BankError> {
         Ok(())
     }
+    /// Nothing is ever owed, as for `promote`.
+    fn settle_recorded(&self, _bank: Bank) -> Result<bool, BankError> {
+        Ok(false)
+    }
     fn commit(&self) -> Result<(), BankError> {
         self.inner.commit()
     }

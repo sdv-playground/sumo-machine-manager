@@ -18,9 +18,11 @@ what a consumer has to touch when it moves its pin.
   cut activation leaves the installed record, NV gen, security floor and fw meta as they were;
   the activation state reads `Failed` and a new execute runs it again without an upload. The
   provider's construction finishes a promotion cut after its NV record, and so does a new
-  manifest or an abort before it replaces or forgets the staged update; a staged update whose
-  activation NV cannot vouch for (no readable fw meta) is neither installed nor discarded — a new
-  manifest is refused until an execute installs it. A staging record left mid-upload by the older
+  manifest or an abort before it replaces or forgets the staged update, and an execute of an
+  update whose promote failed in-process (no second activation or NV record). A first install
+  cut before its NV record reads `Failed` and can be executed again, replaced or aborted; only
+  an unusable NV handle refuses replacing it. A staged update sealed at a gen other than NV's
+  next is stale: never installed, its execute refused, a new manifest replaces it. A staging record left mid-upload by the older
   layout (payloads written into the live bank) is discarded at start; the live record is removed
   only if a file it lists is missing or changed, or NV's gen is known and below it. A factory
   reset also removes a promotion's leftover `bank_a.old/`. The factory refuses a single-bank
@@ -28,10 +30,12 @@ what a consumer has to touch when it moves its pin.
   (`#[serde(default)]`, record version unchanged).
   `machine_contract::contract::exercise_single_bank_activation` (feature `test-seams`) is the
   provider contract. A/B components are unchanged.
-  **BREAKING (implementors of `BankProvider`):** `BankProvider::promote` is new and required —
-  no default, so a provider that wraps another and does not forward it fails to compile instead
-  of leaving a single-bank update activated, recorded in NV and never installed. A provider whose
-  `activate` already installs what it activates implements it as `Ok(())`; a wrapper forwards it.
+  **BREAKING (implementors of `BankProvider`):** `BankProvider::promote` and
+  `BankProvider::settle_recorded` are new and required — no default, so a provider that wraps
+  another and does not forward them fails to compile instead of leaving a single-bank update
+  activated, recorded in NV and never installed (or recorded twice). A provider whose `activate`
+  already installs what it activates implements them as `Ok(())` / `Ok(false)`; a wrapper
+  forwards them.
   **Host-facing:** a `BankActivator` of a single-bank component is handed `<set>/pending/`, not
   `<set>/bank_a/`, and must be safe to run again after a failed or interrupted run. A
   `StagingRecord` built by struct literal adds `activating: false`.

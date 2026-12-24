@@ -81,6 +81,9 @@ impl BankProvider for UnknownPartProvider {
     fn promote(&self, _bank: Bank) -> Result<(), BankError> {
         Ok(())
     }
+    fn settle_recorded(&self, _bank: Bank) -> Result<bool, BankError> {
+        Ok(false)
+    }
     fn commit(&self) -> Result<(), BankError> {
         Ok(())
     }

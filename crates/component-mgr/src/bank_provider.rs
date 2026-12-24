@@ -1105,6 +1105,19 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             bank,
             self.sealed_images_in(bank, Some(pending.to_path_buf())),
         )?;
+        // Sealed for the install NV records next (its gen + 1, 1 on a first
+        // install); any other gen is stale — it would be installed at a gen
+        // NV does not hold. Refused: a new manifest stages it again.
+        if let Ok(staged) = hsm::ivd::read_manifest_unverified(pending) {
+            let next = self.nv_gen()?.unwrap_or(0) + 1;
+            if staged.manifest.gen != next {
+                return Err(BankError::Failed(format!(
+                    "{}: the staged update is sealed at gen {} and NV's next is {next} — stale; \
+                     send the update again",
+                    self.dir_name, staged.manifest.gen
+                )));
+            }
+        }
         sync_dir_files(pending)?;
         let mut record = self.read_staging_record(bank).unwrap_or_else(|| {
             // Staged without a record (the legacy envelope path): what the
@@ -1207,7 +1220,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     ///   untrue — removed, the bank reads `NotInstalled`;
     /// - all intact and its gen above NV's: never activated — removed;
     /// - all intact and its gen not above NV's: kept;
-    /// - all intact and NV's gen unknown (no fw meta, or unreadable): kept,
+    /// - all intact and NV's gen unknown (no fw meta, or NV unusable): kept,
     ///   warned — NV cannot vouch for it, and a fielded unit's good record
     ///   is not removed for that.
     fn settle_pending(&self) {
@@ -1235,11 +1248,13 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     ///   removed; `pending/` is then judged as below;
     /// - `pending/` whose staging record is marked activating: its sealed
     ///   manifest's gen equal to NV's gen of bank A means NV recorded the
-    ///   activation — the promotion is finished; NV's gen unknown (no fw meta
-    ///   or unreadable) is refused, nothing promoted or removed; any other
-    ///   gen (normally NV gen + 1), or no sealed manifest, means the
-    ///   activation was cut before its NV record — the update stays staged,
-    ///   reported as an activation that did not complete;
+    ///   activation — the promotion is finished; a gen below NV's is a stale
+    ///   update, never installed; any other gen (normally NV gen + 1), no NV
+    ///   record for the bank (a first install), or no sealed manifest means
+    ///   the activation was cut before its NV record. Either way the update
+    ///   stays staged, reported as an activation that did not complete, and
+    ///   a new manifest may replace it. An unusable NV handle is an error:
+    ///   nothing is promoted or removed;
     /// - a record marked activating without `pending/`: the promotion
     ///   finished and only the record's removal was cut — it goes.
     ///
@@ -1276,7 +1291,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let staged_gen = hsm::ivd::read_manifest_unverified(&pending)
             .ok()
             .map(|m| m.manifest.gen);
-        match (staged_gen, self.nv_gen()) {
+        match (staged_gen, self.nv_gen()?) {
             (Some(gen), Some(nv_gen)) if gen == nv_gen => {
                 self.promote_pending(set)?;
                 tracing::warn!(
@@ -1287,12 +1302,16 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 self.store_staging_record(Bank::A, None)?;
                 Ok(true)
             }
-            (Some(gen), None) => Err(BankError::Failed(format!(
-                "{}: the staged update (gen {gen}) was being activated and NV holds no readable \
-                 gen for the bank — whether NV recorded it is unknown, so it is neither installed \
-                 nor discarded; execute it again",
-                self.dir_name
-            ))),
+            (Some(gen), Some(nv_gen)) if gen < nv_gen => {
+                tracing::warn!(
+                    component = %self.component_id,
+                    staged_gen = gen,
+                    nv_gen,
+                    "single-bank staged update is stale (sealed below NV's gen) — never \
+                     installed; a new manifest replaces it"
+                );
+                Ok(promoted)
+            }
             (staged_gen, nv_gen) => {
                 tracing::warn!(
                     component = %self.component_id,
@@ -1333,9 +1352,9 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let gen = installed.manifest.gen;
         let why = match self.nv_gen() {
             _ if !intact => "a file it lists is missing or changed",
-            Some(nv_gen) if gen > nv_gen => "it was sealed and never activated",
-            Some(_) => return,
-            None => {
+            Ok(Some(nv_gen)) if gen > nv_gen => "it was sealed and never activated",
+            Ok(Some(_)) => return,
+            Ok(None) | Err(_) => {
                 tracing::warn!(
                     component = %self.component_id,
                     gen,
@@ -1363,15 +1382,15 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// Bank A's gen in NV: what a single-bank update's seal ratchets from,
-    /// and what its NV record raises. `None` when unknown — NV holds no fw
-    /// meta for the bank, or it cannot be read — never `0`: an unknown gen
-    /// neither promotes a staged update nor removes a record.
-    fn nv_gen(&self) -> Option<u64> {
-        self.nv
+    /// and what its NV record raises. `Ok(None)`: NV records no install for
+    /// the bank — never written, or a record that does not read back (the
+    /// store cannot tell the two apart). `Err`: the NV handle is unusable.
+    fn nv_gen(&self) -> Result<Option<u64>, BankError> {
+        let nv = self
+            .nv
             .lock()
-            .ok()?
-            .read_fw_meta(self.bank_set, Bank::A)
-            .map(|m| m.gen)
+            .map_err(|_| BankError::Failed("nv lock poisoned".into()))?;
+        Ok(nv.read_fw_meta(self.bank_set, Bank::A).map(|m| m.gen))
     }
 
     /// Remove bank A's staging record, logging a failure.
@@ -1868,6 +1887,19 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         if let Err(e) = self.store_staging_record(bank, None) {
             tracing::warn!(bank = ?bank, error = %e, "staging record not removed at arming");
         }
+    }
+
+    /// Single-bank: [`settle_promotion`](Self::settle_promotion); when it
+    /// installed an update the boot selector records it, as `promote` does.
+    fn settle_recorded(&self, bank: Bank) -> Result<bool, BankError> {
+        let Some(set) = self.set_dir().filter(|_| self.single_bank) else {
+            return Ok(false);
+        };
+        if !self.settle_promotion(&set)? {
+            return Ok(false);
+        }
+        self.seal_row(bank)?;
+        Ok(true)
     }
 
     /// Single-bank: the staged update becomes the live bank

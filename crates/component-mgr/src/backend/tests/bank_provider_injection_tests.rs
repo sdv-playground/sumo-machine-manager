@@ -100,6 +100,9 @@ impl BankProvider for SentinelProvider {
     fn promote(&self, _bank: Bank) -> Result<(), BankError> {
         Ok(())
     }
+    fn settle_recorded(&self, _bank: Bank) -> Result<bool, BankError> {
+        Ok(false)
+    }
     fn commit(&self) -> Result<(), BankError> {
         self.commits.fetch_add(1, Ordering::SeqCst);
         Ok(())

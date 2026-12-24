@@ -419,6 +419,15 @@ pub trait BankProvider: Send + Sync {
     /// activated and recorded but never installed.
     fn promote(&self, bank: Bank) -> Result<(), BankError>;
 
+    /// Single-bank, before an activation: finish one NV already recorded
+    /// but [`Self::promote`] did not complete (it failed in this process).
+    /// `Ok(true)` when it installed that update now — the engine then
+    /// activates nothing and writes no NV record again; `Ok(false)` when
+    /// nothing was owed. Required for the same reason as `promote`: a
+    /// provider with nothing to settle answers `Ok(false)`, one that wraps
+    /// another forwards it.
+    fn settle_recorded(&self, bank: Bank) -> Result<bool, BankError>;
+
     /// The node arming sealed the boot vector after this provider's
     /// `activate` of `bank` only staged its row there: settle what the seal
     /// makes final (a provider removes the staging record it kept for the

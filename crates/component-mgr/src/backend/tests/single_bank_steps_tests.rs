@@ -456,3 +456,27 @@ async fn a_kept_part_survives_the_promotion_a_new_manifest_finishes() {
         b"new firmware"
     );
 }
+
+/// `promote` fails once in-process, after NV recorded the activation; the
+/// same update is executed again in the same process. The execute finishes
+/// the owed promotion and stops there: the activator does not run again and
+/// NV is written once, not twice.
+#[tokio::test]
+async fn an_execute_after_a_failed_promote_installs_without_a_second_nv_record() {
+    let rig = Rig::new();
+    rig.install(b"old firmware", 1).await;
+
+    let p = rig.provider(Some(cut_at(Step::Promoting, 1)));
+    let b = rig.backend(2, p.clone());
+    upload(&b, b"new firmware").await;
+    b.finalize_flash().await.expect_err("promote fails");
+    let recorded = rig.nv_state();
+    assert_eq!(recorded.unwrap().0, 2);
+    let runs = rig.activator.runs.load(Ordering::SeqCst);
+
+    b.finalize_flash().await.expect("execute again");
+    assert_eq!(installed(&p), Some((2, sha(b"new firmware"))));
+    assert_eq!(rig.nv_state(), recorded, "NV written once");
+    assert_eq!(rig.activator.runs.load(Ordering::SeqCst), runs);
+    assert_eq!(p.staging_record(Bank::A).unwrap(), None);
+}
