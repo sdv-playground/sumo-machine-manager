@@ -155,8 +155,7 @@ fn derive_capabilities<D: BlockDevice + Send + 'static>(b: &ComponentBackend<D>)
             reset_kind: b.reset_kind(),
         }),
         lifecycle: Some(LifecycleCaps {
-            // A read-only component refuses `restart` (`restart_supported`).
-            restartable: cfg.updates,
+            restartable: true,
             // Any health source makes runtime state observable — vm-service for
             // guests, an injected HealthProbe for activator-backed components
             // (RT/M7). Keying this on vm-service alone under-reported rt, whose
@@ -168,7 +167,7 @@ fn derive_capabilities<D: BlockDevice + Send + 'static>(b: &ComponentBackend<D>)
             supports_key_install: true,
         }),
         dtcs: true,
-        clear_dtcs: cfg.updates,
+        clear_dtcs: true,
     }
 }
 
@@ -266,7 +265,6 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
     }
 
     async fn write_did(&self, key: u16, kind: DidKind, value: &[u8]) -> MachineResult<()> {
-        self.inner.ensure_updatable().map_err(map_backend_error)?;
         if kind == DidKind::Factory {
             return Err(MachineError::PolicyRejected(
                 "factory DIDs are read-only after provisioning".into(),

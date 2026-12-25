@@ -98,6 +98,10 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     /// manifest's per-file list. Set via
     /// [`with_manifest_row`](Self::with_manifest_row); default off.
     manifest_row: bool,
+    /// Built by [`read_only`](Self::read_only): another process owns the
+    /// bank, so a read reports what is on disk and finishes nothing (no
+    /// [`hsm::ivd::finish_interrupted_commit`]).
+    read_only: bool,
     /// Test seam: fails a single-bank activation at a step boundary.
     #[cfg(test)]
     step_hook: Option<StepHook>,
@@ -163,8 +167,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// A provider for a component this process only reads (`updates: false`):
     /// as [`new`](Self::new), with no activator and without the start-up
     /// recovery, so building it changes nothing — another process owns the
-    /// bank and may be mid-update. Only its read paths are meant to be driven;
-    /// the backend refuses every request that would reach a write path.
+    /// bank and may be mid-update. Its reads are pure: an in-place commit the
+    /// owner cut between its two renames is reported as the committed record
+    /// the files on disk already form (the live manifest with the staged
+    /// signature, as [`hsm::ivd::read_manifest_unverified`] pairs them), not
+    /// finished. Only its read paths are meant to be driven; the backend
+    /// refuses every request that would reach a write path.
     pub fn read_only(
         nv: Arc<Mutex<NvStore<D>>>,
         bank_set: BankSet,
@@ -174,16 +182,19 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         hsm: Option<Arc<Mutex<dyn hsm::HsmProvider>>>,
         selector: Option<machine_mgr::SharedSystemBankState>,
     ) -> Self {
-        Self::unsettled(
-            nv,
-            bank_set,
-            single_bank,
-            images_dir,
-            dir_name,
-            hsm,
-            None,
-            selector,
-        )
+        Self {
+            read_only: true,
+            ..Self::unsettled(
+                nv,
+                bank_set,
+                single_bank,
+                images_dir,
+                dir_name,
+                hsm,
+                None,
+                selector,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -220,6 +231,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             selector,
             node_boot_id: None,
             manifest_row: false,
+            read_only: false,
             #[cfg(test)]
             step_hook: None,
         }
@@ -306,7 +318,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         // A rename staged in place is a trial of its own, owing no reset.
         let staged_in_place = self
             .target_bank_dir(active.bank)
-            .is_some_and(|dir| matches!(staged_in_dir(&dir), Ok(Some(_))));
+            .is_some_and(|dir| matches!(self.staged_in_dir(&dir), Ok(Some(_))));
         let in_trial = in_trial || staged_in_place;
         // Sealed in the boot the node still runs: the install's reset is owed.
         // Or a verdict rollback discarded a trial the node still runs.
@@ -597,7 +609,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// carries no size). The disable record is not an image. Empty images and
     /// no boot id when the bank has no readable manifest (in-memory test
     /// backends, a never-flashed bank). A manifest staged in place is the one
-    /// read (see [`served_manifest`]).
+    /// read (see [`served_manifest`](Self::served_manifest)).
     fn read_bank(&self, bank: Bank) -> BankContents {
         self.read_bank_in(bank, self.target_bank_dir(bank))
     }
@@ -606,7 +618,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     fn read_bank_in(&self, bank: Bank, dir: Option<PathBuf>) -> BankContents {
         let manifest = dir
             .ok_or_else(|| "no bank dir".to_string())
-            .and_then(|dir| served_manifest(&dir).map_err(|e| e.to_string()));
+            .and_then(|dir| self.served_manifest(&dir).map_err(|e| e.to_string()));
         match manifest {
             Ok(vm) => BankContents {
                 bank,
@@ -1568,6 +1580,43 @@ pub(crate) fn firmware_to_ivd_identity(id: &FirmwareIdentity) -> hsm::ivd::IvdId
     }
 }
 
+impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
+    /// The pair staged in place in `bank_dir`, report-only; a commit cut
+    /// between its two renames is finished first (see
+    /// `hsm::ivd::IVD_STAGED_MANIFEST_FILE`) — unless this provider is
+    /// [`read_only`](Self::read_only), which leaves it: that state reads as
+    /// nothing staged either way.
+    fn staged_in_dir(
+        &self,
+        bank_dir: &Path,
+    ) -> Result<Option<hsm::ivd::VerifiedManifest>, hsm::ivd::IvdError> {
+        if !self.read_only {
+            hsm::ivd::finish_interrupted_commit(bank_dir)?;
+        }
+        hsm::ivd::read_staged_manifest_unverified(bank_dir)
+    }
+
+    /// What `bank_dir` serves as its installed manifest, report-only: the
+    /// manifest staged in place while there is one (the update on trial), else
+    /// the live one. A staged pair that cannot be read is warned about and the
+    /// live one served.
+    fn served_manifest(
+        &self,
+        bank_dir: &Path,
+    ) -> Result<hsm::ivd::VerifiedManifest, hsm::ivd::IvdError> {
+        match self.staged_in_dir(bank_dir) {
+            Ok(Some(staged)) => return Ok(staged),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                bank_dir = %bank_dir.display(),
+                error = %e,
+                "manifest staged in place unreadable — serving the live one",
+            ),
+        }
+        hsm::ivd::read_manifest_unverified(bank_dir)
+    }
+}
+
 impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     fn active_bank(&self) -> Bank {
         // PRIMARY: the node's shared boot selector, when injected. FALLBACK:
@@ -1841,7 +1890,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // IVD public key changed after a guest re-enroll) — the manifest
         // bytes on disk are still intact. While an update is staged in place
         // its manifest is the one served — what the bank runs under on trial.
-        match served_manifest(&bank_dir) {
+        match self.served_manifest(&bank_dir) {
             Ok(vm) => Ok(installed_firmware(bank, &vm)),
             // Manifest / signature file absent → never flashed (or unsigned).
             Err(hsm::ivd::IvdError::Io(e, _)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2322,7 +2371,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         }
         let bank = self.active_bank();
         let dir = self.in_place_dir()?;
-        staged_in_dir(&dir)
+        self.staged_in_dir(&dir)
             .map(|staged| staged.map(|vm| installed_firmware(bank, &vm)))
             .map_err(|e| BankError::Failed(format!("staged in place: {e}")))
     }
@@ -2421,32 +2470,6 @@ fn bank_dir_is_payload_empty(bank_dir: &Path) -> bool {
         return false;
     }
     true
-}
-
-/// The pair staged in place in `bank_dir`, report-only; a commit cut between
-/// its two renames is finished first (see `hsm::ivd::IVD_STAGED_MANIFEST_FILE`).
-fn staged_in_dir(
-    bank_dir: &Path,
-) -> Result<Option<hsm::ivd::VerifiedManifest>, hsm::ivd::IvdError> {
-    hsm::ivd::finish_interrupted_commit(bank_dir)?;
-    hsm::ivd::read_staged_manifest_unverified(bank_dir)
-}
-
-/// What `bank_dir` serves as its installed manifest, report-only: the
-/// manifest staged in place while there is one (the update on trial), else
-/// the live one. A staged pair that cannot be read is warned about and the
-/// live one served.
-fn served_manifest(bank_dir: &Path) -> Result<hsm::ivd::VerifiedManifest, hsm::ivd::IvdError> {
-    match staged_in_dir(bank_dir) {
-        Ok(Some(staged)) => return Ok(staged),
-        Ok(None) => {}
-        Err(e) => tracing::warn!(
-            bank_dir = %bank_dir.display(),
-            error = %e,
-            "manifest staged in place unreadable — serving the live one",
-        ),
-    }
-    hsm::ivd::read_manifest_unverified(bank_dir)
 }
 
 /// The boot-vector row images naming `bank_dir`'s live manifest: one entry,

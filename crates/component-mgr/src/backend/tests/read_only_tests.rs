@@ -1,7 +1,10 @@
 // ===========================================================================
 // A read-only component (`ComponentConfig::updates == false`): its bank is
-// read as any other, and no request changes it — every entry point refuses
+// read as any other — a pure read, finishing nothing the owner left — and no
+// software-update request changes it: every update entry point refuses
 // `NotSupported` with the storage dir, NV and boot vector byte-identical.
+// Its diagnostics (data write, fault clear, restart) are those of any
+// component.
 // ===========================================================================
 use super::super::*;
 use super::in_place_tests::{manifest_for, push_manifest, Canned, Node, SECVER, VM1_PARTS};
@@ -68,9 +71,9 @@ fn refused_by_component(what: &str, res: Result<(), MachineError>) {
     );
 }
 
-/// Every request that could change `b` — the SOVD update lifecycle, the data
-/// write and fault clear, the backend's own upload and session entry points
-/// and the `Component` view's install pipeline — is refused `NotSupported`.
+/// Every software-update request — the SOVD update lifecycle, the backend's
+/// own upload and session entry points and the `Component` view's install
+/// pipeline — is refused `NotSupported`.
 /// `manifest` is one the component would otherwise accept.
 async fn every_entry_point_is_refused<D: BlockDevice + Send + Sync + 'static>(
     b: &Arc<ComponentBackend<D>>,
@@ -116,22 +119,6 @@ async fn every_entry_point_is_refused<D: BlockDevice + Send + Sync + 'static>(
         "delete_package",
         DiagnosticBackend::delete_package(d, "1").await,
     );
-    refused(
-        "ecu_reset",
-        DiagnosticBackend::ecu_reset(d, 1).await.map(drop),
-    );
-    refused(
-        "ecu_reset_outcome",
-        DiagnosticBackend::ecu_reset_outcome(d, 1).await.map(drop),
-    );
-    refused(
-        "write_data",
-        DiagnosticBackend::write_data(d, "runtime_0100", b"x").await,
-    );
-    refused(
-        "clear_faults",
-        DiagnosticBackend::clear_faults(d, None).await.map(drop),
-    );
 
     refused("ensure_flash_can_start", d.ensure_flash_can_start());
     refused("receive_manifest", d.receive_manifest(manifest).map(drop));
@@ -161,28 +148,22 @@ async fn every_entry_point_is_refused<D: BlockDevice + Send + Sync + 'static>(
     refused_by_component("commit_install", c.commit_install(&id).await);
     refused_by_component("rollback_install", c.rollback_install(&id).await);
     refused_by_component("abort_install", c.abort_install(&id).await);
-    refused_by_component(
-        "write_did",
-        c.write_did(0x0100, DidKind::Runtime, b"x").await,
-    );
-    refused_by_component("clear_dtcs", c.clear_dtcs(None).await.map(drop));
-    refused_by_component("restart", c.restart().await);
 }
 
-/// What `b` states about itself: no update, data write, fault clear or
-/// restart; `x-ota-update-mode` says it is not updatable; idle; no update held.
+/// What `b` states about itself: no software update, its diagnostics as any
+/// component's; `x-ota-update-mode` says it is not updatable; idle; no update
+/// held.
 async fn states_read_only<D: BlockDevice + Send + Sync + 'static>(b: &Arc<ComponentBackend<D>>) {
     let d: &ComponentBackend<D> = b;
     let caps = DiagnosticBackend::capabilities(d);
-    assert!(caps.read_data && caps.faults);
-    assert!(!caps.software_update && !caps.write_data && !caps.clear_faults);
-    assert!(!DiagnosticBackend::supports_restart(d));
+    assert!(!caps.software_update);
+    assert!(caps.read_data && caps.write_data && caps.faults && caps.clear_faults);
 
     let c = ComponentAdapter::new(b.clone());
     let caps = c.capabilities();
     assert!(caps.flash.is_none(), "no flash capability");
-    assert!(!caps.lifecycle.as_ref().unwrap().restartable);
-    assert!(caps.did_store && caps.dtcs && !caps.clear_dtcs);
+    assert!(caps.lifecycle.as_ref().unwrap().restartable);
+    assert!(caps.did_store && caps.dtcs && caps.clear_dtcs);
 
     let mode = DiagnosticBackend::read_data(d, &[UPDATE_MODE_PARAM_ID.to_string()])
         .await
@@ -444,4 +425,210 @@ async fn building_a_read_only_component_leaves_the_owners_staged_update_alone() 
     // The owner's next start settles it.
     drop(rig.provider(None));
     assert!(!rig.set().join("pending").exists());
+}
+
+/// The update state of `set` in NV: its boot state, both banks' fw_meta (gen,
+/// security floor) and the update session.
+fn update_state<D: BlockDevice>(nv: &Mutex<NvStore<D>>, set: BankSet) -> String {
+    let nv = nv.lock().unwrap();
+    format!(
+        "{:?}",
+        (
+            nv.read_boot_state(),
+            nv.read_fw_meta(set, Bank::A),
+            nv.read_fw_meta(set, Bank::B),
+            nv.read_update_session(),
+        )
+    )
+}
+
+/// Drive `b`'s diagnostics — a data write and a fault clear through the SOVD
+/// backend and the `Component` view, the restart — and render what each
+/// returned, with what it states about them.
+async fn diagnostics(b: &Arc<ComponentBackend<MemBlockDevice>>) -> String {
+    let d: &ComponentBackend<MemBlockDevice> = b;
+    let c = ComponentAdapter::new(b.clone());
+    let caps = DiagnosticBackend::capabilities(d);
+    let stated = (
+        caps.write_data,
+        caps.clear_faults,
+        DiagnosticBackend::supports_restart(d),
+        c.capabilities().clear_dtcs,
+        c.capabilities().lifecycle.as_ref().map(|l| l.restartable),
+    );
+    let wrote = DiagnosticBackend::write_data(d, "runtime_0100", b"x").await;
+    let read = c.read_did(0x0100, DidKind::Runtime).await;
+    let cleared = DiagnosticBackend::clear_faults(d, None)
+        .await
+        .map(|r| r.cleared_count);
+    let wrote_did = c.write_did(0x0101, DidKind::Runtime, b"y").await;
+    let did = c.read_did(0x0101, DidKind::Runtime).await;
+    let cleared_dtcs = c.clear_dtcs(None).await.map(|r| r.cleared_count);
+    let restarted = c.restart().await;
+    format!("{stated:?} {wrote:?} {read:?} {cleared:?} {wrote_did:?} {did:?} {cleared_dtcs:?} {restarted:?}")
+}
+
+/// `updates: false` governs software update only: a read-only vm1 takes a
+/// data write, a fault clear and a restart exactly as an updatable one does,
+/// and none of them touches the slot's update state in NV.
+#[tokio::test]
+async fn a_read_only_component_takes_data_writes_and_fault_clears_as_an_updatable_one() {
+    let updatable = {
+        let node = Node::new("read-only-diag-updatable");
+        diagnostics(&node.backend(slots::VM1, "vm1", SECVER, "1.0")).await
+    };
+
+    let node = Node::new("read-only-diag");
+    let (before, selector_before) = (update_state(&node.nv, slots::VM1), node.selector_state());
+    let got = diagnostics(&read_only_vm1(&node)).await;
+
+    assert_eq!(got, updatable);
+    assert!(!got.contains("Err"), "{got}");
+    assert_eq!(update_state(&node.nv, slots::VM1), before);
+    assert_eq!(node.selector_state(), selector_before);
+}
+
+/// The owner's in-place commit cut between its two renames (the staged
+/// manifest renamed over the live one, the staged signature not yet): the
+/// read-only component serves the committed record those files form — what
+/// the owner serves once it finishes the commit — and its reads rename
+/// nothing.
+#[tokio::test]
+async fn a_read_only_read_of_an_in_place_commit_cut_between_its_renames_finishes_nothing() {
+    let node = Node::new("read-only-cut-commit");
+    let owner = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    push_manifest(&owner, "u-rename", manifest_for("vm1", VM1_PARTS)).await;
+    DiagnosticBackend::finalize_flash(&*owner).await.unwrap();
+    drop(owner);
+    let bank = node.images().join("vm1/bank_a");
+    std::fs::rename(
+        bank.join(hsm::ivd::IVD_STAGED_MANIFEST_FILE),
+        bank.join(hsm::ivd::IVD_MANIFEST_FILE),
+    )
+    .unwrap();
+    assert!(bank.join(hsm::ivd::IVD_STAGED_SIGNATURE_FILE).exists());
+
+    let before = tree(&node.images());
+    let ro = read_only_vm1(&node);
+    let served = installed_manifest(&*ro).await;
+    let banks = ComponentAdapter::new(ro.clone()).banks().unwrap();
+    assert!(banks.active.sealed);
+    assert_eq!(
+        ro.serving_release_version().unwrap().as_deref(),
+        Some("2.0")
+    );
+    assert_eq!(tree(&node.images()), before, "a read renames nothing");
+
+    // The owner's read finishes the commit and serves the same record.
+    let owner = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    assert_eq!(installed_manifest(&*owner).await, served);
+    assert!(!bank.join(hsm::ivd::IVD_STAGED_SIGNATURE_FILE).exists());
+}
+
+/// The owner's single-bank promotion cut after it retired the live bank
+/// (`bank_a.old` present, no `bank_a`): the read-only component reads
+/// `NotInstalled` and touches nothing; the owner's next start settles it.
+#[tokio::test]
+async fn a_read_only_read_while_the_owner_is_mid_promotion_is_not_installed_and_touches_nothing() {
+    let rig = Rig::new();
+    rig.install(b"firmware v1", 1).await;
+    let owner = rig.backend(2, rig.provider(Some(cut_at(Step::Retired, 1))));
+    upload(&owner, b"firmware v2").await;
+    DiagnosticBackend::finalize_flash(&owner)
+        .await
+        .expect_err("cut");
+    drop(owner);
+    assert!(rig.set().join("bank_a.old").is_dir());
+    assert!(!rig.set().join("bank_a").exists());
+
+    let (dir_before, nv_before) = (tree(&rig.set()), nv_raw(&rig.nv));
+    let p = IvdBankProvider::read_only(
+        rig.nv.clone(),
+        SET,
+        true,
+        Some(rig.tmp.path().join("images")),
+        "rt".into(),
+        None,
+        None,
+    );
+    assert!(matches!(
+        p.read_installed(Bank::A),
+        Err(machine_mgr::bank_provider::BankError::NotInstalled)
+    ));
+    let _ = p.banks();
+    let ro = read_only_rt(&rig);
+    let _ = DiagnosticBackend::read_data(&*ro, &[INSTALLED_MANIFEST_PARAM_ID.to_string()]).await;
+    states_read_only(&ro).await;
+    assert_eq!(tree(&rig.set()), dir_before);
+    assert_eq!(nv_raw(&rig.nv), nv_before);
+
+    drop(rig.provider(None));
+    assert!(rig.set().join("bank_a").is_dir());
+    assert!(!rig.set().join("bank_a.old").exists());
+}
+
+/// No storage dir at all: the read-only component reads `NotInstalled` and
+/// creates nothing.
+#[tokio::test]
+async fn a_read_only_component_without_its_storage_dir_is_not_installed_and_creates_nothing() {
+    let rig = Rig::new();
+    let images = rig.tmp.path().join("images");
+    assert!(!images.exists());
+    let before = tree(rig.tmp.path());
+
+    let p = IvdBankProvider::read_only(
+        rig.nv.clone(),
+        SET,
+        true,
+        Some(images.clone()),
+        "rt".into(),
+        None,
+        None,
+    );
+    assert!(matches!(
+        p.read_installed(Bank::A),
+        Err(machine_mgr::bank_provider::BankError::NotInstalled)
+    ));
+    let _ = p.banks();
+    let ro = read_only_rt(&rig);
+    let _ = DiagnosticBackend::read_data(&*ro, &[INSTALLED_MANIFEST_PARAM_ID.to_string()]).await;
+    states_read_only(&ro).await;
+
+    assert!(!images.exists());
+    assert_eq!(tree(rig.tmp.path()), before);
+}
+
+/// The shared boot vector shows vm1 on trial (its owner armed it): the
+/// read-only vm1 reports that trial as the node runs it, but it is no member
+/// of this node's update transaction — it owes this profile no reboot and
+/// does not count as on trial for its gate — so an updatable vm2 still
+/// flashes.
+#[tokio::test]
+async fn an_updatable_sibling_flashes_while_the_read_only_components_row_is_on_trial() {
+    let node = Node::new("read-only-sibling");
+    {
+        let mut g = node.selector.write().unwrap();
+        g.stage("vm1", Bank::B, BTreeMap::new());
+        assert_eq!(g.seal(None).unwrap(), machine_mgr::SealOutcome::Written);
+        assert!(g.component_in_trial("vm1"));
+    }
+
+    let ro = ComponentAdapter::new(read_only_vm1(&node));
+    assert!(
+        ro.banks().unwrap().in_trial,
+        "the node's trial, as it stands"
+    );
+    let vm2 = node.backend(slots::VM2, "vm2", SECVER, "5.0");
+    let _vm2 = ComponentAdapter::new(vm2.clone());
+    assert!(node.coord.in_trial_labels().is_empty());
+    assert!(node.coord.pending_reset_labels().is_empty());
+
+    push_manifest(
+        &vm2,
+        "u-vm2",
+        manifest_for("vm2", &[("rootfs.img", b"vm2 rootfs")]),
+    )
+    .await;
+    DiagnosticBackend::finalize_flash(&*vm2).await.unwrap();
+    assert_eq!(node.coord.in_trial_labels(), vec!["vm2".to_string()]);
 }

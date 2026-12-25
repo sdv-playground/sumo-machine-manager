@@ -187,16 +187,20 @@ pub struct ComponentSpec {
     #[serde(default)]
     pub manifest_row: bool,
 
-    /// Whether this node may change the component (default `true`). `false`
-    /// makes it read-only here: listed, its data and installed manifest served
-    /// from its bank as for any component, its capabilities stating no
-    /// software update, data write or fault clear, and every such request
-    /// refused `NotSupported` (SOVD 501 `not-supported`) before anything is
-    /// touched. Its bank is built without the start-up recovery and NV repair
+    /// Whether this node may update the component's software (default `true`).
+    /// `false` makes its bank read-only here: listed, its installed manifest
+    /// served from its bank as for any component, its capabilities stating no
+    /// software update, and every update request refused `NotSupported` (SOVD
+    /// 501 `not-supported`) before anything is touched. Diagnostics — data
+    /// writes, fault clears, restart — are independent of it and behave as for
+    /// any component. Its bank is built without the start-up recovery and NV repair
     /// — another profile owns it and may be mid-update — with no activator,
     /// deactivator, manifest row or raw-partition writer (an entry for it in
     /// `FactoryDeps::bank_activators` / `partition_parts` / `deactivators` is
-    /// never used), and a factory reset leaves its bank dir alone. `bank`,
+    /// never used). A factory reset does not make its dir a component wipe
+    /// target nor list it as provisioned; the node-level wipes (NV file,
+    /// `images_dir`, boot-selector dir, host partitions) still apply, so its
+    /// bank survives only when stored outside them. `bank`,
     /// `hpc` and `hsm` components only; single-bank or A/B.
     #[serde(default = "default_true")]
     pub updates: bool,
@@ -1581,7 +1585,6 @@ mod tests {
         assert!(built.admin_probe.is_none(), "no deactivator");
         let diag = built.diag_backend.unwrap();
         assert!(!diag.capabilities().software_update);
-        assert!(!diag.supports_restart());
         assert!(built.component.capabilities().flash.is_none());
         let refused = {
             let mut fut = diag.start_flash();

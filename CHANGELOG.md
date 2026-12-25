@@ -10,17 +10,24 @@ what a consumer has to touch when it moves its pin.
 
 - component-factory / component-mgr / node-shell: a component spec may say `updates: false`
   (default `true`, no change for existing configs): the component is listed and its data and
-  installed manifest are served from its bank, but this process never changes it. Every update
-  entry point, data write and fault clear answers `NotSupported` (SOVD 501 `not-supported`)
-  before touching anything (`ComponentBackend::ensure_updatable`, the one guard). It advertises
-  no `software_update`, `write_data` or `clear_faults`, `Capabilities.flash: None` (the node
-  commit/rollback skips it), no restart; its `x-ota-update-mode` carries `"updatable": false`,
-  no rollback and reset kind `none` (an updatable component's value is unchanged, without the
-  key). It is built without the start-up
-  NV repair and with `IvdBankProvider::read_only` (no start-up recovery, no activator), no
-  partition writer, manifest row, deactivator or node-coordinator membership, and a factory reset
-  neither wipes its bank dir nor lists it in the provisioned-banks manifest. `bank` / `hpc` /
-  `hsm` only — the factory refuses an `app` with `updates: false` (`validate_updates`).
+  installed manifest are served from its bank, but this process never updates its software.
+  Every software-update entry point answers `NotSupported` (SOVD 501 `not-supported`) before
+  touching anything (`ComponentBackend::ensure_updatable`, the one guard). It advertises no
+  `software_update`, `Capabilities.flash: None` (the node commit/rollback skips it); its
+  `x-ota-update-mode` carries `"updatable": false`, no rollback and reset kind `none` (an
+  updatable component's value is unchanged, without the key). Diagnostics are independent of
+  `updates`: data writes, fault clears and restart behave and are advertised as for any
+  component. Its reads are pure: an in-place commit the owner cut between its renames is served
+  as the committed record on disk, not finished; mid-promotion or with no storage dir it reads
+  `NotInstalled` and creates nothing. It is built without the start-up NV repair and with
+  `IvdBankProvider::read_only` (no start-up recovery, no activator), no partition writer,
+  manifest row, deactivator or node-coordinator membership (so an owner's trial in the shared
+  boot vector, which its `banks()` reports, never gates this profile). A factory reset filters
+  only the per-component targets: its dir is no component wipe target and is not listed in the
+  provisioned-banks manifest; the node-level wipes (NV file, `images_dir` contents, boot-selector
+  dir, host partitions) are unchanged, so its bank survives only when stored outside them.
+  `bank` / `hpc` / `hsm` only — the factory refuses an `app` with `updates: false`
+  (`validate_updates`).
   **Host-facing:** `ComponentSpec` and `ComponentConfig` gain the public field `updates`; a host
   that builds either with a struct literal adds `updates: true` (or uses
   `ComponentConfig::default()`).

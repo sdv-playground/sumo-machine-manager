@@ -430,13 +430,14 @@ pub struct ComponentConfig {
     /// flash `No space left on device` exposed. Mutually complementary with
     /// `diag_agent_url` (a component is one or the other); default off.
     pub host_diagnostics: bool,
-    /// Whether this process may change the component (default `true`). `false`
-    /// ⇒ read-only: its data and installed manifest are served from the bank as
-    /// for any component, but every update, data-write and fault-clear request
-    /// is refused `NotSupported` before anything is touched
+    /// Whether this process may update the component's software (default
+    /// `true`). `false` ⇒ its bank is read-only here: the installed manifest is
+    /// served as for any component, but every software-update request is
+    /// refused `NotSupported` before anything is touched
     /// ([`ComponentBackend::ensure_updatable`]), and its bank provider is built
     /// without the start-up recovery — another process (e.g. the provisioning
-    /// profile) owns the bank and may be mid-update.
+    /// profile) owns the bank and may be mid-update. Diagnostics — data
+    /// writes, fault clears, restart — are independent of it.
     pub updates: bool,
 }
 

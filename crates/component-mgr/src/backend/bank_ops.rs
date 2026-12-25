@@ -135,13 +135,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// (rt) and vm-service guests restart. This is also the predicate behind
     /// the `DiagnosticBackend::supports_restart` override (SOVDd v0.1.5), so the
     /// host does not advertise a restart it refuses (ISO 17978-3 Table 280, C2).
-    /// Never for a read-only component (`updates: false`): it has no update to
-    /// activate.
+    /// Restart is a general component operation, independent of `updates`, so
+    /// it asks the bank provider (not [`Self::reset_kind`], which reports
+    /// `None` for a read-only component).
     pub(crate) fn restart_supported(&self) -> bool {
-        self.config.updates
-            && (self.config.single_bank
-                || self.vm_service_addr.is_some()
-                || self.reset_kind() != machine_mgr::ResetKind::RequiresEcuReset)
+        self.config.single_bank
+            || self.vm_service_addr.is_some()
+            || self.bank_provider.reset_kind() != machine_mgr::ResetKind::RequiresEcuReset
     }
 
     /// Render this component's update-mode as the `x-ota-update-mode` JSON

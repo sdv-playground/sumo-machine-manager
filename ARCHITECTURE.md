@@ -746,30 +746,76 @@ provider-generic contract is `machine_contract::contract::exercise_single_bank_a
 **Read-only components.** A component spec with `updates: false` (default `true`) is listed and
 read as any other — its data, identity DIDs and `x-ota-installed-manifest` come from its bank
 through the same report-only read (`read_installed`: decode, no HSM verify, no boot-id check) —
-but nothing in this process changes it. Its use: one profile owns a record on shared persistent
-storage and another profile of the same manager only reports it (e.g. a provisioning image
-writes an `emmc-layout` record that the installed system serves).
-`ComponentBackend::ensure_updatable` is the one guard, called first by every entry point that could write its staging record, bank dir,
-NV or boot record: the upload paths (`receive_package*`, `receive_manifest`,
-`receive_payload_stream`, `start_flash_multi`), `ensure_flash_can_start`, `start_flash`,
-`finalize_flash`, `validate` / `invalidate` / `activate`, `preflight_commit`, `commit_flash`,
-`rollback_flash`, `abort_flash` / `abort_session`, `note_update_id`, `delete_package`, `ecu_reset`
-and the NV writes `write_data` / `clear_faults` / the adapter's `write_did`. Each refuses
-`BackendError::NotSupported` (SOVD 501 `not-supported`) before touching anything; a disable
-manifest arrives through those uploads, so it is refused too. Advertised: `software_update`,
-`write_data`, `clear_faults` false; the `Component` view has `flash: None` (the node verdict skips
-it, as any component without flash), `restartable: false`, `clear_dtcs: false`;
-`supports_restart` false; `x-ota-update-mode` carries `"updatable": false` with no rollback, reset
-kind `none` and no rename in place (`update_mode` / `dual_bank` still describe the bank; an
-updatable component's value is unchanged, without the key, as clients and the conformance suite
-compare it whole); the activation state is always `Complete`; it holds no
-update. The factory builds it read-only: no start-up NV repair (`settle_ended_trial`), an
+but this process never updates its software. Its use: one profile owns a record on shared
+persistent storage and another profile of the same manager only reports it (e.g. a provisioning
+image writes an `emmc-layout` record that the installed system serves).
+
+`updates` governs software update only. Diagnostics are independent of it: data writes
+(`write_data`, the adapter's `write_did`), fault clears (`clear_faults`, `clear_dtcs`) and the
+component restart (`ecu_reset`, `restart`, `supports_restart` — a general restart: vm-service
+restarts or starts the guest, a bank without one switches its running bank; it writes no NV)
+behave and are advertised exactly as for an updatable component. A data write or fault clear
+writes the slot's runtime DID / DTC records in NV; it never touches the update state.
+
+Entry points:
+
+| Entry point | Read-only component |
+|---|---|
+| `receive_package*`, `receive_manifest`, `receive_payload_stream`, `start_flash_multi` (uploads, incl. a disable manifest) | refused |
+| `note_update_id`, `ensure_flash_can_start`, `start_flash`, `finalize_flash` | refused |
+| `validate` / `invalidate` / `activate`, `preflight_commit`, `commit_flash`, `rollback_flash` | refused |
+| `abort_flash` / `abort_session`, `delete_package` | refused |
+| `Component` install pipeline (`start_install` … `abort_install`) | refused |
+| node verdict (commit / rollback) | skipped (`flash: None`) |
+| `write_data`, `write_did`, `clear_faults`, `clear_dtcs` | as any component (independent of `updates`) |
+| `ecu_reset`, `restart` | as any component (independent of `updates`) |
+| `start_operation` (`x-attest-time`) | as any component (not software update; independent of `updates`) |
+| reads (`read_data`, installed manifest, `banks`, faults) | pure reads (below) |
+
+`ComponentBackend::ensure_updatable` is the one guard, called first by every refused entry point;
+each refuses `BackendError::NotSupported` (SOVD 501 `not-supported`) before touching the staging
+record, staging dir, bank dir, NV update state (boot state, fw meta, security floor / gen, update
+session) or the boot record. Advertised: `software_update` false; the `Component` view has
+`flash: None`; `x-ota-update-mode` carries `"updatable": false` with no rollback, reset kind
+`none` and no rename in place (`update_mode` / `dual_bank` still describe the bank; an updatable
+component's value is unchanged, without the key, as clients and the conformance suite compare it
+whole); the activation state is always `Complete`; it holds no update. The reset kind `none` is
+the update's (no update owes a reset); whether the component restarts is the bank's own
+(`restart_supported` asks the bank provider), so a read-only host bank still advertises no
+restart, as an updatable one.
+
+The factory builds it read-only: no start-up NV repair (`settle_ended_trial`), an
 `IvdBankProvider::read_only` (no start-up recovery of `pending/` or an old-layout record — the
 owning process may be mid-update; no activator), no partition writer, manifest row, deactivator
 or node-coordinator membership. It still needs its `slot:`, to read its NV rows (boot state for
-the A/B bank it reports when the boot selector has no row for it, fw meta for versions); nothing
-is written there. A factory reset leaves its bank dir out of the wipe targets and the
-provisioned-banks manifest. `app` components cannot be read-only.
+the A/B bank it reports when the boot selector has no row for it, fw meta for versions); building
+it writes nothing there. `app` components cannot be read-only. `MachineRegistry::seed_selector` is the
+host's call, outside this guard: which components' boot-vector rows it seeds (or completes a
+commit over) is the host's responsibility — a read-only component's row belongs to its owner.
+
+Its reads are pure — no rename, no file created or removed. An in-place commit the owner cut
+between its two renames (the staged manifest renamed over the live one, the staged signature
+not yet) is not finished by the reader: it serves the committed record those files already form
+(the live manifest with the staged signature, as `read_manifest_unverified` pairs them — the
+state the IVD staged-pair table calls committed), which is what the owner serves once it
+finishes the commit. A reader may see `NotInstalled` for an instant, or while the owner is
+mid-promotion: a single-bank promotion cut after it retired the live bank (`bank_a.old` present,
+no `bank_a`) reads `NotInstalled` until the owner's next start settles it; a storage dir that
+does not exist reads `NotInstalled` too, and nothing is created.
+
+Its `banks()` report follows the shared boot vector: a row the owner put on trial shows
+`in_trial` (and a reset the owner owes shows `pending_reset`), as the node is doing. That does
+not reach this profile's update transaction: a read-only component is no node-coordinator
+member and registers no bank probe, so it never makes this profile owe a reboot, never counts as
+on trial for its session gate, and an updatable sibling still flashes.
+
+Factory reset: only the per-component targets are filtered — a read-only component's dir is no
+component wipe target (from its spec, the provisioned-banks manifest or the bank scan) and is
+not listed in the provisioned-banks manifest this config writes. The node-level wipes are not
+filtered: the NV file (its NV rows go with it), the `images_dir` contents, the boot-selector dir
+and the host-supplied partitions are wiped as before. Its bank dir survives a reset only when its
+`storage_path` lies outside all of those; a read-only component stored under `images_dir` is
+wiped with it.
 
 ### Node update transaction
 

@@ -548,12 +548,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
     }
 
-    /// Refuse any request that would change this component when it is
-    /// read-only (`updates: false`): `NotSupported`, which the SOVD server
-    /// answers 501 `not-supported`. Called FIRST by every update entry point
-    /// (and the data-write / fault-clear ones), before any record, staging
-    /// dir, NV, bank or boot-record touch, so a refusal leaves everything as it
-    /// was.
+    /// Refuse a software update of this component when it is read-only
+    /// (`updates: false`): `NotSupported`, which the SOVD server answers 501
+    /// `not-supported`. Called FIRST by every update entry point, before any
+    /// staging record, staging dir, update NV state, bank or boot-record
+    /// touch, so a refusal leaves everything as it was. Diagnostics (data
+    /// writes, fault clears, restart) are independent of `updates` and never
+    /// call it.
     pub fn ensure_updatable(&self) -> BackendResult<()> {
         if self.config.updates {
             return Ok(());

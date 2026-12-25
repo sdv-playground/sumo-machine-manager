@@ -168,8 +168,8 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                  singleshot (single-bank, write-through, irreversible — e.g. the \
                  HSM keystore). Carries update_mode / supports_rollback / \
                  dual_bank / reset_kind / rename_in_place, and updatable: false \
-                 for a component this node only reads (no update, data write or \
-                 fault clear is accepted). rename_in_place is true \
+                 for a component this node takes no software update for. \
+                 rename_in_place is true \
                  when an update that changes only the identity of what the active \
                  bank holds is staged in place and owes no restart; an orchestrator \
                  sends such an update only to a component that states true. Stable \
@@ -1173,7 +1173,6 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn write_data(&self, param_id: &str, value: &[u8]) -> BackendResult<()> {
-        self.ensure_updatable()?;
         let (did_num, reg) = resolve_param(param_id)
             .ok_or_else(|| BackendError::ParameterNotFound(param_id.to_string()))?;
 
@@ -1236,7 +1235,6 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn clear_faults(&self, _group: Option<u32>) -> BackendResult<ClearFaultsResult> {
-        self.ensure_updatable()?;
         let mut nv = self.nv_write()?;
         let active = *self.running_bank.lock().unwrap();
         let mut runtime = nv.read_runtime(self.bank_set, active).unwrap_or_default();
@@ -2420,7 +2418,6 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn ecu_reset(&self, _reset_type: u8) -> BackendResult<Option<u8>> {
-        self.ensure_updatable()?;
         // A VM reset queues the relaunch and enters Verifying; health polling
         // records the bank switch only after a fresh ready boot. Components
         // without vm-service switch the running bank directly.

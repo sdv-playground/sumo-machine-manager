@@ -393,12 +393,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             },
             capabilities: Capabilities {
                 read_data: true,
-                // A read-only component (`updates: false`) refuses every
-                // request that writes its NV: data writes, fault clears and
-                // the update lifecycle.
-                write_data: config.updates,
+                write_data: true,
                 faults: true,
-                clear_faults: config.updates,
+                clear_faults: true,
+                // A read-only component (`updates: false`) takes no software
+                // update; its diagnostics are independent of that.
                 software_update: config.updates,
                 io_control: false,
                 // Native SOVD server: privileged writes are authorized by the

@@ -96,7 +96,10 @@ pub struct WipeTargets {
 ///
 /// So are the bank dirs of the config's read-only components (`updates:
 /// false`): another profile owns them, so none of the three sources makes them
-/// a target.
+/// a target. Only these per-component targets are filtered: the node-level
+/// wipes of [`execute_wipe`] (the NV file, `images_dir` contents, the
+/// boot-selector dir, host-supplied partitions) are not, so a read-only
+/// component whose `storage_path` lies under `images_dir` is wiped with it.
 pub fn component_dirs(
     root: &Path,
     nv_store: &Path,
