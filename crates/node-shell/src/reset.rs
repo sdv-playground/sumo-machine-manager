@@ -93,6 +93,10 @@ pub struct WipeTargets {
 /// the provisioned-banks manifest + fallback scan under `root`: the VM / bank
 /// dirs (`bank` and `hpc` components, then the extra ones, deduped) and the
 /// HSM-component bank state dir. `app` components' install dirs are preserved.
+///
+/// So are the bank dirs of the config's read-only components (`updates:
+/// false`): another profile owns them, so none of the three sources makes them
+/// a target.
 pub fn component_dirs(
     root: &Path,
     nv_store: &Path,
@@ -100,7 +104,12 @@ pub fn component_dirs(
 ) -> (Vec<PathBuf>, Option<PathBuf>) {
     let mut vm_dirs = Vec::new();
     let mut hsm_state_dir = None;
-    for comp in components {
+    let read_only: Vec<PathBuf> = components
+        .iter()
+        .filter(|comp| !comp.updates)
+        .filter_map(component_dir)
+        .collect();
+    for comp in components.iter().filter(|comp| comp.updates) {
         let Some(storage_path) = &comp.storage_path else {
             continue;
         };
@@ -124,11 +133,18 @@ pub fn component_dirs(
     // that wiped it would delete the thing performing the reset. Every entry is
     // still gated by ensure_under_root at wipe time.
     for extra in manifest_and_scanned_component_dirs(root, nv_store) {
-        if !vm_dirs.contains(&extra) {
+        if !vm_dirs.contains(&extra) && !read_only.contains(&extra) {
             vm_dirs.push(extra);
         }
     }
     (vm_dirs, hsm_state_dir)
+}
+
+/// A component's bank dir: `<storage_path>/<storage_subdir or id>`; `None`
+/// without a `storage_path`.
+fn component_dir(comp: &ComponentSpec) -> Option<PathBuf> {
+    let subdir = comp.storage_subdir.as_deref().unwrap_or(comp.id.as_str());
+    comp.storage_path.as_ref().map(|p| p.join(subdir))
 }
 
 /// Name of the provisioned-banks manifest, under `mmgr/`. Tier-2 (the full MM)
@@ -211,14 +227,15 @@ fn manifest_and_scanned_component_dirs(root: &Path, nv_store: &Path) -> Vec<Path
 /// line. Called at startup by the full (Tier-2) MM so a later factory reset from
 /// the Tier-1 recovery MM knows to clear vm1/vm2 (which the Tier-1 config doesn't
 /// list). Best-effort: a write failure is logged, never fatal. `mmgr` is never
-/// listed (it's the resident MM, preserved by reset).
+/// listed (it's the resident MM, preserved by reset), nor is a read-only
+/// component's dir (`updates: false`: this config does not provision it).
 pub fn write_provisioned_banks(nv_store: &Path, components: &[ComponentSpec]) {
     let Some(mmgr) = nv_store.parent() else {
         tracing::warn!("provisioned-banks: cannot derive mmgr dir from nv_store; skipping");
         return;
     };
     let mut dirs: Vec<String> = Vec::new();
-    for comp in components {
+    for comp in components.iter().filter(|comp| comp.updates) {
         if comp.storage_path.is_none() {
             continue;
         }
@@ -1387,5 +1404,46 @@ mod tests {
             "mmgr never listed"
         );
         let _ = tmp;
+    }
+
+    /// A read-only component's bank dir (`updates: false`) belongs to another
+    /// profile: no wipe target although its own spec, the provisioned-banks
+    /// manifest and the bank scan all name it, and never listed in the
+    /// manifest this config writes.
+    #[test]
+    fn a_read_only_components_bank_dir_is_never_a_wipe_target() {
+        let root = scratch_root("read-only");
+        let nv = root.join("mmgr/nv-store.bin");
+        std::fs::create_dir_all(root.join("emmc-layout/bank_a")).unwrap();
+        std::fs::create_dir_all(root.join("vm1/bank_a")).unwrap();
+        std::fs::write(
+            root.join("mmgr").join(PROVISIONED_BANKS_FILE),
+            "emmc-layout\nvm1\n",
+        )
+        .unwrap();
+        let components = vec![
+            spec(&format!(
+                "id: emmc-layout\ntype: bank\nslot: 3\nsingle_bank: true\nupdates: false\n\
+                 storage_path: {}\n",
+                root.display()
+            )),
+            spec(&format!(
+                "id: vm1\ntype: bank\nslot: 4\nstorage_path: {}\n",
+                root.display()
+            )),
+        ];
+
+        let (vm_dirs, _) = component_dirs(&root, &nv, &components);
+        assert!(vm_dirs.contains(&root.join("vm1")), "{vm_dirs:?}");
+        assert!(!vm_dirs.contains(&root.join("emmc-layout")), "{vm_dirs:?}");
+
+        write_provisioned_banks(&nv, &components);
+        let content =
+            std::fs::read_to_string(root.join("mmgr").join(PROVISIONED_BANKS_FILE)).unwrap();
+        assert!(content.lines().any(|l| l.trim() == "vm1"), "{content}");
+        assert!(
+            !content.lines().any(|l| l.trim() == "emmc-layout"),
+            "{content}"
+        );
     }
 }

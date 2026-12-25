@@ -186,6 +186,20 @@ pub struct ComponentSpec {
     /// only: a raw-partition bank (`parts:`) ignores it. Default false.
     #[serde(default)]
     pub manifest_row: bool,
+
+    /// Whether this node may change the component (default `true`). `false`
+    /// makes it read-only here: listed, its data and installed manifest served
+    /// from its bank as for any component, its capabilities stating no
+    /// software update, data write or fault clear, and every such request
+    /// refused `NotSupported` (SOVD 501 `not-supported`) before anything is
+    /// touched. Its bank is built without the start-up recovery and NV repair
+    /// — another profile owns it and may be mid-update — with no activator,
+    /// deactivator, manifest row or raw-partition writer (an entry for it in
+    /// `FactoryDeps::bank_activators` / `partition_parts` / `deactivators` is
+    /// never used), and a factory reset leaves its bank dir alone. `bank`,
+    /// `hpc` and `hsm` components only; single-bank or A/B.
+    #[serde(default = "default_true")]
+    pub updates: bool,
 }
 
 impl ComponentSpec {
@@ -482,6 +496,7 @@ pub fn validate_specs(specs: &[ComponentSpec], slots: usize) -> Result<(), Strin
         // Per-component well-formedness: unique part names, distinct devices, no
         // device claimed twice inside one component. One rule, one place.
         validate_parts(spec)?;
+        validate_updates(spec)?;
 
         // The four types the factory builds. `build_component` matches exactly
         // these and rejects everything else, so this set is the library's own and
@@ -534,6 +549,20 @@ pub fn validate_specs(specs: &[ComponentSpec], slots: usize) -> Result<(), Strin
     Ok(())
 }
 
+/// Refuse a read-only (`updates: false`) `app` component: its install runs
+/// through app-mgr's own A/B lifecycle, which has no read-only mode. Called
+/// by [`validate_specs`] and first thing in [`build_component`].
+pub fn validate_updates(spec: &ComponentSpec) -> Result<(), String> {
+    if !spec.updates && spec.component_type == "app" {
+        return Err(format!(
+            "component '{}' is an app with updates: false — only bank, hpc and hsm \
+             components can be read-only",
+            spec.id,
+        ));
+    }
+    Ok(())
+}
+
 /// The one message for a `type:` the factory does not build, so
 /// [`validate_specs`] (config load) and [`build_component`] (startup) cannot
 /// disagree about what they reject or what they call it.
@@ -575,6 +604,11 @@ pub fn resolve_bank_set_spec(
 /// `manifest_row` (the spec's opt-in) makes a file bank's row the digest of
 /// its manifest and settles that row here, before anything launches; a
 /// raw-partition bank ignores it.
+///
+/// `updates: false` (a read-only component) gets a
+/// [`read_only`](component_mgr::bank_provider::IvdBankProvider::read_only)
+/// file provider that only reads the selector: no partition writer, no
+/// activator, no manifest row, nothing settled at start.
 #[allow(clippy::too_many_arguments)]
 fn selector_aware_provider<D: BlockDevice + Send + Sync + 'static>(
     deps: &FactoryDeps<D>,
@@ -585,8 +619,24 @@ fn selector_aware_provider<D: BlockDevice + Send + Sync + 'static>(
     dir_name: String,
     activator: Option<Arc<dyn machine_mgr::BankActivator>>,
     manifest_row: bool,
+    updates: bool,
 ) -> Option<Arc<dyn machine_mgr::BankProvider>> {
     let selector = deps.boot_selector.clone()?;
+
+    if !updates {
+        let provider = component_mgr::bank_provider::IvdBankProvider::read_only(
+            deps.nv.clone(),
+            bank_set,
+            single_bank,
+            images_dir,
+            dir_name,
+            deps.hsm_provider.clone(),
+            Some(selector),
+        )
+        .with_component_id(component_id)
+        .with_node_boot_id(deps.node_boot_id.clone());
+        return Some(Arc::new(provider));
+    }
 
     // RAW-PARTITION bank (host OS bank; RT/bootloader later): stream straight to
     // the eMMC partition via PartitionBankProvider. The inner IvdBankProvider is
@@ -737,6 +787,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
     deps: &FactoryDeps<D>,
 ) -> Result<BuiltComponent, String> {
     validate_parts(spec)?;
+    validate_updates(spec)?;
 
     let (bank_set, bank_spec) = resolve_bank_set_spec(spec)?;
 
@@ -766,6 +817,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
                 test_agent_url: spec.test_agent_url.clone(),
                 diag_agent_url: spec.diag_agent_url.clone(),
                 host_diagnostics: spec.host_diagnostics,
+                updates: spec.updates,
             };
             let app_images_dir = spec.storage_path.clone().or_else(|| spec.base_path.clone());
             let mut backend = ComponentBackend::with_options(
@@ -794,6 +846,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
                 bank_spec.dir_name.clone(),
                 None,
                 spec.manifest_row,
+                spec.updates,
             ) {
                 backend = backend.with_bank_provider(provider);
                 // A raw-partition provider accepts only its mapped parts. Tell
@@ -868,7 +921,10 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
         // with extra hooks attached below (IFS activator / HSM
         // provisioning).
         "bank" | "hpc" | "hsm" => {
-            settle_ended_trial(deps, &spec.id, bank_set, spec.single_bank);
+            // A read-only component's NV row is not this node's to repair.
+            if spec.updates {
+                settle_ended_trial(deps, &spec.id, bank_set, spec.single_bank);
+            }
             let comp_config = ComponentConfig {
                 entity_type: spec
                     .entity_type
@@ -880,6 +936,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
                 test_agent_url: spec.test_agent_url.clone(),
                 diag_agent_url: spec.diag_agent_url.clone(),
                 host_diagnostics: spec.host_diagnostics,
+                updates: spec.updates,
             };
 
             let images_dir = spec.storage_path.clone();
@@ -918,7 +975,12 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
             .with_attest_time(spec.attest_time)
             .with_vm_principal(spec.vm_principal);
 
-            let activator = deps.bank_activators.get(&spec.id).cloned();
+            // A read-only component activates nothing: no activator.
+            let activator = deps
+                .bank_activators
+                .get(&spec.id)
+                .filter(|_| spec.updates)
+                .cloned();
             if let Some(ref a) = activator {
                 backend = backend.with_bank_activator(a.clone());
             }
@@ -936,9 +998,9 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
             // vm-service-stop deactivator built here. `hsm` (the security
             // anchor) and `hpc` (the host itself — the manager can't stop
             // its own node) are never equipped, and neither is `app` in the
-            // arm above.
+            // arm above, nor a read-only component (a disable writes its bank).
             let deactivator: Option<Arc<dyn machine_mgr::Deactivator>> =
-                if spec.component_type == "bank" {
+                if spec.component_type == "bank" && spec.updates {
                     match deps.deactivators.get(&spec.id) {
                         Some(d) => Some(d.clone()),
                         None => vm_service.as_ref().map(|addr| {
@@ -967,12 +1029,13 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
                 bank_spec.dir_name.clone(),
                 activator,
                 spec.manifest_row,
+                spec.updates,
             ) {
                 backend = backend.with_bank_provider(provider);
                 // A raw-partition provider accepts only its mapped parts. Tell
                 // the engine the same list so a manifest naming another one is
                 // refused at manifest time, not after the upload.
-                if let Some(parts) = deps.partition_parts.get(&spec.id) {
+                if let Some(parts) = deps.partition_parts.get(&spec.id).filter(|_| spec.updates) {
                     backend = backend.with_declared_parts(parts.iter().map(|p| p.file.clone()));
                 }
             }
@@ -1101,6 +1164,7 @@ mod tests {
             attest_time: false,
             vm_principal: false,
             manifest_row: false,
+            updates: true,
         }
     }
 
@@ -1430,6 +1494,109 @@ mod tests {
         let set: ComponentSpec =
             serde_yaml::from_str("id: vm1\ntype: bank\nslot: 4\nmanifest_row: true\n").unwrap();
         assert!(set.manifest_row);
+    }
+
+    /// A config written before `updates` existed parses as updatable; `false`
+    /// parses.
+    #[test]
+    fn updates_defaults_on_and_parses_off() {
+        let bare: ComponentSpec = serde_yaml::from_str("id: vm1\ntype: bank\nslot: 4\n").unwrap();
+        assert!(bare.updates);
+
+        let set: ComponentSpec =
+            serde_yaml::from_str("id: emmc-layout\ntype: bank\nslot: 4\nupdates: false\n").unwrap();
+        assert!(!set.updates);
+    }
+
+    /// An `app` has no read-only mode: refused at config load and at build.
+    #[test]
+    fn a_read_only_app_is_refused() {
+        let mut spec = spec_on_slot("app1", 6);
+        spec.component_type = "app".into();
+        spec.updates = false;
+        let err = validate_specs(std::slice::from_ref(&spec), 10).unwrap_err();
+        assert!(err.contains("updates: false"), "{err}");
+        assert!(build_component(&spec, &ten_slot_deps()).is_err());
+
+        spec.component_type = "bank".into();
+        assert!(validate_specs(&[spec], 10).is_ok());
+    }
+
+    /// A read-only A/B component built over an NV trial the updatable build
+    /// would repair: neither NV nor the boot vector is written, the supplied
+    /// activator and deactivator are not wired, and it states no software
+    /// update — on its SOVD backend and on its `Component` view.
+    #[test]
+    fn a_read_only_component_is_built_without_writing_nv_or_the_boot_vector() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        impl machine_mgr::BankActivator for Counting {
+            fn activate(&self, _: &std::path::Path) -> Result<(), machine_mgr::BankActivatorError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct OkDeactivator;
+        impl machine_mgr::Deactivator for OkDeactivator {
+            fn deactivate(
+                &self,
+            ) -> Result<machine_mgr::DeactivateOutcome, machine_mgr::DeactivateError> {
+                Ok(machine_mgr::DeactivateOutcome {
+                    reboot_required: false,
+                })
+            }
+        }
+        let mut deps = ended_trial_deps();
+        let activator = Arc::new(Counting(Default::default()));
+        deps.bank_activators.insert(
+            "vm1".into(),
+            activator.clone() as Arc<dyn machine_mgr::BankActivator>,
+        );
+        deps.deactivators
+            .insert("vm1".into(), Arc::new(OkDeactivator));
+        let raw =
+            |deps: &FactoryDeps<MemBlockDevice>| deps.nv.lock().unwrap().device().raw().to_vec();
+        let vector = |deps: &FactoryDeps<MemBlockDevice>| {
+            let g = deps.boot_selector.as_ref().unwrap().read().unwrap();
+            (
+                g.generation(),
+                g.committed_generation(),
+                g.is_trial(),
+                format!("{:?}", g.entry("vm1")),
+            )
+        };
+        let (nv_before, vector_before) = (raw(&deps), vector(&deps));
+        let mut spec = spec_on_slot("vm1", 4);
+        spec.updates = false;
+        spec.manifest_row = true;
+
+        let built = build_component(&spec, &deps).unwrap();
+
+        assert_eq!(raw(&deps), nv_before, "no NV write");
+        assert_eq!(vector(&deps), vector_before, "no boot-vector write");
+        assert_eq!(
+            slot_4_row(&deps),
+            (Bank::B, false),
+            "the NV trial is not repaired"
+        );
+        assert!(built.admin_probe.is_none(), "no deactivator");
+        let diag = built.diag_backend.unwrap();
+        assert!(!diag.capabilities().software_update);
+        assert!(!diag.supports_restart());
+        assert!(built.component.capabilities().flash.is_none());
+        let refused = {
+            let mut fut = diag.start_flash();
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(r) => r,
+                std::task::Poll::Pending => panic!("start_flash awaited"),
+            }
+        };
+        assert!(matches!(
+            refused,
+            Err(sovd_core::error::BackendError::NotSupported(_))
+        ));
+        assert_eq!(raw(&deps), nv_before);
+        assert_eq!(activator.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A raw-partition bank is declared in the platform profile's YAML, so the

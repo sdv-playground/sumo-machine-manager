@@ -688,6 +688,7 @@ fn singleshot_backend() -> ComponentBackend<MemBlockDevice> {
             test_agent_url: None,
             diag_agent_url: None,
             host_diagnostics: false,
+            updates: true,
         },
         None,
         None,

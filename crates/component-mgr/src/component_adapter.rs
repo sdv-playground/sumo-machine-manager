@@ -47,10 +47,17 @@ impl<D: BlockDevice + Send + Sync + 'static> ComponentAdapter<D> {
     /// Wrap `inner`. When it carries a node coordinator, registers its bank
     /// report there, so the node-level readers derive from this component's
     /// facts, its part in the node arming, plus the NV update session as the node's "rebooted since arming"
-    /// fallback (a no-op when the host wired the boot vector).
+    /// fallback (a no-op when the host wired the boot vector). Not for a
+    /// read-only component (`updates: false`).
     pub fn new(inner: Arc<ComponentBackend<D>>) -> Self {
         let capabilities = derive_capabilities(&inner);
-        if let Some(coord) = inner.node_coordinator() {
+        // A read-only component (`updates: false`) is no member of this node's
+        // update transactions: its bank — possibly mid-update by the process
+        // that owns it — must not gate or arm them.
+        let coordinator = inner
+            .node_coordinator()
+            .filter(|_| inner.component_config().updates);
+        if let Some(coord) = coordinator {
             let provider = inner.bank_provider().clone();
             coord.register_banks_probe(&inner.entity_info().id, Arc::new(move || provider.banks()));
             coord.register_member(&inner.entity_info().id, inner.arming_member());
@@ -130,7 +137,10 @@ fn derive_capabilities<D: BlockDevice + Send + 'static>(b: &ComponentBackend<D>)
     let cfg = b.component_config();
     Capabilities {
         did_store: true,
-        flash: Some(FlashCaps {
+        // A read-only component (`updates: false`) has no software-update
+        // capability: the node verdict skips it as it does any component
+        // without one.
+        flash: cfg.updates.then(|| FlashCaps {
             dual_bank: !cfg.single_bank,
             supports_rollback: cfg.supports_rollback,
             supports_trial_boot: !cfg.single_bank,
@@ -145,7 +155,8 @@ fn derive_capabilities<D: BlockDevice + Send + 'static>(b: &ComponentBackend<D>)
             reset_kind: b.reset_kind(),
         }),
         lifecycle: Some(LifecycleCaps {
-            restartable: true,
+            // A read-only component refuses `restart` (`restart_supported`).
+            restartable: cfg.updates,
             // Any health source makes runtime state observable — vm-service for
             // guests, an injected HealthProbe for activator-backed components
             // (RT/M7). Keying this on vm-service alone under-reported rt, whose
@@ -157,7 +168,7 @@ fn derive_capabilities<D: BlockDevice + Send + 'static>(b: &ComponentBackend<D>)
             supports_key_install: true,
         }),
         dtcs: true,
-        clear_dtcs: true,
+        clear_dtcs: cfg.updates,
     }
 }
 
@@ -255,6 +266,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
     }
 
     async fn write_did(&self, key: u16, kind: DidKind, value: &[u8]) -> MachineResult<()> {
+        self.inner.ensure_updatable().map_err(map_backend_error)?;
         if kind == DidKind::Factory {
             return Err(MachineError::PolicyRejected(
                 "factory DIDs are read-only after provisioning".into(),

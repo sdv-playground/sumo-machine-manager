@@ -318,6 +318,7 @@ fn component_spec(member: &state::Member, layout: &Layout) -> ComponentSpec {
         attest_time: false,
         vm_principal: false,
         manifest_row: false,
+        updates: true,
     }
 }
 

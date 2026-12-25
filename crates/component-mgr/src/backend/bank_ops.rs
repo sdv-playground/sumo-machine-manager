@@ -118,7 +118,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// configured — e.g. VM components without a custom activator, whose
     /// qvm/process cycle is local). `derive_capabilities` reads this to
     /// populate `FlashCaps.reset_kind`.
+    ///
+    /// A read-only component (`updates: false`) activates nothing here, so it
+    /// never owes a reset: [`ResetKind::None`](machine_mgr::ResetKind::None).
     pub fn reset_kind(&self) -> machine_mgr::ResetKind {
+        if !self.config.updates {
+            return machine_mgr::ResetKind::None;
+        }
         self.bank_provider.reset_kind()
     }
 
@@ -129,10 +135,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// (rt) and vm-service guests restart. This is also the predicate behind
     /// the `DiagnosticBackend::supports_restart` override (SOVDd v0.1.5), so the
     /// host does not advertise a restart it refuses (ISO 17978-3 Table 280, C2).
+    /// Never for a read-only component (`updates: false`): it has no update to
+    /// activate.
     pub(crate) fn restart_supported(&self) -> bool {
-        self.config.single_bank
-            || self.vm_service_addr.is_some()
-            || self.reset_kind() != machine_mgr::ResetKind::RequiresEcuReset
+        self.config.updates
+            && (self.config.single_bank
+                || self.vm_service_addr.is_some()
+                || self.reset_kind() != machine_mgr::ResetKind::RequiresEcuReset)
     }
 
     /// Render this component's update-mode as the `x-ota-update-mode` JSON
@@ -144,19 +153,30 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// identity of what the active bank holds is staged in place and owes no
     /// restart; an orchestrator sends such an update only to a component that
     /// states true.
+    ///
+    /// A read-only component (`updates: false`) adds `"updatable": false` and
+    /// states no rollback, no reset and no rename in place; `update_mode` /
+    /// `dual_bank` still describe its bank. Every other component's value is
+    /// unchanged — no `updatable` key — as clients and the conformance suite
+    /// compare it whole.
     pub(super) fn update_mode_json(&self) -> serde_json::Value {
         let update_mode = if self.config.single_bank {
             "singleshot"
         } else {
             "banked"
         };
-        serde_json::json!({
+        let updates = self.config.updates;
+        let mut mode = serde_json::json!({
             "update_mode": update_mode,
-            "supports_rollback": self.config.supports_rollback,
+            "supports_rollback": updates && self.config.supports_rollback,
             "dual_bank": !self.config.single_bank,
             "reset_kind": self.reset_kind(),
-            "rename_in_place": self.bank_provider.supports_in_place(),
-        })
+            "rename_in_place": updates && self.bank_provider.supports_in_place(),
+        });
+        if !updates {
+            mode["updatable"] = false.into();
+        }
+        mode
     }
 
     /// The bank an OTA upload should write to — the sibling of the RUNNING bank
@@ -533,6 +553,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// `active_bank`), so that too is the orchestrator's call. Read-only so a node
     /// verdict can preflight every candidate before any mutates durable state.
     pub fn preflight_commit(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         if self.config.single_bank {
             return Ok(());
         }

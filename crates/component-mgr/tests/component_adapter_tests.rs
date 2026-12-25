@@ -125,6 +125,7 @@ async fn hsm_component_capabilities_are_single_bank() {
         test_agent_url: None,
         diag_agent_url: None,
         host_diagnostics: false,
+        updates: true,
     };
     let hsm = vm_backend("hsm", nv, slots::HSM, cfg);
     let comp = ComponentAdapter::new(hsm);
@@ -230,6 +231,7 @@ async fn rollback_unsupported_for_hsm() {
         test_agent_url: None,
         diag_agent_url: None,
         host_diagnostics: false,
+        updates: true,
     };
     let hsm = vm_backend("hsm", nv, slots::HSM, cfg);
     let comp = ComponentAdapter::new(hsm);
@@ -287,6 +289,7 @@ async fn get_csr_generates_csr_when_keystore_configured() {
             test_agent_url: None,
             diag_agent_url: None,
             host_diagnostics: false,
+            updates: true,
         },
     );
 
@@ -329,6 +332,7 @@ async fn get_device_id_returns_a_stable_device_key_thumbprint() {
             test_agent_url: None,
             diag_agent_url: None,
             host_diagnostics: false,
+            updates: true,
         },
     );
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -372,6 +376,7 @@ async fn get_device_id_reports_the_injected_id_and_none_when_unavailable() {
                 test_agent_url: None,
                 diag_agent_url: None,
                 host_diagnostics: false,
+                updates: true,
             },
         );
         ComponentAdapter::new(vm)
@@ -495,6 +500,7 @@ async fn machine_registry_holds_multiple_components() {
             test_agent_url: None,
             diag_agent_url: None,
             host_diagnostics: false,
+            updates: true,
         },
     ));
 

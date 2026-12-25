@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use sumo_offboard::{keygen, ImageManifestBuilder};
 
-const SET: BankSet = slots::RT;
-const PART: &str = "firmware";
+pub(super) const SET: BankSet = slots::RT;
+pub(super) const PART: &str = "firmware";
 
 /// An NV device whose writes fail while `fail` is set.
-struct FlakyDev {
+pub(super) struct FlakyDev {
     inner: MemBlockDevice,
     fail: Arc<AtomicBool>,
 }
@@ -48,12 +48,12 @@ impl BlockDevice for FlakyDev {
     }
 }
 
-type SharedNv = Arc<Mutex<NvStore<FlakyDev>>>;
+pub(super) type SharedNv = Arc<Mutex<NvStore<FlakyDev>>>;
 
 /// One node: its dirs, its NV, and what the tests switch.
-struct Rig {
-    tmp: tempfile::TempDir,
-    nv: SharedNv,
+pub(super) struct Rig {
+    pub(super) tmp: tempfile::TempDir,
+    pub(super) nv: SharedNv,
     nv_fails: Arc<AtomicBool>,
     activator: Arc<Activator>,
 }
@@ -77,7 +77,7 @@ impl BankActivator for Activator {
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let nv_fails = Arc::new(AtomicBool::new(false));
         let mut nv = NvStore::new(FlakyDev {
             inner: MemBlockDevice::new(MIN_NV_DEVICE_SIZE as usize),
@@ -92,7 +92,7 @@ impl Rig {
         }
     }
 
-    fn set(&self) -> PathBuf {
+    pub(super) fn set(&self) -> PathBuf {
         self.tmp.path().join("images").join("rt")
     }
 
@@ -124,7 +124,7 @@ impl Rig {
 
     /// The provider a (re)start builds — its construction recovers a cut
     /// activation — with `hook` at the step boundaries.
-    fn provider(&self, hook: Option<StepHook>) -> Arc<IvdBankProvider<FlakyDev>> {
+    pub(super) fn provider(&self, hook: Option<StepHook>) -> Arc<IvdBankProvider<FlakyDev>> {
         let ks = self.keystore();
         let hsm: Arc<Mutex<dyn hsm::HsmProvider>> =
             Arc::new(Mutex::new(hsm_sim_backend::SimHsm::new(ks.clone())));
@@ -145,7 +145,7 @@ impl Rig {
         })
     }
 
-    fn backend(
+    pub(super) fn backend(
         &self,
         secver: u32,
         provider: Arc<IvdBankProvider<FlakyDev>>,
@@ -184,7 +184,7 @@ impl Rig {
     }
 
     /// Install `image` at `secver` through the engine, no faults.
-    async fn install(&self, image: &[u8], secver: u32) {
+    pub(super) async fn install(&self, image: &[u8], secver: u32) {
         let b = self.backend(secver, self.provider(None));
         upload(&b, image).await;
         b.finalize_flash().await.unwrap();
@@ -212,7 +212,7 @@ fn sha(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// A hook failing `step`, `times` times.
-fn cut_at(step: Step, times: usize) -> StepHook {
+pub(super) fn cut_at(step: Step, times: usize) -> StepHook {
     let left = Arc::new(AtomicUsize::new(times));
     Arc::new(move |at| {
         if at == step
@@ -227,8 +227,8 @@ fn cut_at(step: Step, times: usize) -> StepHook {
     })
 }
 
-struct Firmware {
-    secver: u32,
+pub(super) struct Firmware {
+    pub(super) secver: u32,
 }
 
 impl ManifestProvider for Firmware {
@@ -254,14 +254,14 @@ impl ManifestProvider for Firmware {
     }
 }
 
-fn stream(data: Vec<u8>) -> PackageStream {
+pub(super) fn stream(data: Vec<u8>) -> PackageStream {
     Box::pin(futures::stream::iter(vec![Ok::<
         bytes::Bytes,
         Box<dyn std::error::Error + Send + Sync>,
     >(bytes::Bytes::from(data))]))
 }
 
-async fn upload<D: BlockDevice + Send + 'static>(b: &ComponentBackend<D>, image: &[u8]) {
+pub(super) async fn upload<D: BlockDevice + Send + 'static>(b: &ComponentBackend<D>, image: &[u8]) {
     let key = keygen::generate_signing_key(keygen::ES256).unwrap();
     let envelope = ImageManifestBuilder::new()
         .signing_time(1_700_000_000)

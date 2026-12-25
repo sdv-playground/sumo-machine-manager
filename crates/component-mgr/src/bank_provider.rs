@@ -146,6 +146,57 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         bank_activator: Option<Arc<dyn machine_mgr::BankActivator>>,
         selector: Option<machine_mgr::SharedSystemBankState>,
     ) -> Self {
+        let provider = Self::unsettled(
+            nv,
+            bank_set,
+            single_bank,
+            images_dir,
+            dir_name,
+            hsm,
+            bank_activator,
+            selector,
+        );
+        provider.settle_pending();
+        provider
+    }
+
+    /// A provider for a component this process only reads (`updates: false`):
+    /// as [`new`](Self::new), with no activator and without the start-up
+    /// recovery, so building it changes nothing — another process owns the
+    /// bank and may be mid-update. Only its read paths are meant to be driven;
+    /// the backend refuses every request that would reach a write path.
+    pub fn read_only(
+        nv: Arc<Mutex<NvStore<D>>>,
+        bank_set: BankSet,
+        single_bank: bool,
+        images_dir: Option<PathBuf>,
+        dir_name: String,
+        hsm: Option<Arc<Mutex<dyn hsm::HsmProvider>>>,
+        selector: Option<machine_mgr::SharedSystemBankState>,
+    ) -> Self {
+        Self::unsettled(
+            nv,
+            bank_set,
+            single_bank,
+            images_dir,
+            dir_name,
+            hsm,
+            None,
+            selector,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unsettled(
+        nv: Arc<Mutex<NvStore<D>>>,
+        bank_set: BankSet,
+        single_bank: bool,
+        images_dir: Option<PathBuf>,
+        dir_name: String,
+        hsm: Option<Arc<Mutex<dyn hsm::HsmProvider>>>,
+        bank_activator: Option<Arc<dyn machine_mgr::BankActivator>>,
+        selector: Option<machine_mgr::SharedSystemBankState>,
+    ) -> Self {
         let running_bank = if single_bank {
             Bank::A
         } else {
@@ -155,7 +206,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 .map(|s| s.banks[bank_set.as_index()].active_bank)
                 .unwrap_or(Bank::A)
         };
-        let provider = Self {
+        Self {
             nv,
             bank_set,
             component_id: dir_name.clone(),
@@ -171,9 +222,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             manifest_row: false,
             #[cfg(test)]
             step_hook: None,
-        };
-        provider.settle_pending();
-        provider
+        }
     }
 
     /// Test seam: `hook` sees every step boundary of a single-bank

@@ -220,6 +220,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// beside it. Best-effort: a record error logs but doesn't mask the
     /// abort.
     pub fn abort_session(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         let had_session = self.flash_session.lock().unwrap().is_some();
         self.clear_flash_session();
         *self.update_id.lock().unwrap() = None;
@@ -547,7 +548,24 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
     }
 
+    /// Refuse any request that would change this component when it is
+    /// read-only (`updates: false`): `NotSupported`, which the SOVD server
+    /// answers 501 `not-supported`. Called FIRST by every update entry point
+    /// (and the data-write / fault-clear ones), before any record, staging
+    /// dir, NV, bank or boot-record touch, so a refusal leaves everything as it
+    /// was.
+    pub fn ensure_updatable(&self) -> BackendResult<()> {
+        if self.config.updates {
+            return Ok(());
+        }
+        Err(BackendError::NotSupported(format!(
+            "component '{}' is read-only here (updates: false)",
+            self.entity_info.id
+        )))
+    }
+
     pub fn ensure_flash_can_start(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         // A disabled component is admitted here, and nothing is cleared: a flash
         // re-enables structurally. It seals a real IVD into the target bank and
         // `activate` moves the selector there, so the serving bank reads a real
@@ -586,6 +604,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// Upload a manifest (small CBOR envelope without integrated payloads).
     /// Validates signature + anti-rollback. Returns manifest_id.
     pub fn receive_manifest(&self, data: &[u8]) -> BackendResult<String> {
+        self.ensure_updatable()?;
         let min_security_ver = {
             let nv = self
                 .nv
@@ -623,6 +642,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         stream: PackageStream,
         filename: Option<&str>,
     ) -> BackendResult<String> {
+        self.ensure_updatable()?;
         let id = self.next_id();
         let dir = self
             .images_dir
@@ -648,6 +668,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         manifest_id: &str,
         payload_ids: &std::collections::HashMap<String, String>, // uri → payload_id
     ) -> BackendResult<String> {
+        self.ensure_updatable()?;
         let manifests = self.manifests.lock().unwrap();
         let manifest = manifests.get(manifest_id).ok_or_else(|| {
             BackendError::InvalidRequest(format!("manifest {manifest_id} not found"))

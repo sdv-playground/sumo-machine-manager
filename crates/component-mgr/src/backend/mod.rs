@@ -372,17 +372,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         let bank_spec = crate::bank_spec::BankSetSpec {
             dir_name: format!("slot{}", bank_set.as_index()),
         };
-        let bank_provider: Arc<dyn BankProvider> = Arc::new(IvdBankProvider::new(
+        let bank_provider: Arc<dyn BankProvider> = Arc::new(Self::default_provider(
+            &config,
             nv.clone(),
             bank_set,
-            config.single_bank,
             images_dir.clone(),
             bank_spec.dir_name.clone(),
             hsm_provider.clone(),
-            None,
-            // No boot selector here: the backend's inline provider keeps the
-            // NV/symlink path. component-factory builds a selector-aware
-            // `IvdBankProvider` and injects it via `with_bank_provider`.
             None,
         ));
 
@@ -397,10 +393,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             },
             capabilities: Capabilities {
                 read_data: true,
-                write_data: true,
+                // A read-only component (`updates: false`) refuses every
+                // request that writes its NV: data writes, fault clears and
+                // the update lifecycle.
+                write_data: config.updates,
                 faults: true,
-                clear_faults: true,
-                software_update: true,
+                clear_faults: config.updates,
+                software_update: config.updates,
                 io_control: false,
                 // Native SOVD server: privileged writes are authorized by the
                 // JWT bearer token at the sovd-api layer — the UDS
@@ -642,25 +641,58 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         if self.bank_provider_override {
             return;
         }
-        let mut provider = IvdBankProvider::new(
+        let mut provider = Self::default_provider(
+            &self.config,
             self.nv.clone(),
             self.bank_set,
-            self.config.single_bank,
             self.images_dir.clone(),
             self.bank_spec.dir_name.clone(),
             self.hsm_provider.clone(),
             self.bank_activator.clone(),
-            // No boot selector on the rebuild path: a selector-aware provider
-            // is injected wholesale via `with_bank_provider` (which sets the
-            // override so this rebuild is skipped). Keeps the NV/symlink path
-            // for the default in-backend provider + tests.
-            None,
         );
         // Thread the crypto handle so the default provider's IVD `seal` can sign.
         if let Some(crypto) = self.hsm_crypto.clone() {
             provider = provider.with_hsm_crypto(crypto);
         }
         self.bank_provider = Arc::new(provider);
+    }
+
+    /// The in-backend `IvdBankProvider`, with no boot selector: a
+    /// selector-aware provider is injected wholesale via `with_bank_provider`
+    /// (which sets the override so a rebuild is skipped), so this keeps the
+    /// NV/symlink path for the default provider + tests. A read-only component
+    /// (`updates: false`) gets [`IvdBankProvider::read_only`]: no activator, no
+    /// start-up recovery.
+    fn default_provider(
+        config: &ComponentConfig,
+        nv: Arc<Mutex<NvStore<D>>>,
+        bank_set: BankSet,
+        images_dir: Option<PathBuf>,
+        dir_name: String,
+        hsm_provider: Option<Arc<Mutex<dyn hsm::HsmProvider>>>,
+        activator: Option<Arc<dyn machine_mgr::BankActivator>>,
+    ) -> IvdBankProvider<D> {
+        if !config.updates {
+            return IvdBankProvider::read_only(
+                nv,
+                bank_set,
+                config.single_bank,
+                images_dir,
+                dir_name,
+                hsm_provider,
+                None,
+            );
+        }
+        IvdBankProvider::new(
+            nv,
+            bank_set,
+            config.single_bank,
+            images_dir,
+            dir_name,
+            hsm_provider,
+            activator,
+            None,
+        )
     }
 
     /// Replace the default `IvdBankProvider` with an explicit `BankProvider`

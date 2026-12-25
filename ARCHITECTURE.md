@@ -743,6 +743,34 @@ to forward them. The
 provider-generic contract is `machine_contract::contract::exercise_single_bank_activation`
 (feature `test-seams`).
 
+**Read-only components.** A component spec with `updates: false` (default `true`) is listed and
+read as any other — its data, identity DIDs and `x-ota-installed-manifest` come from its bank
+through the same report-only read (`read_installed`: decode, no HSM verify, no boot-id check) —
+but nothing in this process changes it. Its use: one profile owns a record on shared persistent
+storage and another profile of the same manager only reports it (e.g. a provisioning image
+writes an `emmc-layout` record that the installed system serves).
+`ComponentBackend::ensure_updatable` is the one guard, called first by every entry point that could write its staging record, bank dir,
+NV or boot record: the upload paths (`receive_package*`, `receive_manifest`,
+`receive_payload_stream`, `start_flash_multi`), `ensure_flash_can_start`, `start_flash`,
+`finalize_flash`, `validate` / `invalidate` / `activate`, `preflight_commit`, `commit_flash`,
+`rollback_flash`, `abort_flash` / `abort_session`, `note_update_id`, `delete_package`, `ecu_reset`
+and the NV writes `write_data` / `clear_faults` / the adapter's `write_did`. Each refuses
+`BackendError::NotSupported` (SOVD 501 `not-supported`) before touching anything; a disable
+manifest arrives through those uploads, so it is refused too. Advertised: `software_update`,
+`write_data`, `clear_faults` false; the `Component` view has `flash: None` (the node verdict skips
+it, as any component without flash), `restartable: false`, `clear_dtcs: false`;
+`supports_restart` false; `x-ota-update-mode` carries `"updatable": false` with no rollback, reset
+kind `none` and no rename in place (`update_mode` / `dual_bank` still describe the bank; an
+updatable component's value is unchanged, without the key, as clients and the conformance suite
+compare it whole); the activation state is always `Complete`; it holds no
+update. The factory builds it read-only: no start-up NV repair (`settle_ended_trial`), an
+`IvdBankProvider::read_only` (no start-up recovery of `pending/` or an old-layout record — the
+owning process may be mid-update; no activator), no partition writer, manifest row, deactivator
+or node-coordinator membership. It still needs its `slot:`, to read its NV rows (boot state for
+the A/B bank it reports when the boot selector has no row for it, fw meta for versions); nothing
+is written there. A factory reset leaves its bank dir out of the wipe targets and the
+provisioned-banks manifest. `app` components cannot be read-only.
+
 ### Node update transaction
 
 One update transaction at a time per ECU, coordinated by `NodeCoordinator`

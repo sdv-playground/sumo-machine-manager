@@ -74,6 +74,7 @@ fn make_wrapper_router() -> axum::Router {
                 test_agent_url: None,
                 diag_agent_url: None,
                 host_diagnostics: false,
+                updates: true,
             },
         ),
     ];

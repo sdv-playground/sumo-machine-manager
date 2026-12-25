@@ -150,6 +150,7 @@ fn make_router() -> (axum::Router, Arc<Mutex<NvStore<MemBlockDevice>>>, TestKeys
                 test_agent_url: None,
                 diag_agent_url: None,
                 host_diagnostics: false,
+                updates: true,
             },
         ),
     ];
@@ -882,6 +883,7 @@ async fn update_shape_reports_banked_for_ab_components() {
             test_agent_url: None,
             diag_agent_url: None,
             host_diagnostics: false,
+            updates: true,
         },
     );
     assert_eq!(

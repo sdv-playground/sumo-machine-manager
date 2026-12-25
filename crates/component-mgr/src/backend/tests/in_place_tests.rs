@@ -19,19 +19,19 @@ use sumo_offboard::image_builder::{ComponentSpec as SuitComponentSpec, MultiComp
 use sumo_offboard::keygen;
 
 /// What vm1's active bank holds, part by part.
-const VM1_PARTS: &[(&str, &[u8])] = &[
+pub(super) const VM1_PARTS: &[(&str, &[u8])] = &[
     ("kernel", b"vm1 kernel bytes"),
     ("rootfs.img", b"vm1 rootfs bytes"),
 ];
 /// vm1's NV generation and security version for its active bank.
 const VM1_GEN: u64 = 3;
-const SECVER: u32 = 1;
+pub(super) const SECVER: u32 = 1;
 
 /// Validates anything, as an update of `release` at security version
 /// `secver` — what happens after the SUIT check is under test here.
-struct Canned {
-    secver: u32,
-    release: &'static str,
+pub(super) struct Canned {
+    pub(super) secver: u32,
+    pub(super) release: &'static str,
 }
 impl ManifestProvider for Canned {
     fn validate(&self, _d: &[u8], _m: u32) -> Result<ValidatedFirmware, ManifestError> {
@@ -58,7 +58,7 @@ impl ManifestProvider for Canned {
 }
 
 /// A detached manifest for `component` declaring one payload per part.
-fn manifest_for(component: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn manifest_for(component: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
     let key = keygen::generate_signing_key(keygen::ES256).unwrap();
     let mut builder = MultiComponentBuilder::new()
         .signing_time(1_700_000_000)
@@ -75,7 +75,7 @@ fn manifest_for(component: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
     builder.build(&key).unwrap()
 }
 
-fn stream_of(data: Vec<u8>) -> PackageStream {
+pub(super) fn stream_of(data: Vec<u8>) -> PackageStream {
     Box::pin(futures::stream::iter(vec![Ok::<
         bytes::Bytes,
         Box<dyn std::error::Error + Send + Sync>,
@@ -107,15 +107,15 @@ fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 /// One node: vm1 committed on bank A at gen 3 (bank B holds its previous,
 /// signed release), vm2 committed on bank A with unsigned content, a boot
 /// vector naming both, a provisioned HSM.
-struct Node {
+pub(super) struct Node {
     tmp: tempfile::TempDir,
-    nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
+    pub(super) nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
     store: InMemorySelectorStore,
-    selector: SharedSystemBankState,
-    hsm: Arc<Mutex<dyn hsm::HsmProvider>>,
-    crypto: Arc<dyn hsm::HsmCryptoProvider>,
+    pub(super) selector: SharedSystemBankState,
+    pub(super) hsm: Arc<Mutex<dyn hsm::HsmProvider>>,
+    pub(super) crypto: Arc<dyn hsm::HsmCryptoProvider>,
     keystore: PathBuf,
-    coord: Arc<NodeCoordinator>,
+    pub(super) coord: Arc<NodeCoordinator>,
     /// The node boot id the components see; `None` = unknown.
     boot: Option<String>,
 }
@@ -127,7 +127,7 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let (hsm, crypto, keystore) = provisioned_hsm(tag);
 
@@ -208,13 +208,13 @@ impl Node {
         }
     }
 
-    fn images(&self) -> PathBuf {
+    pub(super) fn images(&self) -> PathBuf {
         self.tmp.path().to_path_buf()
     }
 
     /// The node restarted: the boot vector reloads from its store, the node
     /// coordinator starts empty. NV and the bank dirs are what they were.
-    fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         self.selector = Arc::new(RwLock::new(
             SystemBankManager::load(Box::new(self.store.clone())).unwrap(),
         ));
@@ -298,7 +298,7 @@ impl Node {
         backend
     }
 
-    fn backend(
+    pub(super) fn backend(
         &self,
         set: BankSet,
         id: &str,
@@ -309,7 +309,7 @@ impl Node {
         self.backend_with(set, id, Canned { secver, release }, provider)
     }
 
-    fn nv_bytes(&self) -> Vec<u8> {
+    pub(super) fn nv_bytes(&self) -> Vec<u8> {
         let nv = self.nv.lock().unwrap();
         let mut buf = vec![0u8; MIN_NV_DEVICE_SIZE as usize];
         nv.device().read(0, &mut buf).unwrap();
@@ -317,7 +317,7 @@ impl Node {
     }
 
     /// The boot vector's cells and its write count.
-    fn selector_state(&self) -> String {
+    pub(super) fn selector_state(&self) -> String {
         format!("{:?}", self.store)
     }
 
@@ -379,7 +379,11 @@ fn provisioned_hsm(
 }
 
 /// Register `update_id`, open a session and upload `manifest`.
-async fn push_manifest(b: &ComponentBackend<MemBlockDevice>, update_id: &str, manifest: Vec<u8>) {
+pub(super) async fn push_manifest(
+    b: &ComponentBackend<MemBlockDevice>,
+    update_id: &str,
+    manifest: Vec<u8>,
+) {
     DiagnosticBackend::note_update_id(b, update_id)
         .await
         .unwrap();

@@ -167,7 +167,9 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 "How this component updates: banked (A/B + trial + rollback) or \
                  singleshot (single-bank, write-through, irreversible — e.g. the \
                  HSM keystore). Carries update_mode / supports_rollback / \
-                 dual_bank / reset_kind / rename_in_place. rename_in_place is true \
+                 dual_bank / reset_kind / rename_in_place, and updatable: false \
+                 for a component this node only reads (no update, data write or \
+                 fault clear is accepted). rename_in_place is true \
                  when an update that changes only the identity of what the active \
                  bank holds is staged in place and owes no restart; an orchestrator \
                  sends such an update only to a component that states true. Stable \
@@ -1171,6 +1173,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn write_data(&self, param_id: &str, value: &[u8]) -> BackendResult<()> {
+        self.ensure_updatable()?;
         let (did_num, reg) = resolve_param(param_id)
             .ok_or_else(|| BackendError::ParameterNotFound(param_id.to_string()))?;
 
@@ -1233,6 +1236,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn clear_faults(&self, _group: Option<u32>) -> BackendResult<ClearFaultsResult> {
+        self.ensure_updatable()?;
         let mut nv = self.nv_write()?;
         let active = *self.running_bank.lock().unwrap();
         let mut runtime = nv.read_runtime(self.bank_set, active).unwrap_or_default();
@@ -1387,6 +1391,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     // --- Package management ---
 
     async fn receive_package(&self, data: &[u8]) -> BackendResult<String> {
+        self.ensure_updatable()?;
         let min_security_ver = {
             let nv = self
                 .nv
@@ -1450,6 +1455,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         stream: PackageStream,
         content_length: Option<u64>,
     ) -> BackendResult<String> {
+        self.ensure_updatable()?;
         // Check flash session state — determines how to handle this upload
         let session_state = {
             let session = self.flash_session.lock().unwrap();
@@ -1588,6 +1594,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         stream: PackageStream,
         content_length: Option<u64>,
     ) -> BackendResult<String> {
+        self.ensure_updatable()?;
         let addressed = {
             let session = self.flash_session.lock().unwrap();
             match session.as_ref() {
@@ -1755,6 +1762,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn delete_package(&self, package_id: &str) -> BackendResult<()> {
+        self.ensure_updatable()?;
         let mut packages = self.packages.lock().unwrap();
         packages
             .remove(package_id)
@@ -1765,6 +1773,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     // --- Flash ---
 
     async fn start_flash(&self) -> BackendResult<String> {
+        self.ensure_updatable()?;
         self.ensure_flash_can_start()?;
         // The target bank is NOT cleared here: what it holds is settled against
         // the manifest when it arrives (`reconcile_staging`), which keeps the
@@ -2133,6 +2142,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn finalize_flash(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         // Every execute on a node holds the node's execute lock for its whole
         // run: a node arming (below) stages its members' rows on the held
         // boot vector, and no other execute — a disable's row pin included —
@@ -2204,6 +2214,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn validate(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         // Idempotent re-validation. Accepts either pre-finalize
         // (AwaitingActivation) or post-finalize (AwaitingReboot, dual-bank)
         // — the latter lets the orchestrator down-shift to Validated for
@@ -2236,6 +2247,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn invalidate(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         // Demote a previously-validated transfer back to AwaitingActivation —
         // the orchestrator should re-call validate() before proceeding. Used
         // when the bank can't be hardware-sealed and a power cycle could
@@ -2257,6 +2269,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn activate(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         // Schedule activation. For dual-bank components the activation
         // event is the reboot — we move to AwaitingReboot and the
         // orchestrator must call ecu_reset() to complete. For single-bank
@@ -2407,6 +2420,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn ecu_reset(&self, _reset_type: u8) -> BackendResult<Option<u8>> {
+        self.ensure_updatable()?;
         // A VM reset queues the relaunch and enters Verifying; health polling
         // records the bank switch only after a fresh ready boot. Components
         // without vm-service switch the running bank directly.
@@ -2668,27 +2682,32 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // A component with no fw_meta on either bank has never been
         // OTA-written — report Initial regardless of the trial flag
         // (defends against stale NV layouts that may show !committed for
-        // never-touched slots).
-        let state = match upload_state {
-            Some(s) => s, // Transferring during firmware download
-            None => match flash_state {
-                // Reported apart from a fresh prepared update: `Failed`,
-                // although an execute may run it again.
-                None | Some(FlashState::AwaitingActivation | FlashState::Validated)
-                    if activation_incomplete =>
-                {
-                    FlashState::Failed
-                }
-                Some(s) => s,
-                None if active_meta.is_none() && previous_meta.is_none() => FlashState::Initial,
-                // A reconstructed trial still pending its node reset is awaiting
-                // that reboot: SOVDd's x-update maps AwaitingReboot → ACTIVATING
-                // and Activated → ACTIVATED_UNCOMMITTED. An observation, not a
-                // veto — the commit preflight only reads the in-memory transfer.
-                None if in_trial && pending_reset => FlashState::AwaitingReboot,
-                None if in_trial => FlashState::Activated, // trial without transfer (e.g. after restart)
-                None => FlashState::Complete,              // idle — no active update
-            },
+        // never-touched slots). A read-only component (`updates: false`) is
+        // idle here whatever the process that owns its bank is doing.
+        let state = if !self.config.updates {
+            FlashState::Complete
+        } else {
+            match upload_state {
+                Some(s) => s, // Transferring during firmware download
+                None => match flash_state {
+                    // Reported apart from a fresh prepared update: `Failed`,
+                    // although an execute may run it again.
+                    None | Some(FlashState::AwaitingActivation | FlashState::Validated)
+                        if activation_incomplete =>
+                    {
+                        FlashState::Failed
+                    }
+                    Some(s) => s,
+                    None if active_meta.is_none() && previous_meta.is_none() => FlashState::Initial,
+                    // A reconstructed trial still pending its node reset is awaiting
+                    // that reboot: SOVDd's x-update maps AwaitingReboot → ACTIVATING
+                    // and Activated → ACTIVATED_UNCOMMITTED. An observation, not a
+                    // veto — the commit preflight only reads the in-memory transfer.
+                    None if in_trial && pending_reset => FlashState::AwaitingReboot,
+                    None if in_trial => FlashState::Activated, // trial without transfer (e.g. after restart)
+                    None => FlashState::Complete,              // idle — no active update
+                },
+            }
         };
 
         // Version strings now come from each bank's signed IVD manifest
@@ -2704,7 +2723,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         let previous_version = previous_meta.as_ref().and_then(|_| version_of(rb.other()));
 
         Ok(ActivationState {
-            supports_rollback: self.config.supports_rollback,
+            supports_rollback: self.config.updates && self.config.supports_rollback,
             state,
             active_version,
             previous_version,
@@ -2726,6 +2745,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     /// after it carry it; with a session already open, the staging record
     /// the target bank keeps is renamed to it now.
     async fn note_update_id(&self, update_id: &str) -> BackendResult<()> {
+        self.ensure_updatable()?;
         self.set_update_id(Some(update_id.to_string()));
         if !self.flash_in_progress() {
             return Ok(());
@@ -2754,6 +2774,11 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     /// rolled-back component holds nothing; nor does a record without an id
     /// (a part cache).
     async fn held_updates(&self) -> BackendResult<Vec<HeldUpdate>> {
+        // A read-only component holds no update of this process's; what its
+        // bank records belongs to the process that owns it.
+        if !self.config.updates {
+            return Ok(Vec::new());
+        }
         fn letter(bank: Bank) -> String {
             match bank {
                 Bank::A => "A",
@@ -2819,6 +2844,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn commit_flash(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         self.preflight_commit()?;
         // An update staged in place is committed in place: its staged
         // manifest becomes the live one. No bank flips, nothing in NV moves,
@@ -2883,6 +2909,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn rollback_flash(&self) -> BackendResult<()> {
+        self.ensure_updatable()?;
         if !self.config.supports_rollback {
             return Err(BackendError::InvalidRequest(
                 "rollback not supported for this component".into(),
@@ -2975,6 +3002,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
     }
 
     async fn abort_flash(&self, _transfer_id: &str) -> BackendResult<()> {
+        self.ensure_updatable()?;
         // Mirror `ComponentAdapter::abort_install` exactly — the round-trip the
         // directly-wired bank/hsm engine no longer goes through. Pre-finalize
         // abort is always allowed: drop the staging session (the same shared

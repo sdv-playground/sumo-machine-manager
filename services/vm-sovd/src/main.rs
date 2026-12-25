@@ -325,6 +325,7 @@ async fn main() {
             attest_time: false,
             vm_principal: false,
             manifest_row: false,
+            updates: true,
         },
         ComponentSpec {
             id: "vm1".into(),
@@ -352,6 +353,7 @@ async fn main() {
             attest_time: false,
             vm_principal: false,
             manifest_row: false,
+            updates: true,
         },
         ComponentSpec {
             id: "vm2".into(),
@@ -379,6 +381,7 @@ async fn main() {
             attest_time: false,
             vm_principal: false,
             manifest_row: false,
+            updates: true,
         },
         ComponentSpec {
             id: "hsm".into(),
@@ -406,6 +409,7 @@ async fn main() {
             attest_time: false,
             vm_principal: false,
             manifest_row: false,
+            updates: true,
         },
     ];
 

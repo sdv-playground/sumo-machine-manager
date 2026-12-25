@@ -8,6 +8,23 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- component-factory / component-mgr / node-shell: a component spec may say `updates: false`
+  (default `true`, no change for existing configs): the component is listed and its data and
+  installed manifest are served from its bank, but this process never changes it. Every update
+  entry point, data write and fault clear answers `NotSupported` (SOVD 501 `not-supported`)
+  before touching anything (`ComponentBackend::ensure_updatable`, the one guard). It advertises
+  no `software_update`, `write_data` or `clear_faults`, `Capabilities.flash: None` (the node
+  commit/rollback skips it), no restart; its `x-ota-update-mode` carries `"updatable": false`,
+  no rollback and reset kind `none` (an updatable component's value is unchanged, without the
+  key). It is built without the start-up
+  NV repair and with `IvdBankProvider::read_only` (no start-up recovery, no activator), no
+  partition writer, manifest row, deactivator or node-coordinator membership, and a factory reset
+  neither wipes its bank dir nor lists it in the provisioned-banks manifest. `bank` / `hpc` /
+  `hsm` only — the factory refuses an `app` with `updates: false` (`validate_updates`).
+  **Host-facing:** `ComponentSpec` and `ComponentConfig` gain the public field `updates`; a host
+  that builds either with a struct literal adds `updates: true` (or uses
+  `ComponentConfig::default()`).
+
 - component-mgr / machine-contract: a single-bank component's update no longer touches its live
   bank before it is activated. The IVD provider stages payloads and the seal in `<set>/pending/`
   beside `bank_a/`. The execute first asks every refusal the NV install record could answer
