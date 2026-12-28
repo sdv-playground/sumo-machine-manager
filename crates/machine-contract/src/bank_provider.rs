@@ -129,8 +129,8 @@ pub struct StagingRecord {
     /// The parts of the manifest that were not delivered because the
     /// component holds them itself ([`HeldContent::holds`]): no file, not in
     /// `parts`, not covered by the seal. Absent (empty) in a record written
-    /// before the field existed.
-    #[serde(default)]
+    /// before the field existed, and not written while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<StagedPart>,
     /// The bank is sealed over exactly `parts` and not yet activated: the
     /// update is prepared. Absent (`false`) in a record written before the

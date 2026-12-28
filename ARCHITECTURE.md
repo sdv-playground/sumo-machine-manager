@@ -752,7 +752,16 @@ payload and is noted as `held` in the staging record; an error means the payload
 held is sealed over an empty inventory, and `activate` is handed only the delivered files; the
 activator must decide again what its device holds. After the promotion `bank_a/` keeps the
 manifest and signature and loses the payload files the manifest names; the removal is repeated
-at start. `verify_bank_crypto` therefore does not apply to that live bank.
+at start. `verify_bank_crypto` therefore does not apply to that live bank. Only an install sealed
+under held content loses files: the seal records its manifest's SHA-256 in `<set>/held-<bank>`,
+beside the bank, and a bank whose manifest is not named there (installed before the component
+opted in, or at the factory) is never touched. Nor is anything but a regular file inside the bank
+dir, reached without a symlink, or the manifest pair itself, whatever the inventory names. A
+staging record with `held` parts is not sealed for a component without `held_content()`.
+
+The component is asked for its report by one caller at a time, with no lock held. Others are
+meanwhile given its last answer when it is under 30 s old, else `unavailable`; an activation, commit
+or rollback drops the last answer without waiting, and an answer under way across it is discarded.
 
 **A component that switches itself.** When that `HeldContent` also has a `switch()`
 (`OwnSwitch`), the component is configured with two banks and rollback, and is an A/B component
@@ -762,7 +771,7 @@ any A/B component; the boot vector has no row for it, and its provider is given 
 | Step | What happens |
 |---|---|
 | Manifest upload | `running()` is asked; an error refuses the update. The target is the other bank: NV's committed bank is set to the running one first if they differ (`ota::follow_running_bank`) |
-| Execute | NV install (in trial), activator on the bank dir, `switch(target)`; not part of the node arming. An error rolls NV's row back as for a failed activator. Then the payload files go; the transfer is `Activated` |
+| Execute | NV install (in trial), activator on the bank dir, `switch(target)`; not part of the node arming. An error rolls NV's row back as for a failed activator; when NV cannot be written, the execute's error says both. Then the payload files go; the transfer is `Activated` |
 | Commit | `commit()`, then NV. Refused when the component runs another bank than the trial's |
 | Rollback | `rollback(previous)`, then NV, then the trial bank's dir is wiped |
 | Start | In trial and `running()` is the trial bank: still in trial. The other bank: NV rolled back, logged. Error: nothing changes. Committed and the other bank: logged only |

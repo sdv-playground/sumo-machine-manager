@@ -44,6 +44,10 @@ use crate::ota;
 /// the component is asked anew (an activation drops it at once).
 const HELD_REPORT_TTL: Duration = Duration::from_secs(5);
 
+/// How old that report may be when it is served while the component is being
+/// asked anew.
+const HELD_REPORT_STALE: Duration = Duration::from_secs(30);
+
 /// A component's last answer: what it reports it holds and, of one that
 /// switches itself, the bank it runs (`None`: any other, or it could not say).
 #[derive(Clone)]
@@ -52,8 +56,16 @@ struct HeldAnswer {
     running: Option<Bank>,
 }
 
-/// A component's last answer and when it was given.
-type HeldReportCache = Option<(Instant, HeldAnswer)>;
+#[derive(Default)]
+struct HeldReportCache {
+    /// The component's last answer and when it was given.
+    last: Option<(Instant, HeldAnswer)>,
+    /// A caller is asking the component now.
+    asking: bool,
+    /// How often the last answer was forgotten: an answer asked for before
+    /// the latest is not kept.
+    forgotten: u64,
+}
 
 /// The IVD/A-B [`BankProvider`]: signed CBOR manifest in a bank dir, optional
 /// activator, NV boot-state + boot selector. Backs VMs, host-os and hsm bank
@@ -123,7 +135,7 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     read_only: bool,
     /// The last answer of the component that holds its content itself — an
     /// error too, so a component that is down is not asked on every poll.
-    /// Locked while the component is asked: one question at a time.
+    /// Never locked while the component is asked.
     held_report: Mutex<HeldReportCache>,
     /// Test seam: fails a single-bank activation at a step boundary.
     #[cfg(test)]
@@ -285,7 +297,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             node_boot_id: None,
             manifest_row: false,
             read_only: false,
-            held_report: Mutex::new(None),
+            held_report: Mutex::default(),
             #[cfg(test)]
             step_hook: None,
         }
@@ -297,6 +309,13 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     pub(crate) fn with_step_hook(mut self, hook: StepHook) -> Self {
         self.step_hook = Some(hook);
         self
+    }
+
+    /// Test seam: the component's last answer was given `by` earlier.
+    #[cfg(test)]
+    pub(crate) fn age_held_answer(&self, by: Duration) {
+        let mut cache = self.held_report.lock().unwrap();
+        cache.last.as_mut().expect("an answer").0 -= by;
     }
 
     /// Inject the crypto handle (e.g. the host's shared link-B `LinkBClient`, or
@@ -345,8 +364,16 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     pub(crate) fn banks_for(&self, reset_kind: ResetKind) -> Option<ComponentBanks> {
         // Unverified manifest reads only (`read_bank`): this backs a status
         // poll, so it reports what each bank records, never re-hashes payloads.
-        let mut active = self.read_bank(self.active_bank());
-        let inactive = if let Some(report) = self.held_report() {
+        // One answer of the component for both, the bank it runs and what it
+        // holds: a second could be another.
+        let held = self.held_answer();
+        let mut active = self.read_bank(match &held {
+            Some(answer) if self.own_switch().is_some() => answer
+                .running
+                .unwrap_or_else(|| self.fallback_target_active()),
+            _ => self.active_bank(),
+        });
+        let inactive = if let Some(report) = held.map(|answer| answer.report) {
             // The component answers for its content, both of its banks; the
             // manifest here only for what the engine knows. No answer: no
             // images, never the manifest's.
@@ -946,16 +973,66 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .map(|set| set.join(STAGING_DIR).join(bank_dir_name(bank)))
     }
 
+    /// Record, durably, that the install `dir` was just sealed for (`bank`, or
+    /// its `pending/`) is made under held content: the digest of its manifest
+    /// in [`held_marker_path`]. The installed update of `bank` keeps its own
+    /// entry, so both stand until the promotion.
+    pub(crate) fn mark_held_install(&self, bank: Bank, dir: &Path) -> Result<(), BankError> {
+        use std::io::Write;
+        let Some(set) = self.set_dir() else {
+            return Ok(());
+        };
+        let digest = |dir: &Path| hsm::ivd::manifest_digest(dir).map(|(_, sha)| hex::encode(sha));
+        let sealed =
+            digest(dir).map_err(|e| BankError::Failed(format!("mark held install: {e}")))?;
+        let mut marker = format!("{sealed}\n");
+        if let Some(live) = self
+            .target_bank_dir(bank)
+            .filter(|live| live != dir && self.is_held_install(bank))
+            .and_then(|live| digest(&live).ok())
+        {
+            marker.push_str(&format!("{live}\n"));
+        }
+        let path = held_marker_path(&set, bank);
+        let tmp = path.with_extension("tmp");
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(marker.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(sync_dir(&set)?)
+    }
+
+    /// Whether the update installed in `bank` was sealed under held content
+    /// ([`mark_held_install`](Self::mark_held_install)): the marker names its
+    /// manifest. `false` for one installed before the component opted in, and
+    /// for a factory bank.
+    fn is_held_install(&self, bank: Bank) -> bool {
+        let (Some(set), Some(live)) = (self.set_dir(), self.target_bank_dir(bank)) else {
+            return false;
+        };
+        let marker = match std::fs::read_to_string(held_marker_path(&set, bank)) {
+            Ok(marker) => marker,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => {
+                tracing::warn!(component = %self.component_id, bank = ?bank, error = %e, "held-install marker unreadable — treated as absent");
+                return false;
+            }
+        };
+        hsm::ivd::manifest_digest(&live)
+            .is_ok_and(|(_, sha)| marker.lines().any(|line| line == hex::encode(sha)))
+    }
+
     /// A component that holds its content itself needs the payload files only
     /// until its activation is installed: remove from `bank`, the one it now
     /// runs, the files its manifest names, keeping manifest and signature.
     /// Repeatable: run after every promotion (or switch) and at start, so a
     /// cut (or a file that could not be removed, logged) is made up for. Any
-    /// other component: nothing.
+    /// other component, or a bank not installed under held content
+    /// ([`is_held_install`](Self::is_held_install)): nothing.
     fn drop_held_payloads(&self, bank: Bank) {
         let Some(live) = self
             .target_bank_dir(bank)
-            .filter(|_| self.held_content().is_some())
+            .filter(|_| self.held_content().is_some() && self.is_held_install(bank))
         else {
             return;
         };
@@ -964,11 +1041,18 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         };
         let files = &installed.manifest.files;
         for f in files.iter().filter(|f| !hsm::ivd::is_disabled_record(f)) {
-            match std::fs::remove_file(live.join(&f.relative_path)) {
+            let path = match removable_payload(&live, &f.relative_path) {
+                Ok(Some(path)) => path,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::error!(component = %self.component_id, file = %f.relative_path, error = %e, "inventory entry not removed");
+                    continue;
+                }
+            };
+            match std::fs::remove_file(path) {
                 Ok(()) => {
                     tracing::info!(component = %self.component_id, file = %f.relative_path, "payload removed — the component holds it")
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     tracing::warn!(component = %self.component_id, file = %f.relative_path, error = %e, "payload not removed — the next start retries")
                 }
@@ -1545,15 +1629,34 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// [`HELD_REPORT_TTL`]. `None` for a component without held content. One
     /// that switches itself and does not say which bank it runs reports
     /// nothing: its report could not be put to a bank.
+    ///
+    /// One caller asks at a time, with nothing locked. Any other meanwhile
+    /// gets the last answer up to [`HELD_REPORT_STALE`], else `Unavailable`,
+    /// at once. An answer given across a
+    /// [`forget_held_answer`](Self::forget_held_answer) may be from before the
+    /// change that caused it: dropped, `Unavailable` to its caller.
     fn held_answer(&self) -> Option<HeldAnswer> {
         let content = self.held_content()?;
-        let mut cache = self.held_report.lock().expect("held_report poisoned");
-        if let Some((_, answer)) = cache
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < HELD_REPORT_TTL)
-        {
-            return Some(answer.clone());
-        }
+        let unavailable = |why: &str| HeldAnswer {
+            report: Err(HeldContentError::Unavailable(why.into())),
+            running: None,
+        };
+        let forgotten = {
+            let mut cache = self.held_report.lock().expect("held_report poisoned");
+            let limit = if cache.asking {
+                HELD_REPORT_STALE
+            } else {
+                HELD_REPORT_TTL
+            };
+            if let Some((_, answer)) = cache.last.as_ref().filter(|(at, _)| at.elapsed() < limit) {
+                return Some(answer.clone());
+            }
+            if cache.asking {
+                return Some(unavailable("asked, no answer yet"));
+            }
+            cache.asking = true;
+            cache.forgotten
+        };
         let running = self.own_switch().map(|s| s.running()).transpose();
         let answer = match running {
             Ok(running) => HeldAnswer {
@@ -1568,13 +1671,21 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         if let Err(e) = &answer.report {
             tracing::warn!(component = %self.component_id, error = %e, "the component does not answer for its content");
         }
-        *cache = Some((Instant::now(), answer.clone()));
+        let mut cache = self.held_report.lock().expect("held_report poisoned");
+        cache.asking = false;
+        if cache.forgotten != forgotten {
+            return Some(unavailable("it changed while it was asked"));
+        }
+        cache.last = Some((Instant::now(), answer.clone()));
         Some(answer)
     }
 
-    /// The component's last answer no longer holds: it is asked again.
+    /// The component's last answer no longer holds, nor does one it is giving
+    /// now: it is asked again. Does not wait for the component.
     fn forget_held_answer(&self) {
-        *self.held_report.lock().expect("held_report poisoned") = None;
+        let mut cache = self.held_report.lock().expect("held_report poisoned");
+        cache.last = None;
+        cache.forgotten += 1;
     }
 
     /// Settle a single-bank activation that did not complete, by what the set
@@ -1704,9 +1815,9 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
              the update is sent again"
         );
         self.drop_staging_record();
-        // A component that holds its content itself: no files in its bank is
-        // how it stands, not a sign of the older layout.
-        if self.held_content().is_some() {
+        // Installed under held content: no files in the bank is how it stands,
+        // not a sign of the older layout.
+        if self.is_held_install(Bank::A) {
             return;
         }
         let Ok(installed) = hsm::ivd::read_manifest_unverified(live) else {
@@ -2080,6 +2191,21 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // step that used to sit right before `ivd_sign_staged_bank` at every
         // engine call site. A file bank's sizes come from its files, so the
         // names are all the seal reads here.
+        // Parts the component holds itself have no file: the seal attests the
+        // delivered files only, and a set of nothing but held parts is sealed
+        // over an empty inventory (its gen, identity and update id). A
+        // component that no longer answers for its content cannot vouch for
+        // parts an earlier staging recorded as held.
+        let held = self
+            .read_staging_record(bank)
+            .is_some_and(|r| !r.held.is_empty());
+        if held && self.held_content().is_none() {
+            return Err(BankError::Failed(format!(
+                "{}: the staged update counts parts as held by the component, which does not hold \
+                 its content itself — not sealed; send the update again",
+                self.dir_name
+            )));
+        }
         let names: Vec<String> = required.iter().map(|p| p.name.clone()).collect();
         self.seed_target_from_active(bank, &names)?;
 
@@ -2096,12 +2222,6 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             );
             return Ok(());
         }
-        // Parts the component holds itself have no file: the seal attests the
-        // delivered files only, and a set of nothing but held parts is sealed
-        // over an empty inventory (its gen, identity and update id).
-        let held = self
-            .read_staging_record(bank)
-            .is_some_and(|r| !r.held.is_empty());
         if bank_dir_is_payload_empty(&bank_dir) && !held {
             tracing::debug!(
                 bank_dir = %bank_dir.display(),
@@ -2175,6 +2295,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             gen,
             "ivd sign OK",
         );
+        if self.held_content().is_some() {
+            self.mark_held_install(bank, &bank_dir)?;
+        }
         self.seal_staging(bank);
         Ok(())
     }
@@ -2735,6 +2858,13 @@ fn staging_record_path(set_dir: &Path, bank: Bank) -> PathBuf {
     set_dir.join(format!("staging-{}.cbor", bank_dir_name(bank)))
 }
 
+/// `<set>/held-<bank>` — the installs of `bank` made under held content, one
+/// manifest SHA-256 a line. Beside the bank, never inside it: the bank dir is
+/// what the seal attests and the activator is handed.
+fn held_marker_path(set_dir: &Path, bank: Bank) -> PathBuf {
+    set_dir.join(format!("held-{}", bank_dir_name(bank)))
+}
+
 /// fsync `dir` — its entries (a rename into it, a file created in it).
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
@@ -2780,6 +2910,46 @@ pub fn wipe_staging(set_dir: &Path) -> std::io::Result<()> {
         tracing::debug!(dir = %set_dir.display(), error = %e, "staging wipe dir fsync skipped");
     }
     Ok(())
+}
+
+/// The file an inventory entry names under `bank_dir`, for its removal.
+/// `Ok(None)`: there is none. The inventory is read unverified, so an entry
+/// that names the manifest pair, or anything but a regular file inside
+/// `bank_dir` reached without a symlink, is refused.
+fn removable_payload(bank_dir: &Path, relative_path: &str) -> std::io::Result<Option<PathBuf>> {
+    let refused = |why| Err(std::io::Error::other(why));
+    let relative = Path::new(relative_path);
+    if [hsm::ivd::IVD_MANIFEST_FILE, hsm::ivd::IVD_SIGNATURE_FILE]
+        .iter()
+        .any(|name| relative == Path::new(name))
+    {
+        return refused("refused: names the manifest or its signature");
+    }
+    let mut components = relative.components().peekable();
+    if components.peek().is_none()
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return refused("refused: not a path inside the bank directory");
+    }
+    let mut path = bank_dir.to_path_buf();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta.file_type(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let expected = match components.peek() {
+            Some(_) => kind.is_dir(),
+            None => kind.is_file(),
+        };
+        if !expected {
+            return refused("refused: not a regular file inside the bank directory");
+        }
+    }
+    Ok(Some(path))
 }
 
 /// `true` if `bank_dir` has no files that IVD signing would attest to. Skips

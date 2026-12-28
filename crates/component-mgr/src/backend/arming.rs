@@ -529,9 +529,27 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     error = %e,
                     "bank activation failed during finalize — rolling back"
                 );
-                let mut nv = self.nv_write()?;
-                let _ = ota::rollback(&mut *nv, self.bank_set);
+                let rolled = self.nv_write().and_then(|mut nv| {
+                    match ota::rollback(&mut *nv, self.bank_set) {
+                        // Not in trial: the install above was not
+                        // recorded, there is nothing to put back.
+                        Ok(_) | Err(ota::OtaError::NotInTrial) => Ok(()),
+                        Err(e) => Err(map_ota_error(e)),
+                    }
+                });
                 self.arm_installed.store(false, Ordering::SeqCst);
+                if let Err(nv_err) = rolled {
+                    tracing::error!(
+                        bank_set = ?self.bank_set,
+                        bank = ?wrote_to,
+                        error = %nv_err,
+                        "NV could not be put back after the failed activation — it still records the bank as active, in trial"
+                    );
+                    return Err(BackendError::Internal(format!(
+                        "bank activation failed: {e}; NV could not be put back, it still records \
+                         bank {wrote_to:?} in trial: {nv_err}"
+                    )));
+                }
                 return Err(BackendError::Internal(format!(
                     "bank activation failed: {e}"
                 )));

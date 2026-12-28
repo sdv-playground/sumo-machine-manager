@@ -21,9 +21,12 @@ what a consumer has to touch when it moves its pin.
     the kept manifest says; asked for again after an activation and at most every 5 s. On `/v1`
     the entry says `"content": "component"`, or `"unavailable"` when the component could not be
     asked, and then lists no images. A part whose content it does not know is not listed:
-    every image has its `size` and `sha256`, as before;
+    every image has its `size` and `sha256`, as before. While one caller waits for the component,
+    others get its last answer (under 30 s old) or `unavailable` at once;
   - once an activation is installed, the payload files its manifest names are removed from the
     live bank; manifest and signature stay. A cut before that is made up for at the next start.
+    A bank installed before the component opted in, or at the factory, keeps its files: the seal
+    marks an install made under held content in `<set>/held-<bank>`.
 - machine-contract / machine-mgr / component-mgr / component-factory: such a component can also
   switch between its two banks itself (`HeldContent::switch()`, default `None`, returning an
   `OwnSwitch`: `running`, `switch`, `commit`, `rollback`). It is then configured with two banks and
@@ -46,9 +49,11 @@ what a consumer has to touch when it moves its pin.
   a component with a switch that is configured with one bank or without rollback.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
   carries `needs`: the names of the parts still to be sent (empty when everything is there).
+- component-mgr: when an activation fails and NV cannot be put back on the previous bank, the
+  execute's error says so too, for any two-bank component (it was dropped before).
 
-  Host-facing: `StagingRecord` has a new field `held` (`Vec::new()` in a literal; a record
-  without it reads as empty). A type wrapping a `BankActivator`, `BankProvider` or `Component`
+  Host-facing: `StagingRecord` has a new field `held` (`Vec::new()` in a literal; not written
+  while empty, and a record without it reads as empty). A type wrapping a `BankActivator`, `BankProvider` or `Component`
   must forward the new defaulted methods (`held_content`; `held_content` and `held_report`;
   `held_report`, `staged_needs` and `owns_switch`), or the opt-in is lost. The live bank of such
   a component has no files to verify: do not run a launch verify on it. A boot stage that counts

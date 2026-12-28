@@ -5,6 +5,7 @@
 // ===========================================================================
 use super::super::*;
 use super::in_place_tests::{manifest_for, push_manifest, stream_of, Canned, Node, SECVER};
+use super::single_bank_steps_tests::Rig;
 use crate::component_adapter::ComponentAdapter;
 use crate::sovd::routes::{run_verdict, Verdict, VerdictOutcome};
 use machine_mgr::node_update::MemberState;
@@ -15,6 +16,8 @@ use machine_mgr::{
 use nv_store::block::MemBlockDevice;
 use nv_store::slots;
 use sha2::{Digest, Sha256};
+use std::sync::mpsc;
+use std::time::Duration;
 
 const SET: BankSet = slots::RT;
 const KERNEL: (&str, &[u8]) = ("kernel", b"the kernel");
@@ -42,6 +45,10 @@ struct State {
     calls: Vec<String>,
     /// The files each activation was handed.
     handed: Vec<String>,
+    /// Set by a `switch` that fails: NV writes fail from then on.
+    nv_fails: Option<Arc<AtomicBool>>,
+    /// The next `report` says it was asked, and answers when told to.
+    gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 /// A device with two banks and a switch of its own.
@@ -83,7 +90,17 @@ impl Device {
             fails: None,
             calls: Vec::new(),
             handed: Vec::new(),
+            nv_fails: None,
+            gate: None,
         })))
+    }
+
+    /// Hold the next `report` back: `(asked, answer)`.
+    fn hold_report(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (asked, was_asked) = mpsc::channel();
+        let (answer, may_answer) = mpsc::channel();
+        self.0.lock().unwrap().gate = Some((asked, may_answer));
+        (was_asked, answer)
     }
 
     fn set_fails(&self, call: Option<Fails>) {
@@ -106,6 +123,9 @@ impl Device {
         let mut s = self.0.lock().unwrap();
         s.calls.push(call);
         if s.fails == Some(fails) {
+            if let Some(nv_fails) = &s.nv_fails {
+                nv_fails.store(true, Ordering::SeqCst);
+            }
             return Err(HeldContentError::Failed(format!("{fails:?} fails")));
         }
         Ok(())
@@ -145,11 +165,18 @@ impl HeldContent for Device {
     }
 
     fn report(&self) -> Result<HeldReport, HeldContentError> {
-        let s = self.0.lock().unwrap();
-        Ok(HeldReport {
+        let mut s = self.0.lock().unwrap();
+        let report = HeldReport {
             active: s.banks[index(s.running)].clone(),
             inactive: Some(s.banks[index(s.running.other())].clone()),
-        })
+        };
+        let gate = s.gate.take();
+        drop(s);
+        if let Some((asked, may_answer)) = gate {
+            asked.send(()).unwrap();
+            may_answer.recv().unwrap();
+        }
+        Ok(report)
     }
 
     fn switch(&self) -> Option<&dyn OwnSwitch> {
@@ -180,10 +207,10 @@ impl OwnSwitch for Device {
     }
 }
 
-/// The component `nad` over `device`, as the node starts it: its provider is
-/// offered the node's boot vector like any other component's.
-fn nad(node: &Node, device: &Arc<Device>) -> Backend {
-    let provider = IvdBankProvider::new(
+/// The provider of `nad` over `device`: offered the node's boot vector like
+/// any other component's.
+fn nad_provider(node: &Node, device: &Arc<Device>) -> IvdBankProvider<MemBlockDevice> {
+    IvdBankProvider::new(
         node.nv.clone(),
         SET,
         false,
@@ -194,7 +221,12 @@ fn nad(node: &Node, device: &Arc<Device>) -> Backend {
         Some(node.selector.clone()),
     )
     .with_hsm_crypto(node.crypto.clone())
-    .with_component_id("nad");
+    .with_component_id("nad")
+}
+
+/// The component `nad` over `device`, as the node starts it.
+fn nad(node: &Node, device: &Arc<Device>) -> Backend {
+    let provider = nad_provider(node, device);
     let backend = Arc::new(
         ComponentBackend::with_options(
             SET,
@@ -394,6 +426,140 @@ async fn a_failed_switch_leaves_no_trial() {
     device.set_fails(None);
     b.finalize_flash().await.unwrap();
     assert_eq!((device.runs(), row(&node)), (Bank::B, (Bank::B, false)));
+}
+
+/// NV cannot be written after the switch failed: the execute's error says
+/// both. The next start records what the component runs.
+#[tokio::test]
+async fn a_failed_switch_says_when_nv_could_not_be_put_back() {
+    let rig = Rig::new();
+    let images = rig.tmp.path().join("images");
+    let device = Device::new(&[KERNEL]);
+    let provider = || {
+        let sim = || hsm_sim_backend::SimHsm::new(rig.keystore());
+        IvdBankProvider::new(
+            rig.nv.clone(),
+            SET,
+            false,
+            Some(images.clone()),
+            "nad".into(),
+            Some(Arc::new(Mutex::new(sim()))),
+            Some(device.clone()),
+            None,
+        )
+        .with_hsm_crypto(Arc::new(sim()))
+    };
+    let b = ComponentBackend::with_options(
+        SET,
+        rig.nv.clone(),
+        Arc::new(Canned {
+            secver: SECVER,
+            release: "2.0",
+        }),
+        ComponentConfig::default(),
+        None,
+        Some(images.clone()),
+        None,
+    )
+    .with_id("nad".into())
+    .with_bank_provider(Arc::new(provider()));
+    b.start_flash().await.unwrap();
+    b.receive_package_stream(stream_of(manifest_for("nad", &[KERNEL])), None)
+        .await
+        .unwrap();
+    device.set_fails(Some(Fails::Switch));
+    device.0.lock().unwrap().nv_fails = Some(rig.nv_fails.clone());
+
+    let e = b.finalize_flash().await.expect_err("fails").to_string();
+
+    assert!(e.contains("Switch fails"), "{e}");
+    assert!(e.contains("NV could not be put back"), "{e}");
+    assert!(e.contains("injected NV write failure"), "{e}");
+    let row = || {
+        let s = crate::ota::status(&rig.nv.lock().unwrap(), SET).unwrap();
+        (s.active_bank, s.committed)
+    };
+    assert_eq!(row(), (Bank::B, false));
+    rig.nv_fails.store(false, Ordering::SeqCst);
+    provider();
+    assert_eq!(row(), (Bank::A, true));
+}
+
+/// Run `f` on a thread of its own; it must not wait for the component.
+fn promptly<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(Duration::from_secs(20)).expect("waits")
+}
+
+/// While the component does not answer one caller, another is told so at once
+/// and an activation goes through. What it then answers is from before the
+/// activation: not reported, not kept.
+#[test]
+fn a_component_that_does_not_answer_blocks_nobody_else() {
+    let node = Node::new("own-hangs");
+    let device = Device::new(&[KERNEL]);
+    let p = Arc::new(nad_provider(&node, &device));
+    let (asked, answer) = device.hold_report();
+    let first = std::thread::spawn({
+        let p = p.clone();
+        move || p.banks().unwrap()
+    });
+    asked.recv().unwrap();
+
+    let q = p.clone();
+    let (banks, report) = promptly(move || (q.banks().unwrap(), q.held_report().unwrap()));
+    assert_eq!(banks.active.bank, Bank::A);
+    assert!(banks.active.images.is_empty() && banks.inactive.is_none());
+    assert!(matches!(report, Err(HeldContentError::Unavailable(_))));
+    let q = p.clone();
+    promptly(move || q.activate(Bank::B)).unwrap();
+
+    answer.send(()).unwrap();
+    let first = first.join().unwrap();
+    assert!(first.active.images.is_empty() && first.inactive.is_none());
+    let banks = p.banks().unwrap();
+    assert_eq!(banks.active.bank, Bank::B);
+    assert_eq!(banks.active.images["kernel"], entry(KERNEL.1));
+}
+
+/// The last answer stands in for one being asked for, for a while.
+#[test]
+fn the_last_answer_is_served_while_the_component_is_asked() {
+    let node = Node::new("own-slow");
+    let device = Device::new(&[KERNEL]);
+    let p = Arc::new(nad_provider(&node, &device));
+    let last = p.held_report().unwrap().unwrap();
+    p.age_held_answer(Duration::from_secs(6));
+    let (asked, answer) = device.hold_report();
+    let first = std::thread::spawn({
+        let p = p.clone();
+        move || p.held_report().unwrap()
+    });
+    asked.recv().unwrap();
+
+    let q = p.clone();
+    assert_eq!(promptly(move || q.held_report().unwrap()), Ok(last.clone()));
+    p.age_held_answer(Duration::from_secs(30));
+    let q = p.clone();
+    promptly(move || q.held_report().unwrap()).expect_err("too old");
+
+    answer.send(()).unwrap();
+    assert_eq!(first.join().unwrap(), Ok(last.clone()));
+    assert_eq!(p.held_report().unwrap(), Ok(last));
+}
+
+/// A bank written before the component held its content itself, a factory
+/// one, keeps its files.
+#[test]
+fn a_factory_bank_keeps_its_files() {
+    let node = Node::new("own-factory");
+    let bank_a = node.images().join("nad/bank_a");
+    std::fs::create_dir_all(&bank_a).unwrap();
+    std::fs::write(bank_a.join("rootfs"), ROOTFS.1).unwrap();
+    hsm::ivd::sign_bank_crypto(node.crypto.as_ref(), &bank_a, 1, Default::default()).unwrap();
+    nad(&node, &Device::new(&[]));
+    assert_eq!(files_in(&bank_a), [PAIR[0], PAIR[1], "rootfs"]);
 }
 
 #[tokio::test]

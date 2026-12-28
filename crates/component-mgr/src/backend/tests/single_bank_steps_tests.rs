@@ -57,7 +57,7 @@ pub(super) type SharedNv = Arc<Mutex<NvStore<FlakyDev>>>;
 pub(super) struct Rig {
     pub(super) tmp: tempfile::TempDir,
     pub(super) nv: SharedNv,
-    nv_fails: Arc<AtomicBool>,
+    pub(super) nv_fails: Arc<AtomicBool>,
     activator: Arc<Activator>,
 }
 
@@ -148,7 +148,7 @@ impl Rig {
         self.tmp.path().join("images").join("rt")
     }
 
-    fn keystore(&self) -> PathBuf {
+    pub(super) fn keystore(&self) -> PathBuf {
         use hsm::payload::*;
         let ks_dir = self.tmp.path().join("keystore");
         if !ks_dir.exists() {
@@ -874,6 +874,187 @@ async fn a_cut_before_the_payload_removal_is_completed_at_restart() {
     let p = rig.provider(None);
     assert_eq!(installed(&p), Some((2, sha(b"new firmware"))));
     assert_eq!(p.staging_record(Bank::A).unwrap(), None);
+}
+
+/// A bank installed before the component opted in keeps its payload files,
+/// at every start and beside an update staged under held content; that update
+/// then loses its own once it is installed.
+#[tokio::test]
+async fn a_bank_installed_before_the_opt_in_keeps_its_files() {
+    let rig = Rig::new();
+    rig.install(b"old firmware", 1).await;
+    assert!(rig.activator.held.set(FakeDevice::default()).is_ok());
+    let full = [PART, PAIR[0], PAIR[1]];
+
+    rig.provider(None);
+    assert_eq!(rig.live_files(), full);
+
+    let b = rig.backend(2, rig.provider(None));
+    upload(&b, b"new firmware").await;
+    drop(b);
+    let p = rig.provider(None);
+    assert_eq!(rig.live_files(), full);
+
+    let b = rig.backend(2, p);
+    upload(&b, b"newer firmware").await;
+    b.finalize_flash().await.unwrap();
+    assert_eq!(rig.live_files(), PAIR);
+}
+
+/// An opted-in component's bank with files missing is only taken for how it
+/// stands when it was installed under held content; the older layout's trace
+/// is judged as for any component otherwise.
+#[tokio::test]
+async fn an_unmarked_bank_without_its_files_is_judged_as_the_older_layout() {
+    let rig = Rig::new();
+    rig.install(b"old firmware", 1).await;
+    assert!(rig.activator.held.set(FakeDevice::default()).is_ok());
+    let p = rig.provider(None);
+    send_manifest(&rig.backend(2, p), &[KERNEL]).await;
+    std::fs::remove_dir_all(rig.set().join("pending")).unwrap();
+    std::fs::remove_file(rig.set().join("bank_a").join(PART)).unwrap();
+    assert_eq!(installed(&rig.provider(None)), None);
+}
+
+/// The installed bank keeps its marker while the next update is sealed.
+#[tokio::test]
+async fn an_installed_bank_keeps_its_marker_beside_a_sealed_update() {
+    let rig = Rig::holding(&[KERNEL]);
+    rig.install(b"old firmware", 1).await;
+    send_manifest(&rig.backend(2, rig.provider(None)), &[KERNEL]).await;
+    let file = rig.set().join("bank_a").join(PART);
+    // As if its removal had failed.
+    std::fs::write(&file, b"old firmware").unwrap();
+    rig.provider(None);
+    assert!(!file.exists());
+}
+
+/// The inventory is read unverified: an entry that leaves the bank dir, by
+/// its path or through a symlink, or names the manifest pair removes nothing;
+/// the other files go, a nested one too.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_payload_removal_stays_inside_the_bank() {
+    use std::os::unix::fs::symlink;
+    let rig = Rig::holding(&[]);
+    rig.install(b"old firmware", 1).await;
+    let live = rig.set().join("bank_a");
+    let outside = rig.tmp.path().join("outside");
+    std::fs::create_dir_all(outside.join("dir")).unwrap();
+    let absolute = outside.join("absolute");
+    let kept = [
+        rig.set().join("beside"),
+        absolute.clone(),
+        outside.join("target"),
+        outside.join("dir/inner"),
+    ];
+    for file in &kept {
+        std::fs::write(file, b"outside").unwrap();
+    }
+    symlink(outside.join("target"), live.join("link")).unwrap();
+    symlink(outside.join("dir"), live.join("linkdir")).unwrap();
+    std::fs::create_dir(live.join("nested")).unwrap();
+    std::fs::write(live.join("nested/part"), b"payload").unwrap();
+    std::fs::write(live.join("part"), b"payload").unwrap();
+
+    let mut manifest = hsm::ivd::read_manifest_unverified(&live).unwrap().manifest;
+    manifest.files = [
+        "../beside",
+        "nested/../../beside",
+        absolute.to_str().unwrap(),
+        "link",
+        "linkdir/inner",
+        "nested",
+        "",
+        PAIR[0],
+        PAIR[1],
+        "./ivd-manifest.cbor",
+        "nested/part",
+        "part",
+    ]
+    .iter()
+    .map(|name| hsm::ivd::IvdFile {
+        relative_path: name.to_string(),
+        sha256: sha(b"payload").to_vec(),
+        size: 7,
+    })
+    .collect();
+    let bytes = hsm::ivd::encode_manifest(&manifest).unwrap();
+    std::fs::write(live.join(PAIR[0]), bytes).unwrap();
+    rig.provider(None)
+        .mark_held_install(Bank::A, &live)
+        .unwrap();
+
+    rig.provider(None);
+
+    for file in &kept {
+        assert_eq!(std::fs::read(file).unwrap(), b"outside", "{file:?}");
+    }
+    assert_eq!(
+        rig.live_files(),
+        [PAIR[0], PAIR[1], "link", "linkdir", "nested"]
+    );
+    assert!(!live.join("nested/part").exists());
+}
+
+/// A staging record names `held` only when parts are held: any other
+/// component's is written as before the field existed.
+#[tokio::test]
+async fn a_record_without_held_parts_does_not_name_them() {
+    let fields = |rig: &Rig| -> Vec<String> {
+        let bytes = std::fs::read(rig.set().join("staging-bank_a.cbor")).unwrap();
+        let value: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        value
+            .into_map()
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key.into_text().unwrap())
+            .collect()
+    };
+    let rig = Rig::new();
+    upload(&rig.backend(1, rig.provider(None)), b"firmware").await;
+    assert_eq!(
+        fields(&rig),
+        [
+            "version",
+            "update_id",
+            "node_boot_id",
+            "started_unix",
+            "parts",
+            "sealed",
+            "activating"
+        ]
+    );
+    let rig = Rig::holding(&[KERNEL]);
+    send_manifest(&rig.backend(1, rig.provider(None)), &[KERNEL]).await;
+    assert!(fields(&rig).contains(&"held".to_string()));
+}
+
+/// Parts recorded as held by a component that no longer answers for its
+/// content: the update is not sealed; sent again, every part is needed.
+#[tokio::test]
+async fn held_parts_without_held_content_are_not_sealed() {
+    let holding = Rig::holding(&[KERNEL]);
+    let p = holding.provider(None);
+    send_manifest(&holding.backend(1, p.clone()), &[KERNEL]).await;
+    let record = p.staging_record(Bank::A).unwrap().unwrap();
+    assert_eq!(record.held.len(), 1);
+
+    let rig = Rig::new();
+    let p = rig.provider(None);
+    std::fs::create_dir_all(rig.set().join("pending")).unwrap();
+    p.write_staging_record(Bank::A, Some(&record)).unwrap();
+    let e = p
+        .seal(Bank::A, Default::default(), 1, &[])
+        .expect_err("not sealed");
+    assert!(e.to_string().contains("send the update again"), "{e}");
+    assert_eq!(files_in(&rig.set().join("pending")), [""; 0]);
+
+    let b = rig.backend(1, p.clone());
+    send_manifest(&b, &[KERNEL]).await;
+    assert_eq!(b.staged_needs(), Some(vec!["kernel".into()]));
+    send_part(&b, KERNEL).await;
+    assert!(p.staging_record(Bank::A).unwrap().unwrap().sealed);
 }
 
 /// A new manifest that finishes an owed promotion keeps a part the promoted
