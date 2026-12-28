@@ -114,8 +114,9 @@ for a component that holds its content itself: `component` means `active` and `i
 the component's own report of its two banks, where a part whose content it does not know is not
 listed; `unavailable` means it could not be asked, and no images are listed. With `component`,
 each bank carries `manifest`, what the manifest stored with its content is worth: `signed` (it
-verifies and the bank holds every part it names; `images` are those parts), `unsigned` (a factory
-one), `none`, or `invalid` (it does not verify or does not match the bank; no images are listed),
+verifies, is for this component and the bank holds every part it names; `images` are those parts),
+`unsigned` (a factory one), `none`, or `invalid` (it does not verify, is for another component,
+names no part or does not match the bank; no images are listed),
 and with the first two `version`, its version label, when it has one. A component that
 also switches between its banks itself is in trial as soon as its update is executed: it owes no
 restart, and the node verdict settles it.
@@ -224,6 +225,14 @@ verdict. Before that reboot a new flash joins the armed step.
 Vendor DATA params (served through the standard `/data/{param_id}` route, not
 new routes):
 - `x-ota-installed-manifest` — installed SUIT manifest JSON for the serving bank.
+  For a component that holds its content itself, `files` is the content its active bank holds
+  (`path` = part name), as `x-update-state` lists it, and is NOT what `manifest_b64` /
+  `signature_b64` attest: those stay the unit's own statement of the last install, which covers
+  the delivered files only. Such a body also carries `content` (`component`, or `unavailable`:
+  it could not be asked, `files` is empty), with `component` also `manifest` (`signed`,
+  `unsigned`, `none`, or `invalid`: `files` is empty), both as in `x-update-state`, and with
+  `signed` also `held_manifest_b64`, the signed envelope stored with the content, which is what
+  attests `files`. No other component's body has these members.
 - `x-ecu-id` (also the route above) — the ECU id (the thumbprint, or the host's injected id).
 
 Verbs baked into the STANDARD `/updates` router: `PUT /updates/{id}/x-ota-commit`,

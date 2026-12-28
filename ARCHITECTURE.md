@@ -771,10 +771,12 @@ The signed manifest lives with the content. The uploaded envelope is kept, byte 
 `<set>/staging-<bank>.suit` (written after the staging record, removed before it or its parts) and
 handed to `store_manifest` once the activator has run, before the switch or the promotion; an error
 fails the activation. A staging record without it is not activated. `report` returns what each bank
-has stored. A signed manifest is verified as at an upload, without the security floor, and each part
-it names is compared with the digest reported: only then are its parts the bank's images, else the
-bank reads `invalid` without images. A factory image may carry an unsigned one, reported as
-such. None of this decides which payloads an update needs: `holds` does.
+has stored. A signed manifest is verified as at an upload, without the security floor, must be for
+this component and name a part, and each part it names is compared with the digest reported: only
+then are its parts the bank's images, else the bank reads `invalid` without images. A factory image
+may carry an unsigned one, reported as such. None of this decides which payloads an update needs:
+`holds` does. `x-ota-installed-manifest` lists the active bank's images of the same answer as its
+`files`; its `manifest_b64` / `signature_b64` stay the unit's statement of the delivered files.
 
 **A component that switches itself.** When that `HeldContent` also has a `switch()`
 (`OwnSwitch`), the component is configured with two banks and rollback, and is an A/B component

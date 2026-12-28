@@ -1746,8 +1746,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// One bank of the component's report, as it is served. A signed manifest
     /// stored with the content counts only when its signature verifies (the
     /// verification of an upload, without the security floor: this decides
-    /// nothing) and the bank holds every part it names; the images are then
-    /// the parts it names.
+    /// nothing), it is for this component and the bank holds every part it
+    /// names; the images are then the parts it names.
     fn judge_bank(&self, parts: HeldParts, manifest: HeldManifest) -> HeldBank {
         let HeldManifest::Signed(envelope) = &manifest else {
             return HeldBank::unverified(parts, manifest);
@@ -1757,6 +1757,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 images,
                 manifest: HeldManifestState::Signed,
                 version,
+                envelope: Some(envelope.clone()),
             },
             Err(why) => {
                 tracing::warn!(component = %self.component_id, error = %why, "the manifest stored with the content does not hold — the bank reports no images");
@@ -1765,8 +1766,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         }
     }
 
-    /// The parts `envelope` names and its version label, when it verifies and
-    /// `parts` has each of them.
+    /// The parts `envelope` names and its version label, when it verifies, is
+    /// for this component, names a part, and `parts` has each of them.
     fn signed_images(
         &self,
         envelope: &[u8],
@@ -1782,6 +1783,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let envelope = sumo_codec::decode::decode_envelope(envelope)
             .map_err(|e| format!("decode envelope: {e:?}"))?;
         let manifest = sumo_onboard::manifest::Manifest { envelope };
+        let target = crate::dispatcher::target_component(&manifest).map_err(|e| e.to_string())?;
+        if target != self.component_id {
+            return Err(format!("it is for component '{target}'"));
+        }
         let mut images = BTreeMap::new();
         for i in 0..manifest.component_count() {
             let Some((digest,)) = manifest.image_digest(i) else {
@@ -1798,6 +1803,9 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 return Err(format!("the bank reports another part '{name}'"));
             }
             images.insert(name, img);
+        }
+        if images.is_empty() {
+            return Err("it names no part with a digest".into());
         }
         Ok((images, validated.release_version))
     }
@@ -3119,8 +3127,8 @@ fn staging_record_tmp_path(record: &Path) -> PathBuf {
 }
 
 /// Forget `set_dir`'s staging state: both banks' staging records and the
-/// uploaded manifests kept with them (and any temp file a torn write of
-/// either left), the whole `staging/` dir, a
+/// uploaded manifests kept with them, the held-install markers (and any temp
+/// file a torn write of these left), the whole `staging/` dir, a
 /// single-bank update staged in `pending/` and a promotion's leftover
 /// `bank_a.old/`, each only if present, then fsync
 /// `set_dir`. For a factory reset or any
@@ -3134,9 +3142,13 @@ pub fn wipe_staging(set_dir: &Path) -> std::io::Result<()> {
         let record = staging_record_path(set_dir, bank);
         ignore_absent(std::fs::remove_file(&record))?;
         ignore_absent(std::fs::remove_file(staging_record_tmp_path(&record)))?;
-        let manifest = kept_manifest_path(set_dir, bank);
-        ignore_absent(std::fs::remove_file(&manifest))?;
-        ignore_absent(std::fs::remove_file(replace_tmp_path(&manifest)))?;
+        for path in [
+            kept_manifest_path(set_dir, bank),
+            held_marker_path(set_dir, bank),
+        ] {
+            ignore_absent(std::fs::remove_file(&path))?;
+            ignore_absent(std::fs::remove_file(replace_tmp_path(&path)))?;
+        }
     }
     ignore_absent(std::fs::remove_dir_all(set_dir.join(STAGING_DIR)))?;
     ignore_absent(std::fs::remove_dir_all(set_dir.join(PENDING_DIR)))?;

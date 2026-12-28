@@ -320,10 +320,11 @@ pub(crate) struct BankContentsResponse {
     pub sealed: bool,
     /// Present for a component that holds its content itself and could be
     /// asked: what the manifest stored with this bank's content is worth.
-    /// `signed` = its signature verifies and the bank holds every part it
-    /// names, which are the `images`; `unsigned` = a factory one; `none` = none
-    /// is stored; `invalid` = it does not verify, or the bank does not hold
-    /// what it names: no images are listed. Only `/v1` carries it.
+    /// `signed` = its signature verifies, it is for this component and the bank
+    /// holds every part it names, which are the `images`; `unsigned` = a
+    /// factory one; `none` = none is stored; `invalid` = it does not verify, is
+    /// for another component, names no part, or the bank does not hold what it
+    /// names: no images are listed. Only `/v1` carries it.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub manifest: Option<HeldManifestState>,

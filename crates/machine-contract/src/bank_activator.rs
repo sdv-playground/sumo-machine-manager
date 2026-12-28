@@ -228,6 +228,8 @@ pub struct HeldBank {
     pub manifest: HeldManifestState,
     /// The version label of the manifest, when it names one and holds.
     pub version: Option<String>,
+    /// The stored envelope, byte for byte, of a signed manifest that holds.
+    pub envelope: Option<Vec<u8>>,
 }
 
 impl HeldBank {
@@ -240,6 +242,7 @@ impl HeldBank {
                     images: BTreeMap::new(),
                     manifest: HeldManifestState::Invalid,
                     version: None,
+                    envelope: None,
                 }
             }
             HeldManifest::Unsigned { version } => (HeldManifestState::Unsigned, version),
@@ -252,6 +255,7 @@ impl HeldBank {
                 .collect(),
             manifest,
             version,
+            envelope: None,
         }
     }
 }
@@ -260,13 +264,15 @@ impl HeldBank {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeldManifestState {
-    /// Its signature verifies, and the bank holds every part it names.
+    /// Its signature verifies, it is for this component, and the bank holds
+    /// every part it names.
     Signed,
     /// A factory one, not signed.
     Unsigned,
     /// None is stored.
     None,
-    /// It does not verify, or the bank does not hold what it names.
+    /// It does not verify, is for another component, names no part with a
+    /// digest, or the bank does not hold what it names.
     Invalid,
 }
 

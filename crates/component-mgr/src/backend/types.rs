@@ -4,6 +4,12 @@ use super::*;
 /// manifest. `x-ota-` prefix per ISO 17978-3 Table 70 vendor-extension
 /// namespacing — the route is plain `/data/{id}` (SOVDd stays spec-pure /
 /// format-agnostic); the vendor semantics live entirely here in component-mgr.
+///
+/// For a component that holds its content itself (`BankActivator::held_content`)
+/// `files` is the content its active bank holds, and NOT what `manifest_b64` /
+/// `signature_b64` attest: those are the unit's statement of the last install,
+/// which covers the files delivered. Such a body also carries `content`,
+/// `manifest` and `held_manifest_b64`.
 pub const INSTALLED_MANIFEST_PARAM_ID: &str = "x-ota-installed-manifest";
 
 /// SOVD data-parameter id of the release version of the software in the bank a

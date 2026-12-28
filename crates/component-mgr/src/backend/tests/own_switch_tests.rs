@@ -871,6 +871,48 @@ async fn the_manifest_is_stored_between_the_activator_and_the_switch() {
     assert_eq!(held.inactive.unwrap().manifest, HeldManifestState::None);
 }
 
+/// One part delivered, two held: the installed manifest names all three, by
+/// the stored envelope; the unit's own statement covers the delivered one.
+#[tokio::test]
+async fn the_installed_manifest_names_the_held_parts_too() {
+    use base64::Engine;
+    const MODEM: (&str, &[u8]) = ("modem", b"the modem firmware");
+    let b64 = |v: &serde_json::Value| {
+        base64::engine::general_purpose::STANDARD
+            .decode(v.as_str().unwrap())
+            .unwrap()
+    };
+    let node = Node::new("own-installed");
+    let device = Device::new(&[KERNEL, MODEM]);
+    let b = nad(&node, &device);
+    let manifest = manifest_for("nad", &[KERNEL, ROOTFS, MODEM]);
+    prepare_manifest(&b, &manifest).await;
+    b.finalize_flash().await.unwrap();
+
+    let param = [INSTALLED_MANIFEST_PARAM_ID.to_string()];
+    let v = b.read_data(&param).await.unwrap().remove(0).value;
+    let file = |(name, bytes): (&str, &[u8])| serde_json::json!({ "path": name, "sha256": hex::encode(Sha256::digest(bytes)) });
+    assert_eq!(
+        v["files"],
+        serde_json::json!([file(KERNEL), file(MODEM), file(ROOTFS)])
+    );
+    assert_eq!(v["content"], "component");
+    assert_eq!(v["manifest"], "signed");
+    assert_eq!(b64(&v["held_manifest_b64"]), manifest);
+    let own = hsm::ivd::decode_manifest(&b64(&v["manifest_b64"])).unwrap();
+    let delivered: Vec<_> = own.files.iter().map(|f| f.relative_path.as_str()).collect();
+    assert_eq!(delivered, ["rootfs"]);
+
+    // The bank it runs has no statement of the unit: 404, as for any other.
+    device.run(Bank::A);
+    b.bank_provider().rollback().unwrap();
+    let e = b
+        .read_data(&param)
+        .await
+        .expect_err("bank A was never installed");
+    assert!(matches!(e, BackendError::EntityNotFound(_)), "{e:?}");
+}
+
 /// The node restarted between the upload and the execute.
 #[tokio::test]
 async fn the_manifest_survives_a_restart() {

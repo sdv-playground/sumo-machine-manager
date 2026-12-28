@@ -56,10 +56,16 @@ what a consumer has to touch when it moves its pin.
     says to send the manifest again;
   - `HeldReport` returns each bank's stored manifest (`HeldManifest`: `None`, `Signed`,
     `Unsigned` for a factory one). On `/v1`, each bank of the component's `x-update-state` entry
-    carries `manifest`: `signed` (the signature verifies and the bank holds every part it names;
-    `images` are those parts), `unsigned`, `none`, or `invalid` (no images), and `version`, the
-    manifest's version label, when it has one. Which payloads an update needs is decided by
-    `holds` alone, never by this;
+    carries `manifest`: `signed` (the signature verifies, it is for this component and the bank
+    holds every part it names; `images` are those parts), `unsigned`, `none`, or `invalid` (no
+    images; also a manifest that names no part), and `version`, the manifest's version label, when
+    it has one. Which payloads an update needs is decided by `holds` alone, never by this;
+  - `x-ota-installed-manifest` of such a component lists in `files` what its active bank holds, as
+    `x-update-state` does, not the files the last update delivered. It also carries `content`,
+    `manifest` and, when that is `signed`, `held_manifest_b64`, the stored envelope. Its
+    `manifest_b64` / `signature_b64` are still the unit's statement of the delivered files and do
+    not attest `files`;
+  - a factory reset removes the `held-<bank>` markers;
   - `report` and `running` are waited for at most 10 s
     (`IvdBankProvider::with_held_query_limit`), then the component is `unavailable`, to everyone
     at once until it has answered. The late answer is dropped;

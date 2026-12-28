@@ -48,9 +48,10 @@ use sovd_core::models::*;
 use sovd_core::PackageStream;
 
 use machine_mgr::bank_provider::{
-    BankError, BankProvider, FirmwareIdentity, InstalledFirmware, RequiredPart, StagedPart,
-    StagingRecord,
+    BankError, BankProvider, BanksReport, FirmwareIdentity, InstalledFirmware, RequiredPart,
+    StagedPart, StagingRecord,
 };
+use machine_mgr::{HeldBanks, HeldContentError, HeldManifestState};
 
 use crate::bank_provider::IvdBankProvider;
 use crate::did;

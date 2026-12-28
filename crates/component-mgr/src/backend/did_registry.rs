@@ -363,6 +363,69 @@ pub(super) fn installed_manifest_json(fw: &InstalledFirmware) -> serde_json::Val
     })
 }
 
+/// The members of the `x-ota-installed-manifest` body that differ for a
+/// component that holds its content itself: `files` is what its active bank
+/// holds, not what `manifest_b64` / `signature_b64` attest (the files its last
+/// update delivered). `content` and `manifest` mean what they do in
+/// `x-update-state`.
+#[derive(serde::Serialize)]
+struct HeldFiles {
+    /// Empty when `manifest` is `invalid` or `content` is `unavailable`.
+    files: Vec<HeldFile>,
+    /// `component`, or `unavailable`: it could not be asked.
+    content: &'static str,
+    /// Absent when `content` is `unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<HeldManifestState>,
+    /// The envelope stored with the content; only when `manifest` is `signed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_manifest_b64: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct HeldFile {
+    path: String,
+    sha256: String,
+}
+
+/// [`installed_manifest_json`] of a component that holds its content itself,
+/// `held` being what it holds.
+pub(super) fn held_installed_manifest_json(
+    fw: &InstalledFirmware,
+    held: Result<HeldBanks, HeldContentError>,
+) -> serde_json::Value {
+    use base64::Engine;
+    let members = match held {
+        Ok(HeldBanks { active, .. }) => HeldFiles {
+            files: active
+                .images
+                .into_iter()
+                .map(|(path, img)| HeldFile {
+                    path,
+                    sha256: hex::encode(img.sha256),
+                })
+                .collect(),
+            content: "component",
+            manifest: Some(active.manifest),
+            held_manifest_b64: active
+                .envelope
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+        },
+        Err(_) => HeldFiles {
+            files: Vec::new(),
+            content: "unavailable",
+            manifest: None,
+            held_manifest_b64: None,
+        },
+    };
+    let mut body = installed_manifest_json(fw);
+    let members = serde_json::to_value(members).expect("HeldFiles is infallibly serializable");
+    if let (Some(body), serde_json::Value::Object(members)) = (body.as_object_mut(), members) {
+        body.extend(members);
+    }
+    body
+}
+
 // `bank_dir_is_payload_empty` + `bank_dir_name` moved to
 // `crate::bank_provider` alongside the IVD bank-layout logic that uses
 // them — the engine no longer touches bank dirs directly, it routes

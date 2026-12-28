@@ -1037,7 +1037,19 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             // never fabricated. Bank comes from the boot selector (the
             // authority the VM boots from), not the stale `running_bank` cache.
             if param_id == INSTALLED_MANIFEST_PARAM_ID {
-                let serving = self.serving_bank();
+                // A component that holds its content itself: what it holds, and
+                // the bank it runs, of one answer.
+                let report = self
+                    .bank_provider
+                    .held_content()
+                    .and_then(|_| self.bank_provider.banks_report());
+                let serving = match &report {
+                    Some(BanksReport {
+                        banks,
+                        held: Some(Ok(_)),
+                    }) => banks.active.bank,
+                    _ => self.serving_bank(),
+                };
                 tracing::info!(component = %self.entity_info.id, serving_bank = ?serving, running_bank = ?*self.running_bank.lock().unwrap(), "ivd-route: read_data x-ota-installed-manifest requested");
                 let vm = match self.verified_bank_manifest(serving) {
                     Some(vm) => {
@@ -1064,7 +1076,10 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 values.push(DataValue {
                     id: param_id.clone(),
                     name: "Installed firmware manifest (signed IVD)".to_string(),
-                    value: installed_manifest_json(&vm),
+                    value: match report.and_then(|r| r.held) {
+                        Some(held) => held_installed_manifest_json(&vm, held),
+                        None => installed_manifest_json(&vm),
+                    },
                     unit: None,
                     timestamp: Utc::now(),
                     raw: None,

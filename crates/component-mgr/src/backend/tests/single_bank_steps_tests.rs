@@ -1270,6 +1270,162 @@ async fn a_stored_manifest_is_verified_against_what_the_bank_holds() {
     assert!(bank.get("version").is_none());
 }
 
+async fn installed_manifest(rig: &Rig) -> serde_json::Value {
+    rig.backend(2, rig.provider(None))
+        .read_data(&[INSTALLED_MANIFEST_PARAM_ID.to_string()])
+        .await
+        .unwrap()
+        .remove(0)
+        .value
+}
+
+/// The installed manifest lists what `x-update-state` does, and says as much
+/// of the stored manifest: one of another component or without a digest is
+/// `invalid` in both.
+#[tokio::test]
+async fn the_installed_manifest_is_the_components_own_report() {
+    use base64::Engine;
+    let rig = Rig::holding(&[]);
+    rig.install(b"old firmware", 1).await;
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let anchors = crate::suit_provider::SuitProvider::with_factory_authority();
+    anchors.update_keys(key.public_key_bytes(), None, None);
+    assert!(rig.anchors.set(Arc::new(anchors)).is_ok());
+    let envelope = signed_manifest(&key, &[KERNEL]);
+    let elsewhere = ImageManifestBuilder::new()
+        .signing_time(1_700_000_000)
+        .component_id(vec!["vm1".into(), "kernel".into()])
+        .sequence_number(2)
+        .payload_digest(&sha(KERNEL.1), KERNEL.1.len() as u64)
+        .payload_uri("#kernel".into())
+        .build(&key)
+        .unwrap();
+    let no_digest = ImageManifestBuilder::new()
+        .signing_time(1_700_000_000)
+        .component_id(vec!["rt".into(), "kernel".into()])
+        .sequence_number(2)
+        .build_disable(&key)
+        .unwrap();
+    for signed in [&elsewhere, &no_digest] {
+        let anchors = rig.anchors.get().unwrap();
+        anchors.validate_header_only(signed, 0).expect("verifies");
+    }
+    let factory = HeldManifest::Unsigned { version: None };
+    let kernel = serde_json::json!([
+        { "path": "kernel", "sha256": hex::encode(sha(KERNEL.1)) },
+    ]);
+    let none = serde_json::json!([]);
+    let mut served = serde_json::Value::Null;
+    for (what, stored, manifest, files) in [
+        (
+            "signed",
+            HeldManifest::Signed(envelope.clone()),
+            "signed",
+            &kernel,
+        ),
+        ("factory", factory, "unsigned", &kernel),
+        ("nothing stored", HeldManifest::None, "none", &kernel),
+        (
+            "garbage",
+            HeldManifest::Signed(b"garbage".to_vec()),
+            "invalid",
+            &none,
+        ),
+        (
+            "another component's",
+            HeldManifest::Signed(elsewhere),
+            "invalid",
+            &none,
+        ),
+        (
+            "no digest",
+            HeldManifest::Signed(no_digest),
+            "invalid",
+            &none,
+        ),
+    ] {
+        let bank = reported(&rig, &[KERNEL], stored).await;
+        assert_eq!(bank["manifest"], manifest, "{what}");
+        assert_eq!(
+            bank["images"].as_object().unwrap().len(),
+            files.as_array().unwrap().len(),
+            "{what}"
+        );
+        served = installed_manifest(&rig).await;
+        assert_eq!(served["content"], "component", "{what}");
+        assert_eq!(served["manifest"], manifest, "{what}");
+        assert_eq!(&served["files"], files, "{what}");
+        let held = served.get("held_manifest_b64").map(|v| {
+            base64::engine::general_purpose::STANDARD
+                .decode(v.as_str().unwrap())
+                .unwrap()
+        });
+        assert_eq!(held, (what == "signed").then(|| envelope.clone()), "{what}");
+    }
+
+    // A part whose content the component does not know is not listed.
+    let mut parts = held_parts(&[KERNEL]);
+    parts.insert("rootfs".into(), None);
+    rig.device().report.lock().unwrap().active = parts;
+    rig.device().report.lock().unwrap().active_manifest = HeldManifest::None;
+    assert_eq!(installed_manifest(&rig).await["files"], kernel);
+
+    // It cannot be asked: the rest of the body is as it was.
+    rig.device().down.store(true, Ordering::SeqCst);
+    served["content"] = "unavailable".into();
+    served.as_object_mut().unwrap().remove("manifest");
+    assert_eq!(installed_manifest(&rig).await, served);
+}
+
+/// The default activator: the body has the members it had, and lists the
+/// unit's own statement.
+#[tokio::test]
+async fn a_component_without_held_content_serves_its_installed_manifest_as_before() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let rig = Rig::new();
+    rig.install(b"old firmware", 1).await;
+    let live = rig.set().join("bank_a");
+    let own = hsm::ivd::read_manifest_unverified(&live).unwrap().manifest;
+    assert_eq!(
+        installed_manifest(&rig).await,
+        serde_json::json!({
+            "ivd_version": own.ivd_version,
+            "gen": 1,
+            "signed_at_unix": own.signed_at_unix,
+            "identity": {
+                "name": own.identity.name,
+                "version": own.identity.version,
+                "ecu_sw_number": own.identity.ecu_sw_number,
+                "supplier_sw_number": own.identity.supplier_sw_number,
+                "supplier_sw_version": own.identity.supplier_sw_version,
+                "spare_part_number": own.identity.spare_part_number,
+                "odx_file_id": own.identity.odx_file_id,
+                "system_name": own.identity.system_name,
+                "programming_date": own.identity.programming_date,
+                "tester_serial": own.identity.tester_serial,
+            },
+            "files": [{ "path": PART, "sha256": hex::encode(sha(b"old firmware")) }],
+            "signature_b64": b64.encode(std::fs::read(live.join(PAIR[1])).unwrap()),
+            "manifest_b64": b64.encode(std::fs::read(live.join(PAIR[0])).unwrap()),
+        })
+    );
+}
+
+/// A factory reset forgets which installs were made under held content.
+#[tokio::test]
+async fn a_factory_reset_removes_the_held_markers() {
+    let rig = Rig::holding(&[KERNEL]);
+    let b = rig.backend(2, rig.provider(None));
+    send_manifest(&b, &[KERNEL]).await;
+    b.finalize_flash().await.unwrap();
+    assert!(rig.set().join("held-bank_a").exists());
+    std::fs::write(rig.set().join("held-bank_b"), b"").unwrap();
+    std::fs::write(rig.set().join("held-bank_a.tmp"), b"").unwrap();
+    crate::bank_provider::wipe_staging(&rig.set()).unwrap();
+    assert_eq!(files_in(&rig.set()), ["bank_a"]);
+}
+
 /// What a stored manifest or the report says never spares a payload: only
 /// `holds` does.
 #[tokio::test]

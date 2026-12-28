@@ -861,7 +861,7 @@
               "string",
               "null"
             ],
-            "description": "Present for a component that holds its content itself and could be\nasked: what the manifest stored with this bank's content is worth.\n`signed` = its signature verifies and the bank holds every part it\nnames, which are the `images`; `unsigned` = a factory one; `none` = none\nis stored; `invalid` = it does not verify, or the bank does not hold\nwhat it names: no images are listed. Only `/v1` carries it."
+            "description": "Present for a component that holds its content itself and could be\nasked: what the manifest stored with this bank's content is worth.\n`signed` = its signature verifies, it is for this component and the bank\nholds every part it names, which are the `images`; `unsigned` = a\nfactory one; `none` = none is stored; `invalid` = it does not verify, is\nfor another component, names no part, or the bank does not hold what it\nnames: no images are listed. Only `/v1` carries it."
           },
           "sealed": {
             "type": "boolean",
