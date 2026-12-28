@@ -7,7 +7,9 @@ use super::super::*;
 use super::in_place_tests::{manifest_for, push_manifest, stream_of, Canned, Node, SECVER};
 use super::single_bank_steps_tests::Rig;
 use crate::component_adapter::ComponentAdapter;
+use crate::manifest_provider::ManifestError;
 use crate::sovd::routes::{run_verdict, Verdict, VerdictOutcome};
+use crate::suit_provider::SuitProvider;
 use machine_mgr::node_update::MemberState;
 use machine_mgr::{
     BankActivator, BankActivatorError, HeldBanks, HeldContent, HeldContentError, HeldManifest,
@@ -18,6 +20,7 @@ use nv_store::slots;
 use sha2::{Digest, Sha256};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use sumo_offboard::keygen;
 
 const SET: BankSet = slots::RT;
 const KERNEL: (&str, &[u8]) = ("kernel", b"the kernel");
@@ -268,14 +271,24 @@ fn nad(node: &Node, device: &Arc<Device>) -> Backend {
 }
 
 fn nad_with(node: &Node, provider: IvdBankProvider<MemBlockDevice>) -> Backend {
+    let manifests = Canned {
+        secver: SECVER,
+        release: "2.0",
+    };
+    nad_validating(node, provider, Arc::new(manifests))
+}
+
+/// [`nad_with`], its uploaded manifests validated by `manifests`.
+fn nad_validating(
+    node: &Node,
+    provider: IvdBankProvider<MemBlockDevice>,
+    manifests: Arc<dyn ManifestProvider>,
+) -> Backend {
     let backend = Arc::new(
         ComponentBackend::with_options(
             SET,
             node.nv.clone(),
-            Arc::new(Canned {
-                secver: SECVER,
-                release: "2.0",
-            }),
+            manifests,
             ComponentConfig::default(),
             None,
             Some(node.images()),
@@ -717,6 +730,107 @@ async fn an_update_targets_the_bank_the_component_does_not_run() {
     b.finalize_flash().await.unwrap();
     assert_eq!(device.calls(), ["switch A"]);
     assert_eq!((device.runs(), row(&node)), (Bank::A, (Bank::A, false)));
+}
+
+/// [`Canned`] at [`SECVER`], with the security floor enforced.
+struct Floored;
+impl ManifestProvider for Floored {
+    fn validate(&self, data: &[u8], min: u32) -> Result<ValidatedFirmware, ManifestError> {
+        if SECVER < min {
+            return Err(ManifestError::RollbackRejected {
+                seq: SECVER.into(),
+                min: min.into(),
+                signing_time_secs: None,
+            });
+        }
+        Canned {
+            secver: SECVER,
+            release: "2.0",
+        }
+        .validate(data, min)
+    }
+}
+
+/// A component with an open flash session, found on bank B since; NV names
+/// bank A.
+async fn drifted_in_session(
+    tag: &str,
+    manifests: Arc<dyn ManifestProvider>,
+) -> (Node, Arc<Device>, Backend) {
+    let node = Node::new(tag);
+    let device = Device::new(&[KERNEL]);
+    let b = nad_validating(&node, nad_provider(&node, &device), manifests);
+    b.start_flash().await.unwrap();
+    device.run(Bank::B);
+    (node, device, b)
+}
+
+fn set_floor(node: &Node, bank: Bank, min_security_ver: u32) {
+    let mut meta = NvFwMeta {
+        min_security_ver,
+        ..Default::default()
+    };
+    let mut nv = node.nv.lock().unwrap();
+    nv.write_fw_meta(SET, bank, &mut meta).unwrap();
+}
+
+/// A manifest that is refused does not settle the running bank: nothing is
+/// written.
+#[tokio::test]
+async fn a_refused_manifest_does_not_settle_the_running_bank() {
+    // Trusts another key than the one that signs the manifest.
+    let other_key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let foreign = SuitProvider::new(other_key.public_key_bytes());
+    foreign.update_keys(other_key.public_key_bytes(), None, None);
+    let floored: Arc<dyn ManifestProvider> = Arc::new(Floored);
+    for (tag, manifests, target, floor, why) in [
+        ("target", floored.clone(), "vm1", 0, "targets 'vm1'"),
+        ("signature", Arc::new(foreign), "nad", 0, "signature"),
+        ("floor", floored, "nad", SECVER + 1, "rollback rejected"),
+    ] {
+        let (node, device, b) = drifted_in_session(&format!("own-refused-{tag}"), manifests).await;
+        set_floor(&node, Bank::A, floor);
+        let nv = node.nv_bytes();
+
+        let e = b
+            .receive_package_stream(stream_of(manifest_for(target, &[OLD])), None)
+            .await
+            .expect_err("refused");
+
+        assert!(matches!(e, BackendError::InvalidRequest(_)), "{tag}: {e:?}");
+        assert!(e.to_string().contains(why), "{tag}: {e}");
+        assert_eq!(node.nv_bytes(), nv, "{tag}: nothing written");
+        assert_eq!(row(&node), (Bank::A, true), "{tag}");
+        assert_eq!(*b.running_bank.lock().unwrap(), Bank::A, "{tag}");
+        assert_eq!(device.runs(), Bank::B, "{tag}");
+        assert!(!node.images().join("nad").exists(), "{tag}: nothing staged");
+    }
+}
+
+/// A valid manifest settles the running bank, and is then held to that
+/// bank's security floor where it is the higher one.
+#[tokio::test]
+async fn a_valid_manifest_settles_the_running_bank_and_meets_its_floor() {
+    for (tag, floor, admitted) in [("met", SECVER, true), ("higher", SECVER + 1, false)] {
+        let (node, _device, b) =
+            drifted_in_session(&format!("own-settle-{tag}"), Arc::new(Floored)).await;
+        set_floor(&node, Bank::B, floor);
+
+        let r = b
+            .receive_package_stream(stream_of(manifest_for("nad", &[OLD])), None)
+            .await;
+
+        assert_eq!(row(&node), (Bank::B, true), "{tag}");
+        assert_eq!(*b.running_bank.lock().unwrap(), Bank::B, "{tag}");
+        if admitted {
+            r.unwrap();
+            assert_eq!(b.staged_needs(), Some(vec![]), "bank A holds it");
+        } else {
+            let e = r.expect_err("below the floor of bank B");
+            assert!(e.to_string().contains("rollback rejected"), "{e}");
+            assert!(!node.images().join("nad").exists(), "nothing staged");
+        }
+    }
 }
 
 #[tokio::test]

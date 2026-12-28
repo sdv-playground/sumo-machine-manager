@@ -76,6 +76,11 @@ what a consumer has to touch when it moves its pin.
   component is refused at the upload, as an integrated package is: `manifest targets '<target>',
   but this is '<id>'` (400). Before, it was accepted. `streaming::validate_manifest` takes the
   receiving component's id as a new last argument, `expected_component`.
+- component-mgr: a manifest uploaded in a flash session is validated before NV's committed bank is
+  set to the one a component that switches itself runs, so a refused manifest leaves NV as it was.
+  When the running bank's security floor is the higher one, the manifest is then validated against
+  that too; refused there, NV stays on the running bank. Opening the session still sets the
+  committed bank, before any manifest.
 - component-mgr: when an activation fails and NV cannot be put back on the previous bank, the
   execute's error says so too, for any two-bank component (it was dropped before).
 

@@ -967,26 +967,37 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
 
         tracing::info!(size = data.len(), "manifest uploaded, validating");
-        self.settle_running_bank()?;
 
-        // Validate
-        let min_security_ver = {
+        // Validate against the bank NV names before the running bank is
+        // settled: a manifest refused there writes nothing. The floor that
+        // counts is the running bank's, so when the settle moved to the other
+        // bank and that one's is higher, validate again.
+        let floor = || -> BackendResult<u32> {
             let nv = self
                 .nv
                 .lock()
                 .map_err(|_| BackendError::Internal("lock".into()))?;
             let rb = *self.running_bank.lock().unwrap();
-            nv.read_fw_meta(self.bank_set, rb)
+            Ok(nv
+                .read_fw_meta(self.bank_set, rb)
                 .map(|m| m.min_security_ver)
-                .unwrap_or(0)
+                .unwrap_or(0))
         };
-
-        let mut validated = crate::streaming::validate_manifest(
-            &data,
-            self.manifest_provider.as_ref(),
-            min_security_ver,
-            &self.entity_info.id,
-        )?;
+        let validate = |min_security_ver| {
+            crate::streaming::validate_manifest(
+                &data,
+                self.manifest_provider.as_ref(),
+                min_security_ver,
+                &self.entity_info.id,
+            )
+        };
+        let named_floor = floor()?;
+        let mut validated = validate(named_floor)?;
+        self.settle_running_bank()?;
+        let min_security_ver = floor()?;
+        if min_security_ver != named_floor {
+            validated = validate(min_security_ver)?;
+        }
 
         // Check if this is an integrated envelope (has inline payloads)
         let envelope = sumo_codec::decode::decode_envelope(&data)
