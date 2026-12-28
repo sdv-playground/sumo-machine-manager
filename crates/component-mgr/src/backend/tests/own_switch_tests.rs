@@ -5,8 +5,9 @@
 // ===========================================================================
 use super::super::*;
 use super::in_place_tests::{manifest_for, push_manifest, stream_of, Canned, Node, SECVER};
-use super::single_bank_steps_tests::Rig;
+use super::single_bank_steps_tests::{FlakyDev, Rig};
 use crate::component_adapter::ComponentAdapter;
+use crate::held_query::Limits;
 use crate::manifest_provider::ManifestError;
 use crate::sovd::routes::{run_verdict, Verdict, VerdictOutcome};
 use crate::suit_provider::SuitProvider;
@@ -61,6 +62,10 @@ struct State {
     steps: Vec<&'static str>,
     /// How often `report` was called.
     reports: usize,
+    /// The next call of that name returns once the other end is dropped.
+    hangs: Option<(&'static str, mpsc::Receiver<()>)>,
+    /// Every call as it came in, with the name of the thread it is on.
+    entered: Vec<(&'static str, Option<String>)>,
 }
 
 /// A device with two banks and a switch of its own.
@@ -108,7 +113,38 @@ impl Device {
             manifests: Default::default(),
             steps: Vec::new(),
             reports: 0,
+            hangs: None,
+            entered: Vec::new(),
         })))
+    }
+
+    /// The next `call` does not return until what this returns is dropped.
+    fn hang(&self, call: &'static str) -> mpsc::Sender<()> {
+        let (release, released) = mpsc::channel();
+        self.0.lock().unwrap().hangs = Some((call, released));
+        release
+    }
+
+    /// `call` came in.
+    fn enter(&self, call: &'static str) {
+        let thread = std::thread::current().name().map(str::to_string);
+        let mut s = self.0.lock().unwrap();
+        s.entered.push((call, thread));
+        let hang = s.hangs.take_if(|(name, _)| *name == call);
+        drop(s);
+        if let Some((_, released)) = hang {
+            let _ = released.recv();
+        }
+    }
+
+    /// How often `call` came in.
+    fn times(&self, call: &str) -> usize {
+        let s = self.0.lock().unwrap();
+        s.entered.iter().filter(|(name, _)| *name == call).count()
+    }
+
+    fn entered(&self) -> usize {
+        self.0.lock().unwrap().entered.len()
     }
 
     /// Hold the next `report` back: `(asked, answer)`.
@@ -176,6 +212,7 @@ impl BankActivator for Device {
 
 impl HeldContent for Device {
     fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError> {
+        self.enter("holds");
         let s = self.0.lock().unwrap();
         Ok(s.banks[index(s.running.other())]
             .get(&part.name)
@@ -183,6 +220,7 @@ impl HeldContent for Device {
     }
 
     fn report(&self) -> Result<HeldReport, HeldContentError> {
+        self.enter("report");
         let mut s = self.0.lock().unwrap();
         s.reports += 1;
         let report = HeldReport {
@@ -201,6 +239,7 @@ impl HeldContent for Device {
     }
 
     fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
+        self.enter("store_manifest");
         let mut s = self.0.lock().unwrap();
         s.steps.push("store");
         if s.fails == Some(Fails::Store) {
@@ -218,6 +257,7 @@ impl HeldContent for Device {
 
 impl OwnSwitch for Device {
     fn running(&self) -> Result<Bank, HeldContentError> {
+        self.enter("running");
         let gate = self.0.lock().unwrap().running_gate.take();
         if let Some(gate) = gate {
             let _ = gate.recv();
@@ -229,15 +269,18 @@ impl OwnSwitch for Device {
         Ok(s.running)
     }
     fn switch(&self, to: Bank) -> Result<(), HeldContentError> {
+        self.enter("switch");
         self.0.lock().unwrap().steps.push("switch");
         self.call(Fails::Switch, format!("switch {to:?}"))?;
         self.run(to);
         Ok(())
     }
     fn commit(&self) -> Result<(), HeldContentError> {
+        self.enter("commit");
         self.call(Fails::Commit, "commit".into())
     }
     fn rollback(&self, to: Bank) -> Result<(), HeldContentError> {
+        self.enter("rollback");
         self.call(Fails::Rollback, format!("rollback {to:?}"))?;
         self.run(to);
         Ok(())
@@ -270,7 +313,7 @@ fn nad(node: &Node, device: &Arc<Device>) -> Backend {
     nad_with(node, nad_provider(node, device))
 }
 
-fn nad_with(node: &Node, provider: IvdBankProvider<MemBlockDevice>) -> Backend {
+fn nad_with(node: &Node, provider: impl Into<Arc<IvdBankProvider<MemBlockDevice>>>) -> Backend {
     let manifests = Canned {
         secver: SECVER,
         release: "2.0",
@@ -281,9 +324,10 @@ fn nad_with(node: &Node, provider: IvdBankProvider<MemBlockDevice>) -> Backend {
 /// [`nad_with`], its uploaded manifests validated by `manifests`.
 fn nad_validating(
     node: &Node,
-    provider: IvdBankProvider<MemBlockDevice>,
+    provider: impl Into<Arc<IvdBankProvider<MemBlockDevice>>>,
     manifests: Arc<dyn ManifestProvider>,
 ) -> Backend {
+    let provider: Arc<IvdBankProvider<MemBlockDevice>> = provider.into();
     let backend = Arc::new(
         ComponentBackend::with_options(
             SET,
@@ -300,7 +344,7 @@ fn nad_validating(
         })
         .with_hsm_crypto(node.crypto.clone())
         .with_node_coordinator(node.coord.clone())
-        .with_bank_provider(Arc::new(provider)),
+        .with_bank_provider(provider),
     );
     ComponentAdapter::new(backend.clone());
     backend
@@ -482,27 +526,25 @@ async fn a_failed_switch_leaves_no_trial() {
     assert_eq!((device.runs(), row(&node)), (Bank::B, (Bank::B, false)));
 }
 
-/// NV cannot be written after the switch failed: the execute's error says
-/// both. The next start records what the component runs.
-#[tokio::test]
-async fn a_failed_switch_says_when_nv_could_not_be_put_back() {
-    let rig = Rig::new();
-    let images = rig.tmp.path().join("images");
-    let device = Device::new(&[KERNEL]);
-    let provider = || {
-        let sim = || hsm_sim_backend::SimHsm::new(rig.keystore());
-        IvdBankProvider::new(
-            rig.nv.clone(),
-            SET,
-            false,
-            Some(images.clone()),
-            "nad".into(),
-            Some(Arc::new(Mutex::new(sim()))),
-            Some(device.clone()),
-            None,
-        )
-        .with_hsm_crypto(Arc::new(sim()))
-    };
+/// The provider of a component `nad` over `device` on `rig`, whose NV writes
+/// can fail.
+fn rig_provider(rig: &Rig, device: &Arc<Device>) -> IvdBankProvider<FlakyDev> {
+    let sim = || hsm_sim_backend::SimHsm::new(rig.keystore());
+    IvdBankProvider::new(
+        rig.nv.clone(),
+        SET,
+        false,
+        Some(rig.tmp.path().join("images")),
+        "nad".into(),
+        Some(Arc::new(Mutex::new(sim()))),
+        Some(device.clone()),
+        None,
+    )
+    .with_hsm_crypto(Arc::new(sim()))
+}
+
+/// That component, an update of [`KERNEL`], which it holds, prepared.
+async fn rig_prepared(rig: &Rig, device: &Arc<Device>) -> ComponentBackend<FlakyDev> {
     let b = ComponentBackend::with_options(
         SET,
         rig.nv.clone(),
@@ -512,15 +554,30 @@ async fn a_failed_switch_says_when_nv_could_not_be_put_back() {
         }),
         ComponentConfig::default(),
         None,
-        Some(images.clone()),
+        Some(rig.tmp.path().join("images")),
         None,
     )
     .with_id("nad".into())
-    .with_bank_provider(Arc::new(provider()));
+    .with_bank_provider(Arc::new(rig_provider(rig, device)));
     b.start_flash().await.unwrap();
     b.receive_package_stream(stream_of(manifest_for("nad", &[KERNEL])), None)
         .await
         .unwrap();
+    b
+}
+
+fn rig_row(rig: &Rig) -> (Bank, bool) {
+    let s = crate::ota::status(&rig.nv.lock().unwrap(), SET).unwrap();
+    (s.active_bank, s.committed)
+}
+
+/// NV cannot be written after the switch failed: the execute's error says
+/// both. The next start records what the component runs.
+#[tokio::test]
+async fn a_failed_switch_says_when_nv_could_not_be_put_back() {
+    let rig = Rig::new();
+    let device = Device::new(&[KERNEL]);
+    let b = rig_prepared(&rig, &device).await;
     device.set_fails(Some(Fails::Switch));
     device.0.lock().unwrap().nv_fails = Some(rig.nv_fails.clone());
 
@@ -529,14 +586,44 @@ async fn a_failed_switch_says_when_nv_could_not_be_put_back() {
     assert!(e.contains("Switch fails"), "{e}");
     assert!(e.contains("NV could not be put back"), "{e}");
     assert!(e.contains("injected NV write failure"), "{e}");
-    let row = || {
-        let s = crate::ota::status(&rig.nv.lock().unwrap(), SET).unwrap();
-        (s.active_bank, s.committed)
-    };
-    assert_eq!(row(), (Bank::B, false));
+    assert_eq!(rig_row(&rig), (Bank::B, false));
     rig.nv_fails.store(false, Ordering::SeqCst);
-    provider();
-    assert_eq!(row(), (Bank::A, true));
+    rig_provider(&rig, &device);
+    assert_eq!(rig_row(&rig), (Bank::A, true));
+}
+
+/// The component went back and NV cannot record it: the verdict is an error,
+/// not a success with NV still in trial; given again it completes.
+#[tokio::test]
+async fn a_rollback_verdict_nv_does_not_record_is_an_error() {
+    let rig = Rig::new();
+    let device = Device::new(&[KERNEL]);
+    let b = Arc::new(rig_prepared(&rig, &device).await);
+    b.finalize_flash().await.unwrap();
+    assert_eq!(rig_row(&rig), (Bank::B, false));
+    let components: [Arc<dyn machine_mgr::Component>; 1] =
+        [Arc::new(ComponentAdapter::new(b.clone()))];
+    let state = sovd_api::AppState::new(std::collections::HashMap::new());
+    let roll_back = || {
+        run_verdict(
+            &components,
+            Verdict::Rollback,
+            sovd_api::Tree::V1,
+            &state,
+            None,
+        )
+    };
+
+    rig.nv_fails.store(true, Ordering::SeqCst);
+    let out = roll_back().await;
+    assert!(out.acted.is_empty(), "{:?}", out.acted);
+    assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+    assert_eq!(rig_row(&rig), (Bank::B, false));
+
+    rig.nv_fails.store(false, Ordering::SeqCst);
+    let out = roll_back().await;
+    assert_eq!(out.acted, ["nad"], "{:?}", out.errors);
+    assert_eq!((device.runs(), rig_row(&rig)), (Bank::A, (Bank::A, true)));
 }
 
 /// Run `f` on a thread of its own; it must not wait for the component.
@@ -1212,4 +1299,501 @@ fn a_single_bank_provider_does_not_use_the_switch() {
     assert!(p.held_content().is_some());
     assert_eq!(p.active_bank(), Bank::A);
     assert_eq!(p.reset_kind(), ResetKind::RequiresEcuReset);
+}
+
+const SHORT: Duration = Duration::from_millis(300);
+
+/// Every call is given up after [`SHORT`].
+fn short_limits() -> Limits {
+    Limits {
+        status: SHORT,
+        holds: SHORT,
+        store_manifest: SHORT,
+        operation: SHORT,
+    }
+}
+
+/// `f` until it answers `Ok`.
+fn until_ok<T, E: std::fmt::Debug>(mut f: impl FnMut() -> Result<T, E>) -> T {
+    let start = Instant::now();
+    loop {
+        match f() {
+            Ok(v) => return v,
+            Err(e) if start.elapsed() > Duration::from_secs(20) => panic!("never: {e:?}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Each call into the component has a limit of its own.
+#[test]
+fn the_limits_the_calls_have() {
+    let limits = Limits::default();
+    let secs = [
+        limits.status,
+        limits.holds,
+        limits.store_manifest,
+        limits.operation,
+    ]
+    .map(|d| d.as_secs());
+    assert_eq!(secs, [10, 120, 60, 45 * 60]);
+}
+
+/// Every call into the component that does not return is given up at its
+/// limit, with an error that names both; it is not made again before it has
+/// returned, by any provider built for the component; and none is made on the
+/// caller's thread.
+#[test]
+fn a_call_that_does_not_return_is_given_up_and_not_made_twice() {
+    fn call(p: &IvdBankProvider<MemBlockDevice>, name: &str) -> Result<(), HeldContentError> {
+        let content = p.held_content().unwrap();
+        let switch = HeldContent::switch(content).unwrap();
+        let part = HeldPart {
+            name: KERNEL.0.into(),
+            sha256: entry(KERNEL.1).sha256,
+            size: entry(KERNEL.1).size,
+        };
+        match name {
+            "holds" => content.holds(&part).map(|held| assert!(held)),
+            "report" => content.report().map(drop),
+            "store_manifest" => content.store_manifest(b"manifest"),
+            "running" => p.own_running_bank().unwrap().map(drop),
+            "switch" => switch.switch(Bank::A),
+            "commit" => switch.commit(),
+            _ => switch.rollback(Bank::A),
+        }
+    }
+    let node = Node::new("own-call-limits");
+    for name in [
+        "holds",
+        "report",
+        "store_manifest",
+        "running",
+        "switch",
+        "commit",
+        "rollback",
+    ] {
+        let device = Device::new(&[KERNEL]);
+        let provider = || nad_provider(&node, &device).with_held_limits(short_limits());
+        let (p, other) = (provider(), provider());
+        let before = device.times(name);
+        let release = device.hang(name);
+
+        let start = Instant::now();
+        let e = call(&p, name).expect_err(name).to_string();
+        assert!(start.elapsed() >= SHORT, "{name}");
+        assert!(start.elapsed() < 20 * SHORT, "{name}");
+        assert!(e.contains(&format!("`{name}`")), "{e}");
+        assert!(e.contains(&format!("{SHORT:?}")), "{e}");
+
+        let start = Instant::now();
+        for p in [&p, &other] {
+            let e = call(p, name).expect_err(name).to_string();
+            assert!(e.contains("has not returned"), "{e}");
+        }
+        assert!(start.elapsed() < SHORT, "{name}: told at once");
+        assert_eq!(device.times(name), before + 1, "{name}: made once");
+
+        drop(release);
+        until_ok(|| call(&other, name));
+        let s = device.0.lock().unwrap();
+        for (call, thread) in &s.entered {
+            assert_eq!(thread.as_deref(), Some("held-query"), "{call}");
+        }
+    }
+}
+
+/// While the component switches, commits or rolls back it is asked nothing,
+/// by any provider, and a caller is told so at once. A part being hashed keeps
+/// an operation out; a status question does not.
+#[test]
+fn an_operation_and_a_question_do_not_meet_in_the_component() {
+    let node = Node::new("own-lanes");
+    let device = Device::new(&[KERNEL]);
+    let provider = || nad_provider(&node, &device).with_held_limits(short_limits());
+    let (p, other) = (provider(), provider());
+    let part = HeldPart {
+        name: KERNEL.0.into(),
+        sha256: entry(KERNEL.1).sha256,
+        size: entry(KERNEL.1).size,
+    };
+    let content = || p.held_content().unwrap();
+    let switch = || HeldContent::switch(content()).unwrap();
+
+    let release = device.hang("commit");
+    switch().commit().expect_err("given up");
+    let made = device.entered();
+    let start = Instant::now();
+    assert!(unavailable(other.own_running_bank().unwrap()));
+    assert!(unavailable(other.held_report().unwrap()));
+    assert!(start.elapsed() < SHORT);
+    assert_eq!(device.entered(), made);
+    drop(release);
+    until_ok(|| other.own_running_bank().unwrap());
+
+    let release = device.hang("holds");
+    content().holds(&part).expect_err("given up");
+    let made = device.entered();
+    switch().commit().expect_err("still hashing");
+    assert_eq!(device.entered(), made);
+    drop(release);
+    until_ok(|| content().holds(&part));
+
+    let release = device.hang("running");
+    assert!(unavailable(p.own_running_bank().unwrap()));
+    switch().commit().unwrap();
+    drop(release);
+}
+
+/// A switch that takes long does not hold up the tokio worker its execute is
+/// on: another task of the only worker runs meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_long_switch_does_not_hold_up_the_worker() {
+    let node = Node::new("own-worker");
+    let device = Device::new(&[KERNEL]);
+    let b = nad(&node, &device);
+    prepare(&b).await;
+    let release = device.hang("switch");
+    let execute = tokio::spawn({
+        let b = b.clone();
+        async move { b.finalize_flash().await }
+    });
+    let start = Instant::now();
+    while device.times("switch") == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "never switched");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let (ran, has_run) = mpsc::channel();
+    tokio::spawn(async move { ran.send(()) });
+    has_run
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the worker is held up");
+    assert!(!execute.is_finished());
+    drop(release);
+    execute.await.unwrap().unwrap();
+    assert_eq!((device.runs(), row(&node)), (Bank::B, (Bank::B, false)));
+}
+
+/// The component does not say whether it holds a part: the manifest upload is
+/// refused within the limit, no other part is asked about, and what was
+/// staged before is as it was. Once it answers again the manifest is taken.
+#[tokio::test]
+async fn a_manifest_is_refused_when_holds_does_not_return() {
+    let node = Node::new("own-holds-hangs");
+    let device = Device::new(&[KERNEL]);
+    let limits = Limits {
+        holds: SHORT,
+        ..Limits::default()
+    };
+    let b = nad_with(&node, nad_provider(&node, &device).with_held_limits(limits));
+    prepare(&b).await;
+    b.abort_flash("").await.unwrap();
+    let record = b.bank_provider().staging_record(Bank::B).unwrap();
+    assert!(record.is_some());
+    let files = bank_files(&node, "bank_b");
+    let asked = device.times("holds");
+    let release = device.hang("holds");
+
+    b.start_flash().await.unwrap();
+    let manifest = manifest_for("nad", &[KERNEL, OLD_ROOTFS]);
+    let start = Instant::now();
+    let e = b
+        .receive_package_stream(stream_of(manifest.clone()), None)
+        .await
+        .expect_err("refused");
+
+    assert!(start.elapsed() < Duration::from_secs(8), "{e}");
+    assert!(matches!(e, BackendError::Transport(_)), "{e:?}");
+    let e = e.to_string();
+    assert!(
+        e.contains("`holds`") && e.contains(&format!("{SHORT:?}")),
+        "{e}"
+    );
+    assert_eq!(device.times("holds"), asked + 1, "one part asked about");
+    assert_eq!(b.bank_provider().staging_record(Bank::B).unwrap(), record);
+    assert_eq!(bank_files(&node, "bank_b"), files);
+    assert!(kept_manifest(&node).exists());
+
+    drop(release);
+    until_ok(|| b.bank_provider().own_running_bank().unwrap());
+    b.receive_package_stream(stream_of(manifest), None)
+        .await
+        .unwrap();
+    assert_eq!(b.staged_needs(), Some(vec!["rootfs".into()]));
+}
+
+/// Another content of the part [`ROOTFS`] is.
+const OLD_ROOTFS: (&str, &[u8]) = ("rootfs", b"the root filesystem before");
+
+/// The node starts while the component does not answer: the stored state is
+/// shown and a session is refused, saying so. The first time it answers,
+/// whatever asks it, its trial is settled as at a start.
+#[tokio::test]
+async fn a_component_unreachable_at_start_is_settled_when_it_answers() {
+    for way in ["poll", "session", "data", "commit"] {
+        let (mut node, device, _) = in_trial(&format!("own-late-{way}")).await;
+        // Back on its own, not reachable when the node starts.
+        device.run(Bank::A);
+        device.set_fails(Some(Fails::Running));
+        node.restart();
+        let nv = node.nv_bytes();
+        let p = Arc::new(nad_provider(&node, &device));
+        let b = nad_with(&node, p.clone());
+
+        let state = b.get_activation_state().await.unwrap();
+        assert_eq!(state.state, FlashState::Activated, "{way}");
+        let e = b.start_flash().await.expect_err("refused");
+        assert!(matches!(e, BackendError::Transport(_)), "{way}: {e:?}");
+        assert!(e.to_string().contains("has not answered yet"), "{e}");
+        assert_eq!(node.nv_bytes(), nv, "{way}: nothing written");
+
+        device.set_fails(None);
+        p.age_held_answer(Duration::from_secs(6));
+        match way {
+            "poll" => {
+                let state = b.get_activation_state().await.unwrap();
+                assert_eq!(state.state, FlashState::Complete);
+            }
+            "session" => {
+                b.start_flash().await.unwrap();
+            }
+            "data" => {
+                p.banks().unwrap();
+                b.read_data(&[UPDATE_MODE_PARAM_ID.to_string()])
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                // Nothing is in trial any more: nothing to commit.
+                let out = verdict(&node, &[component(&b)], Verdict::Commit).await;
+                assert!(out.acted.is_empty() && out.errors.is_empty());
+            }
+        }
+        assert_eq!(row(&node), (Bank::A, true), "{way}: as at a start");
+        assert_eq!(*b.running_bank.lock().unwrap(), Bank::A, "{way}");
+        assert_eq!(device.calls(), ["switch B"], "{way}: never switched");
+    }
+}
+
+/// Settled late and still on its trial bank, it is still in trial, and what a
+/// cut left of the activation is finished. It is settled once: a component
+/// that goes back afterwards is not, as after any start.
+#[tokio::test]
+async fn a_late_answer_settles_the_trial_once() {
+    let (mut node, device, _) = in_trial("own-late-once").await;
+    let bank_b = node.images().join("nad/bank_b");
+    std::fs::write(bank_b.join("rootfs"), ROOTFS.1).unwrap();
+    device.set_fails(Some(Fails::Running));
+    node.restart();
+    let p = nad_provider(&node, &device);
+    assert_eq!(files_in(&bank_b), [PAIR[0], PAIR[1], "rootfs"]);
+
+    device.set_fails(None);
+    assert_eq!(p.own_running_bank().unwrap(), Ok(Bank::B));
+    assert_eq!(files_in(&bank_b), PAIR);
+    assert_eq!(row(&node), (Bank::B, false));
+
+    device.run(Bank::A);
+    assert_eq!(p.own_running_bank().unwrap(), Ok(Bank::A));
+    assert_eq!(row(&node), (Bank::B, false), "not settled again");
+}
+
+/// The node restarted since a complete upload: what is needed and what the
+/// execute says agree — the manifest again, and nothing is activated without
+/// it. Sent again, no part is.
+#[tokio::test]
+async fn a_restart_after_the_upload_needs_the_manifest_again() {
+    let mut node = Node::new("own-restart-needs");
+    let device = Device::new(&[KERNEL]);
+    prepare(&nad(&node, &device)).await;
+    node.restart();
+    let b = nad(&node, &device);
+
+    assert_eq!(b.staged_needs(), Some(vec!["manifest".into()]));
+    let e = b.finalize_flash().await.expect_err("refused").to_string();
+    assert!(e.contains("send the manifest again"), "{e}");
+    assert!(device.0.lock().unwrap().steps.is_empty(), "not activated");
+    assert_eq!(row(&node), (Bank::A, true));
+
+    let manifest = manifest_for("nad", &[KERNEL, ROOTFS]);
+    push_manifest(&b, "u-nad", manifest).await;
+    assert_eq!(b.staged_needs(), Some(vec![]));
+    b.finalize_flash().await.unwrap();
+    assert_eq!((device.runs(), row(&node)), (Bank::B, (Bank::B, false)));
+}
+
+/// Panics on the first manifest it is given.
+struct PanicsOnce(AtomicBool);
+impl ManifestProvider for PanicsOnce {
+    fn validate(&self, data: &[u8], min: u32) -> Result<ValidatedFirmware, ManifestError> {
+        assert!(self.0.swap(true, Ordering::SeqCst), "judging panics");
+        Canned {
+            secver: SECVER,
+            release: "2.0",
+        }
+        .validate(data, min)
+    }
+}
+
+/// A panic while the component's stored manifest is judged fails that read;
+/// the next one asks the component again.
+#[test]
+fn a_panic_while_judging_a_manifest_does_not_end_the_reports() {
+    let node = Node::new("own-judge-panics");
+    let device = Device::new(&[]);
+    device.0.lock().unwrap().manifests[0] = HeldManifest::Signed(manifest_for("nad", &[OLD]));
+    let p = nad_provider(&node, &device)
+        .with_manifest_provider(Arc::new(PanicsOnce(AtomicBool::new(false))));
+
+    let read = std::panic::AssertUnwindSafe(|| p.banks_report());
+    std::panic::catch_unwind(read).expect_err("the judging panics");
+
+    let held = p.banks_report().unwrap().held.unwrap().unwrap();
+    assert_eq!(held.active.manifest, HeldManifestState::Signed);
+    assert_eq!(device.times("report"), 2, "asked again");
+}
+
+/// In trial, and the component is found on the other bank: a manifest upload
+/// does not make that one the committed bank, which would end the trial
+/// without a verdict.
+#[tokio::test]
+async fn a_manifest_does_not_settle_the_running_bank_in_trial() {
+    let node = Node::new("own-trial-drift");
+    let device = Device::new(&[KERNEL]);
+    let b = nad(&node, &device);
+    b.start_flash().await.unwrap();
+    {
+        let mut nv = node.nv.lock().unwrap();
+        let mut state = nv.read_boot_state().unwrap();
+        state.banks[SET.as_index()].active_bank = Bank::B;
+        state.banks[SET.as_index()].committed = false;
+        nv.write_boot_state(&mut state).unwrap();
+    }
+    let nv = node.nv_bytes();
+
+    b.receive_package_stream(stream_of(manifest_for("nad", &[KERNEL])), None)
+        .await
+        .expect_err("in trial");
+
+    assert_eq!(row(&node), (Bank::B, false));
+    assert_eq!(node.nv_bytes(), nv, "nothing written");
+    assert!(!node.images().join("nad").exists(), "nothing staged");
+}
+
+/// [`Device`] without its switch.
+struct NoSwitch(Arc<Device>);
+impl BankActivator for NoSwitch {
+    fn activate(&self, dir: &Path) -> Result<(), BankActivatorError> {
+        self.0.activate(dir)
+    }
+    fn held_content(&self) -> Option<&dyn HeldContent> {
+        Some(self)
+    }
+}
+impl HeldContent for NoSwitch {
+    fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError> {
+        self.0.holds(part)
+    }
+    fn report(&self) -> Result<HeldReport, HeldContentError> {
+        self.0.report()
+    }
+}
+
+/// Held content on two banks without a switch of its own is ignored: the
+/// component is an ordinary A/B one and is never asked.
+#[tokio::test]
+async fn held_content_on_two_banks_without_a_switch_is_ignored() {
+    let node = Node::new("own-no-switch");
+    let device = Device::new(&[KERNEL]);
+    let p = IvdBankProvider::new(
+        node.nv.clone(),
+        SET,
+        false,
+        Some(node.images()),
+        "nad".into(),
+        Some(node.hsm.clone()),
+        Some(Arc::new(NoSwitch(device.clone()))),
+        Some(node.selector.clone()),
+    )
+    .with_hsm_crypto(node.crypto.clone());
+    assert!(p.held_content().is_none());
+    let b = nad_with(&node, p);
+
+    push_manifest(&b, "u-nad", manifest_for("nad", &[KERNEL])).await;
+
+    assert_eq!(b.staged_needs(), Some(vec!["kernel".into()]));
+    assert!(!kept_manifest(&node).exists());
+    let report = b.bank_provider().banks_report().unwrap();
+    assert!(report.held.is_none());
+    assert_eq!(device.entered(), 0, "never asked");
+}
+
+/// A verdict over the component alone neither proves nor holds the vector's
+/// commit: a vector that cannot commit does not fail it.
+#[tokio::test]
+async fn a_verdict_over_the_component_alone_does_not_need_the_vector() {
+    use machine_mgr::{FileSelectorStore, SignerMode, SwitchableSigner, SystemBankManager};
+    let (node, device, b) = in_trial("own-vector-down").await;
+    let signer = SwitchableSigner::new();
+    let store = FileSelectorStore::new(node.images().join("vector"), Box::new(signer.clone()));
+    let mut vector = SystemBankManager::load(Box::new(store)).unwrap();
+    vector.stage("vm1", Bank::B, BTreeMap::new());
+    vector.seal(None).unwrap();
+    signer.set(SignerMode::Unavailable);
+    vector.check_commit().expect_err("cannot commit");
+    let asked = signer.calls();
+    let vector = Arc::new(std::sync::RwLock::new(vector));
+
+    let out = run_verdict(
+        &[component(&b)],
+        Verdict::Commit,
+        sovd_api::Tree::V1,
+        &sovd_api::AppState::new(std::collections::HashMap::new()),
+        Some(&vector),
+    )
+    .await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.acted, ["nad"]);
+    assert_eq!(device.calls(), ["switch B", "commit"]);
+    assert_eq!(row(&node), (Bank::B, true));
+    assert_eq!(signer.calls(), asked, "the vector is not touched");
+    assert!(vector.read().unwrap().is_trial());
+}
+
+/// Committed already: the component is not called.
+#[tokio::test]
+async fn a_commit_when_committed_does_not_call_the_component() {
+    let (node, device, b) = in_trial("own-commit-twice").await;
+    b.bank_provider().commit().unwrap();
+    let made = device.entered();
+    device.set_fails(Some(Fails::Commit));
+    b.bank_provider().commit().unwrap();
+    assert_eq!(device.entered(), made);
+    assert_eq!(device.calls(), ["switch B", "commit"]);
+    assert_eq!(row(&node), (Bank::B, true));
+}
+
+/// A second upload cut between its staging record and its manifest: the first
+/// one's manifest went with the parts it named, so the new record is not
+/// activated with it.
+#[tokio::test]
+async fn a_kept_manifest_does_not_outlive_the_update_it_is_of() {
+    let node = Node::new("own-kept-torn");
+    let device = Device::new(&[KERNEL]);
+    prepare(&nad(&node, &device)).await;
+    assert!(kept_manifest(&node).exists());
+
+    let p = nad_provider(&node, &device);
+    let record = p.staging_record(Bank::B).unwrap().unwrap();
+    p.prune_target(Bank::B, &[]).unwrap();
+    p.write_staging_record(Bank::B, Some(&record)).unwrap();
+    // Cut here: the new record is there, its manifest is not kept yet.
+    let p = nad_provider(&node, &device);
+    let e = p.activate(Bank::B).expect_err("no manifest").to_string();
+
+    assert!(e.contains("send the manifest again"), "{e}");
+    assert!(device.0.lock().unwrap().steps.is_empty());
+    assert_eq!(device.runs(), Bank::A);
 }

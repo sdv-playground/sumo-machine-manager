@@ -1028,6 +1028,13 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // sync after every NV write. This eliminates the NV-mutex
         // contention that turned the campaign-viewer's poll cycle into
         // a 10-15 s blocked dance during flash on QNX/eMMC.
+        // One exception, which does not wait for it either: a component that
+        // switches itself may have had its trial settled since.
+        if self.owns_switch() {
+            if let Ok(nv) = self.nv.try_lock() {
+                self.follow_settled_trial_locked(&nv);
+            }
+        }
         let mut values = Vec::new();
 
         for param_id in param_ids {
@@ -2687,6 +2694,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             .lock()
             .map_err(|_| BackendError::Internal("lock".into()))?;
 
+        self.follow_settled_trial_locked(&nv);
         // Use running_bank for versions (not NV active_bank which may be staged)
         let rb = *self.running_bank.lock().unwrap();
         let active_meta = nv.read_fw_meta(self.bank_set, rb);

@@ -762,10 +762,20 @@ staging record with `held` parts is not sealed for a component without `held_con
 The component is asked for its report by one caller at a time, with no lock held. Others are
 meanwhile given its last answer when it is under 30 s old, else `unavailable`; an activation, commit
 or rollback drops the last answer without waiting, and an answer under way across it is discarded.
-`report` and `running` are asked on a helper thread, one at a time, and waited for at most 10 s
-(`with_held_query_limit`): an overrun is `Unavailable`, to every caller at once until the component
-has answered, and the late answer is dropped. `holds`, `store_manifest`, `switch`, `commit` and
-`rollback` are not limited. `banks_report` gives `banks` and the report from one answer.
+`banks_report` gives `banks` and the report from one answer.
+
+Every call of the engine into the component goes through `HeldQuery`, which makes it on a helper
+thread and waits a limited time: `running` and `report` 10 s (`with_held_query_limit`), `holds`
+120 s per part, `store_manifest` 60 s, `switch`, `commit` and `rollback` 45 min. An overrun fails
+what the engine was doing with an error that names the call and the limit; the call may still be
+running, and its late answer is dropped. The wait itself is under `block_in_place`, so the other
+tasks of a multi-thread tokio runtime go on. A component has one call at a time, whichever
+provider makes it (they share the activator): the others wait their turn within their own limit,
+and are refused at once behind a call that has overrun; a question is also refused at once behind
+`store_manifest`, `switch`, `commit` or `rollback`. The one exception: those four do not wait for a
+`running` or `report`, so a status poll that hangs holds up no update. `activate` is not limited.
+A `holds` without an answer in time refuses the manifest and leaves what was staged before as it
+is; an error the component itself gives still means that the payload is needed.
 
 The signed manifest lives with the content. The uploaded envelope is kept, byte for byte, in
 `<set>/staging-<bank>.suit` (written after the staging record, removed before it or its parts) and
@@ -789,7 +799,8 @@ any A/B component; the boot vector has no row for it, and its provider is given 
 | Execute | NV install (in trial), activator on the bank dir, `store_manifest`, `switch(target)`; not part of the node arming. An error rolls NV's row back as for a failed activator; when NV cannot be written, the execute's error says both. Then the payload files go; the transfer is `Activated` |
 | Commit | `commit()`, then NV. Refused when the component runs another bank than the trial's |
 | Rollback | `rollback(previous)`, then NV, then the trial bank's dir is wiped |
-| Start | In trial and `running()` is the trial bank: still in trial. The other bank: NV rolled back, logged. Error: nothing changes. Committed and the other bank: logged only |
+| Start | In trial and `running()` is the trial bank: still in trial. The other bank: NV rolled back, logged. Error: nothing changes, and the first answer after it is treated so instead, once; until then the stored state is shown and an update is refused. Committed and the other bank: logged only |
+| Restart before the execute | The install is not in NV, so the execute is refused and `needs` is `["manifest"]`: the client sends the manifest again, and no part that is there |
 
 `banks` reports `running()` as the active bank, cached with the report; when the component cannot
 be asked, NV's active bank and `content: "unavailable"`. `run_verdict` holds the vector's commit

@@ -213,19 +213,45 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
 
     /// The bank a component that switches itself runs, asked now; `None` for
     /// any other component.
-    fn own_running_bank(&self) -> BackendResult<Option<Bank>> {
+    pub(super) fn own_running_bank(&self) -> BackendResult<Option<Bank>> {
         if !self.owns_switch() {
             return Ok(None);
         }
-        self.bank_provider
+        let running = self
+            .bank_provider
             .own_running_bank()
             .transpose()
             .map_err(|e| {
                 BackendError::Transport(format!(
-                    "update refused: '{}' does not say which bank it runs: {e}",
+                    "update refused: '{}' has not answered yet which bank it runs: {e}",
                     self.entity_info.id
                 ))
-            })
+            })?;
+        if let Ok(nv) = self.nv.lock() {
+            self.follow_settled_trial_locked(&nv);
+        }
+        Ok(running)
+    }
+
+    /// The bank provider settles the trial of a component that switches
+    /// itself with the first answer the component gives, which may be long
+    /// after this backend was built: when NV's committed bank is then another
+    /// one than what is served, serve that. Not in trial, where NV names the
+    /// new bank before the component has switched to it. Any other component:
+    /// nothing.
+    pub(super) fn follow_settled_trial_locked(&self, nv: &NvStore<D>) {
+        if !self.owns_switch() {
+            return;
+        }
+        let Some(state) = nv.read_boot_state() else {
+            return;
+        };
+        let row = &state.banks[self.bank_set.as_index()];
+        let served = *self.running_bank.lock().unwrap();
+        if row.committed && row.active_bank != served {
+            *self.running_bank.lock().unwrap() = row.active_bank;
+            self.refresh_did_cache_locked(nv);
+        }
     }
 
     /// Before an update of a component that switches itself is staged: its
@@ -666,6 +692,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             }
         };
 
+        if let Ok(nv) = self.nv.lock() {
+            self.follow_settled_trial_locked(&nv);
+        }
         let running = *self.running_bank.lock().unwrap();
         if selected != running {
             return Err(BackendError::Busy(format!(

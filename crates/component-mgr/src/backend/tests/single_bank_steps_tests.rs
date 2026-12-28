@@ -98,6 +98,8 @@ struct FakeDevice {
     report: Mutex<HeldReport>,
     down: AtomicBool,
     asked: AtomicUsize,
+    /// The parts `holds` was asked about, with their size.
+    asked_for: Mutex<Vec<(String, u64)>>,
     /// The manifests it was given to store.
     stored: Mutex<Vec<Vec<u8>>>,
     store_fails: AtomicBool,
@@ -115,6 +117,8 @@ impl FakeDevice {
 impl HeldContent for FakeDevice {
     fn holds(&self, part: &machine_mgr::HeldPart) -> Result<bool, HeldContentError> {
         self.answer()?;
+        let asked = (part.name.clone(), part.size);
+        self.asked_for.lock().unwrap().push(asked);
         Ok(self.idle.lock().unwrap().contains(&part.sha256))
     }
     fn report(&self) -> Result<HeldReport, HeldContentError> {
@@ -1268,6 +1272,67 @@ async fn a_stored_manifest_is_verified_against_what_the_bank_holds() {
     assert_eq!(bank["manifest"], "none");
     assert_eq!(bank["images"], images);
     assert!(bank.get("version").is_none());
+}
+
+/// The digest is the manifest's and the size is not: the bank does not hold
+/// what the manifest names.
+#[tokio::test]
+async fn a_stored_manifest_naming_another_size_is_invalid() {
+    let rig = Rig::holding(&[]);
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    assert!(rig.anchors.set(Arc::new(Firmware { secver: 2 })).is_ok());
+    let manifest = HeldManifest::Signed(signed_manifest(&key, &[KERNEL]));
+    for (size, state) in [
+        (KERNEL.1.len() as u64, "signed"),
+        (KERNEL.1.len() as u64 + 1, "invalid"),
+    ] {
+        let img = ImageEntry {
+            size,
+            sha256: sha(KERNEL.1),
+        };
+        *rig.device().report.lock().unwrap() = HeldReport {
+            active: HeldParts::from([("kernel".into(), Some(img))]),
+            active_manifest: manifest.clone(),
+            ..Default::default()
+        };
+        let entry = update_state_entry(rig.backend(2, rig.provider(None))).await;
+        assert_eq!(entry["active"]["manifest"], state, "{size}");
+    }
+}
+
+/// The component is not asked about a part whose manifest entry states no
+/// size, not even with size 0: the part is needed.
+#[tokio::test]
+async fn a_part_without_a_size_is_not_asked_about() {
+    use sumo_codec::commands::CommandValue;
+    use sumo_codec::parameters::ParameterValue;
+    let rig = Rig::holding(&[KERNEL, ROOTFS]);
+    let b = rig.backend(2, rig.provider(None));
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let mut envelope =
+        sumo_codec::decode::decode_envelope(&signed_manifest(&key, &[KERNEL, ROOTFS])).unwrap();
+    // The kernel is the first part.
+    let params = envelope
+        .manifest
+        .common
+        .shared_sequence
+        .items
+        .iter_mut()
+        .find_map(|item| match &mut item.value {
+            CommandValue::Parameters(params) => Some(params),
+            _ => None,
+        })
+        .unwrap();
+    params.retain(|p| !matches!(p.value, ParameterValue::ImageSize(_)));
+    let manifest = sumo_onboard::manifest::Manifest { envelope };
+    assert_eq!(manifest.image_size(0), None);
+
+    let (kept, held) = b.reconcile_staging(Bank::A, &manifest, &[0, 1]).unwrap();
+
+    assert!(kept.is_empty());
+    assert_eq!(held, [1], "the kernel is needed");
+    let asked = rig.device().asked_for.lock().unwrap().clone();
+    assert_eq!(asked, [("rootfs".to_string(), ROOTFS.1.len() as u64)]);
 }
 
 async fn installed_manifest(rig: &Rig) -> serde_json::Value {

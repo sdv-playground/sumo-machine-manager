@@ -101,17 +101,24 @@ pub trait BankActivator: Send + Sync {
 
 /// Answers for the content of a component that holds it itself. See
 /// [`BankActivator::held_content`].
+///
+/// The engine makes every call of this trait and of [`OwnSwitch`] on a thread
+/// of its own and waits a limited time, stated at each. A call not back by
+/// then has failed for the engine, and may still be running: nothing stops
+/// it. Until it has returned no other call is made, except that
+/// `store_manifest`, `switch`, `commit` and `rollback` may come while a
+/// `running` or `report` is out. A late answer is dropped.
 pub trait HeldContent: Send + Sync {
     /// Whether an activation that names `part` can succeed without its payload
     /// being delivered. Asked once per undelivered part when a manifest
-    /// arrives. An error reads as "not held": the client must deliver.
+    /// arrives. An error reads as "not held": the client must deliver. Limit:
+    /// 120 s per part; without an answer by then the manifest is refused.
     fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError>;
 
     /// What the component holds now, per bank. Read by status polls (the
     /// engine caches the answer for a few seconds): it answers from records,
     /// not by reading the device, and says `Unavailable` promptly when the
-    /// component cannot be asked, during an activation included. The engine
-    /// waits a limited time for it.
+    /// component cannot be asked, during an activation included. Limit: 10 s.
     fn report(&self) -> Result<HeldReport, HeldContentError>;
 
     /// Store the signed manifest of the update just written (the envelope the
@@ -119,8 +126,8 @@ pub trait HeldContent: Send + Sync {
     /// bank an activation writes. [`Self::report`] returns it with that bank
     /// from then on, until the bank is written again. Called after
     /// [`BankActivator::activate`] succeeded and before the switch; an error
-    /// fails the activation. Repeatable, as the activation is. Default: not
-    /// stored.
+    /// fails the activation. Repeatable, as the activation is. Limit: 60 s.
+    /// Default: not stored.
     fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
         let _ = manifest;
         Ok(())
@@ -140,10 +147,16 @@ pub trait HeldContent: Send + Sync {
 /// The switch of a component that changes between its banks itself. Every call
 /// is repeatable: it may have been cut, or have succeeded without the node
 /// recording it. See [`HeldContent::switch`].
+///
+/// `switch`, `commit` and `rollback` are waited for 45 min each. That is an
+/// upper guard, not how long they should take: keep a tighter limit of your
+/// own and return an error. One that overran may still take effect after the
+/// engine has recorded it as failed.
 pub trait OwnSwitch: Send + Sync {
     /// The bank the component runs now. Read by status polls (cached like
     /// [`HeldContent::report`]), before an update is staged or committed, and
-    /// at start. The engine waits a limited time for it.
+    /// at start; when it cannot be asked at start, the first answer after it
+    /// settles the trial. Limit: 10 s.
     fn running(&self) -> Result<Bank, HeldContentError>;
 
     /// Make the component run `to`. `Ok`: it runs `to` now. `Err`: it does

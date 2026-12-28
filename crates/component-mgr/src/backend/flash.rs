@@ -5,6 +5,9 @@ use super::*;
 /// parts the component holds itself.
 type SettledParts = (Vec<(usize, hsm::ivd::IvdFile)>, Vec<usize>);
 
+/// The part id a client uploads the manifest itself under.
+const MANIFEST_PART_ID: &str = "manifest";
+
 impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// Reconcile the manifested-but-un-pushed components `absent` (component
     /// indices, in manifest order) so the target bank is
@@ -333,15 +336,17 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 }
             }
         }
+        // Asked before anything is removed: a component that does not answer
+        // in time leaves the bank and its record as they were.
+        let staged: BTreeSet<usize> = kept.iter().map(|(i, _)| *i).collect();
+        let (held, held_parts): (Vec<usize>, Vec<StagedPart>) = self
+            .resolve_held(manifest, &absent_parts(parts, &staged))?
+            .into_iter()
+            .unzip();
         let keep: Vec<String> = kept.iter().map(|(_, f)| f.relative_path.clone()).collect();
         self.bank_provider
             .prune_target(bank, &keep)
             .map_err(|e| BackendError::Internal(e.to_string()))?;
-        let staged: BTreeSet<usize> = kept.iter().map(|(i, _)| *i).collect();
-        let (held, held_parts): (Vec<usize>, Vec<StagedPart>) = self
-            .resolve_held(manifest, &absent_parts(parts, &staged))
-            .into_iter()
-            .unzip();
         let record = (!parts.is_empty()).then(|| StagingRecord {
             held: held_parts,
             ..self.new_staging_record(
@@ -364,17 +369,19 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// content itself says it holds: such an update needs no payload for
     /// them. A component that cannot be asked holds nothing, nor is a part
     /// asked about whose manifest entry states no size or no SHA-256 — the
-    /// client delivers. Empty for a component without held content.
+    /// client delivers. One that does not answer in time is an error: the
+    /// question may still occupy it, so the next part is not asked about.
+    /// Empty for a component without held content.
     fn resolve_held(
         &self,
         manifest: &sumo_onboard::manifest::Manifest,
         absent: &[usize],
-    ) -> Vec<(usize, StagedPart)> {
+    ) -> BackendResult<Vec<(usize, StagedPart)>> {
         let Some(content) = self.bank_provider.held_content() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let ask = |i: usize| -> Option<StagedPart> {
-            let part = machine_mgr::HeldPart {
+        let part_of = |i: usize| -> Option<machine_mgr::HeldPart> {
+            Some(machine_mgr::HeldPart {
                 name: crate::bank_spec::payload_target_name_for_id(manifest.component_id(i))
                     .ok()?,
                 sha256: manifest
@@ -385,24 +392,38 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     .try_into()
                     .ok()?,
                 size: manifest.image_size(i)?,
+            })
+        };
+        let mut held = Vec::new();
+        for &i in absent {
+            let Some(part) = part_of(i) else {
+                continue;
             };
             match content.holds(&part) {
                 Ok(true) => {
                     tracing::info!(component = i, part = %part.name, "part held by the component — no payload needed");
-                    Some(StagedPart {
-                        name: part.name,
-                        size: part.size,
-                        sha256: hex::encode(part.sha256),
-                    })
+                    held.push((
+                        i,
+                        StagedPart {
+                            name: part.name,
+                            size: part.size,
+                            sha256: hex::encode(part.sha256),
+                        },
+                    ));
                 }
-                Ok(false) => None,
+                Ok(false) => {}
+                Err(e) if crate::held_query::is_not_in_time(&e) => {
+                    return Err(BackendError::Transport(format!(
+                        "update refused: '{}' does not say whether it holds part '{}': {e}",
+                        self.entity_info.id, part.name
+                    )));
+                }
                 Err(e) => {
                     tracing::warn!(component = i, part = %part.name, error = %e, "component not asked for its part — the payload is needed");
-                    None
                 }
             }
-        };
-        absent.iter().filter_map(|&i| Some((i, ask(i)?))).collect()
+        }
+        Ok(held)
     }
 
     /// The components of `parts` that `bank`'s staging record counts as held
@@ -466,7 +487,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// The parts of the staged update's manifest still to be sent: neither
     /// staged nor held by the component. Empty when the update is complete;
     /// `None` when nothing is staged — also after a restart in the middle of
-    /// an upload, whose manifest is gone: the client sends it again.
+    /// an upload, whose manifest is gone: the client sends it again. A
+    /// component that switches itself needs its manifest again
+    /// (`["manifest"]`) for a complete update too when the process restarted
+    /// since: the execute records the install from it, and refuses without.
     pub(crate) fn staged_needs(&self) -> Option<Vec<String>> {
         if !self.config.updates {
             return None;
@@ -507,7 +531,13 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             .ok()
             .flatten()
             .filter(|r| r.sealed && (complete || r.update_id.is_some()))
-            .map(|_| Vec::new())
+            .map(|_| {
+                if !complete && self.owns_switch() {
+                    vec![MANIFEST_PART_ID.to_string()]
+                } else {
+                    Vec::new()
+                }
+            })
     }
 
     /// Note one verified part in `bank`'s staging record, BEFORE the upload
@@ -741,7 +771,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         // "Disabled ⇒ never uncommitted" holds because the disable enact refuses
         // a component mid-trial, not by refusing the flash.
 
-        if !self.config.single_bank && self.bank_provider.banks().is_some_and(|b| b.in_trial) {
+        let in_trial =
+            || !self.config.single_bank && self.bank_provider.banks().is_some_and(|b| b.in_trial);
+        // Whether the trial of a component that switches itself still stands
+        // is the component's to say: NV's is settled with its first answer.
+        if in_trial() && (self.own_running_bank()?.is_none() || in_trial()) {
             return Err(BackendError::Busy(format!(
                 "bank set {:?} is in trial mode (active={:?}, uncommitted) — \
                  commit or rollback the pending upgrade before starting a new one",

@@ -518,7 +518,8 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             // with no trial to roll back: it is not switched.
             if self.owns_switch() && !self.arm_installed.load(Ordering::SeqCst) {
                 return Err(BackendError::Internal(
-                    "bank activation failed: the install is not recorded in NV — nothing activated"
+                    "bank activation failed: the install is not recorded in NV — nothing \
+                     activated; send the manifest again"
                         .into(),
                 ));
             }

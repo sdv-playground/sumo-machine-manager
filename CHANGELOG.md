@@ -43,7 +43,12 @@ what a consumer has to touch when it moves its pin.
     components alone does not check, hold or write the boot vector;
   - at start a trial stands while the component runs its trial bank, whatever the number of
     boots. A component that went back on its own is recorded as rolled back, never switched
-    again; one that cannot be asked leaves NV as it is.
+    again; one that cannot be asked leaves NV as it is, and is settled the same way, once, the
+    first time it answers. Until then the stored state is shown and a new session is refused:
+    the component has not answered yet which bank it runs;
+  - an update sealed before a restart and not executed has `needs: ["manifest"]` in
+    `x-update-state`, and its execute is refused with the same advice: send the manifest again
+    (no part that is there is sent again).
 
   Held content without a switch stays honoured on a single bank only. `component-factory` refuses
   a component with a switch that is configured with one bank or without rollback.
@@ -66,9 +71,12 @@ what a consumer has to touch when it moves its pin.
     `manifest_b64` / `signature_b64` are still the unit's statement of the delivered files and do
     not attest `files`;
   - a factory reset removes the `held-<bank>` markers;
-  - `report` and `running` are waited for at most 10 s
-    (`IvdBankProvider::with_held_query_limit`), then the component is `unavailable`, to everyone
-    at once until it has answered. The late answer is dropped;
+  - every call into the component is made on a thread of its own and waited for a limited time:
+    `report` and `running` 10 s (`IvdBankProvider::with_held_query_limit`), `holds` 120 s per
+    part, `store_manifest` 60 s, `switch`, `commit` and `rollback` 45 min. Then the operation
+    fails, naming the call and the limit; the call may still be running. A manifest upload whose
+    `holds` is not answered in time is refused. A component is called once at a time, except that
+    `store_manifest`, `switch`, `commit` and `rollback` do not wait for a `report` or `running`;
   - one read of `x-update-state` is built from one answer of the component.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
   carries `needs`: the names of the parts still to be sent (empty when everything is there).

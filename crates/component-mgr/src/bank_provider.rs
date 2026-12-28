@@ -38,7 +38,7 @@ use machine_mgr::{
     HeldReport, ImageEntry, OwnSwitch, ResetKind, SealOutcome,
 };
 
-use crate::held_query::HeldQuery;
+use crate::held_query::{Call, HeldQuery};
 use crate::manifest_provider::ManifestProvider;
 use crate::ota;
 
@@ -69,6 +69,16 @@ struct HeldReportCache {
     /// How often the last answer was forgotten: an answer asked for before
     /// the latest is not kept.
     forgotten: u64,
+}
+
+/// A caller is asking the component; no longer when this is dropped, a panic
+/// while its answer is judged included.
+struct Asking<'a>(&'a Mutex<HeldReportCache>);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("held_report poisoned").asking = false;
+    }
 }
 
 /// The IVD/A-B [`BankProvider`]: signed CBOR manifest in a bank dir, optional
@@ -141,8 +151,12 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     /// error too, so a component that is down is not asked on every poll.
     /// Never locked while the component is asked.
     held_report: Mutex<HeldReportCache>,
-    /// Asks that component, for a limited time.
-    held_query: HeldQuery,
+    /// That component as this provider calls it, each call for a limited time.
+    held: Option<HeldQuery>,
+    /// A component that switches itself has not said yet which bank it runs:
+    /// the start-up step ([`settle_own_trial`](Self::settle_own_trial)) is
+    /// still to be done. Locked while it is done.
+    trial_unsettled: Mutex<bool>,
     /// Verifies the manifests that component stores with its content. Set via
     /// [`with_manifest_provider`](Self::with_manifest_provider).
     manifest_provider: Option<Arc<dyn ManifestProvider>>,
@@ -227,9 +241,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             Some(true) => {
                 let provider = Self {
                     selector: None,
+                    trial_unsettled: Mutex::new(true),
                     ..provider
                 };
-                provider.settle_own_trial();
+                if let Some(Err(e)) = provider.own_running_bank() {
+                    tracing::warn!(component = %provider.component_id, error = %e, "the component does not say which bank it runs — NV left as it is until it does");
+                }
                 return provider;
             }
             _ => {}
@@ -300,6 +317,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             dir_name,
             hsm,
             hsm_crypto: None,
+            held: bank_activator.as_ref().and_then(HeldQuery::new),
+            trial_unsettled: Mutex::new(false),
             bank_activator,
             running_bank: Mutex::new(running_bank),
             selector,
@@ -307,7 +326,6 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             manifest_row: false,
             read_only: false,
             held_report: Mutex::default(),
-            held_query: HeldQuery::default(),
             manifest_provider: None,
             #[cfg(test)]
             step_hook: None,
@@ -352,7 +370,16 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// it is asked what it holds or which bank it runs. Default 10 s, which is
     /// also what the start-up question of [`new`](Self::new) waits.
     pub fn with_held_query_limit(mut self, limit: Duration) -> Self {
-        self.held_query.limit = limit;
+        if let Some(held) = &mut self.held {
+            held.limits.status = limit;
+        }
+        self
+    }
+
+    /// Test seam: how long the component is waited for, per call.
+    #[cfg(test)]
+    pub(crate) fn with_held_limits(mut self, limits: crate::held_query::Limits) -> Self {
+        self.held.as_mut().expect("held content").limits = limits;
         self
     }
 
@@ -1609,7 +1636,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// Start-up step of a component that switches itself: its trial, as NV
-    /// records it, against the bank it runs.
+    /// records it, against `running`, the bank it runs. Done with the first
+    /// answer it gives, once in the life of this provider: when it is built,
+    /// or, of a component that could not be asked then, at the first later
+    /// question it answers. Until then NV stays as it is. Every update asks
+    /// it before anything is installed, so a trial of this process never
+    /// starts before this is done.
     /// - In trial on that bank: still in trial, whatever the number of
     ///   starts; what a cut left of the activation is finished.
     /// - In trial and it runs the other bank (it went back on its own, or the
@@ -1617,20 +1649,16 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     ///   NV as rolled back. The component is never switched here.
     /// - Committed and it runs the other bank: logged; the next update targets
     ///   the bank it does not run.
-    /// - It cannot be asked: NV stays as it is.
-    fn settle_own_trial(&self) {
+    fn settle_own_trial(&self, running: Bank) {
+        let mut unsettled = self
+            .trial_unsettled
+            .lock()
+            .expect("trial_unsettled poisoned");
+        if !std::mem::take(&mut *unsettled) {
+            return;
+        }
         let Some((active, committed)) = self.nv_row() else {
             return;
-        };
-        let Some(running) = self.own_running_bank() else {
-            return;
-        };
-        let running = match running {
-            Ok(running) => running,
-            Err(e) => {
-                tracing::warn!(component = %self.component_id, error = %e, "the component does not say which bank it runs — NV left as it is");
-                return;
-            }
         };
         if running == active {
             if !committed {
@@ -1691,7 +1719,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         }
         let failed =
             |e: HeldContentError| BankError::Failed(format!("commit failed, still in trial: {e}"));
-        let running = self.ask_running().map_err(failed)?;
+        let running = self.ask_running(switch).map_err(failed)?;
         if running != active {
             return Err(BankError::Failed(format!(
                 "commit refused: the component runs bank {running:?}, the trial is bank {active:?}"
@@ -1723,24 +1751,11 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .map_err(|e| BankError::Failed(e.to_string()))
     }
 
-    /// Ask the component a question, for a limited time ([`HeldQuery`]).
-    fn ask<T: Send + 'static>(
-        &self,
-        question: impl FnOnce(&dyn HeldContent) -> Result<T, HeldContentError> + Send + 'static,
-    ) -> Result<T, HeldContentError> {
-        let activator = self
-            .bank_activator
-            .clone()
-            .ok_or_else(|| HeldContentError::Unavailable("no activator".into()))?;
-        self.held_query.ask(activator, question)
-    }
-
     /// The bank a component that switches itself runs, asked now.
-    fn ask_running(&self) -> Result<Bank, HeldContentError> {
-        self.ask(|content| match content.switch() {
-            Some(switch) => switch.running(),
-            None => Err(HeldContentError::Unavailable("no switch".into())),
-        })
+    fn ask_running(&self, switch: &dyn OwnSwitch) -> Result<Bank, HeldContentError> {
+        let running = switch.running()?;
+        self.settle_own_trial(running);
+        Ok(running)
     }
 
     /// One bank of the component's report, as it is served. A signed manifest
@@ -1822,6 +1837,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// change that caused it: dropped, `Unavailable` to its caller.
     fn held_answer(&self) -> Option<HeldAnswer> {
         self.held_content()?;
+        let query = self.held.as_ref()?;
         let unavailable = |why: &str| {
             let e = HeldContentError::Unavailable(why.into());
             HeldAnswer {
@@ -1846,9 +1862,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             cache.asking = true;
             cache.forgotten
         };
+        let asking = Asking(&self.held_report);
         let switches = self.own_switch().is_some();
-        let (running, report) = self
-            .ask(move |content| {
+        let (running, report) = query
+            .ask(Call::Report, move |content| {
                 let running = content
                     .switch()
                     .filter(|_| switches)
@@ -1868,11 +1885,15 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             tracing::warn!(component = %self.component_id, error = %e, "the component does not answer for its content");
         }
         let mut cache = self.held_report.lock().expect("held_report poisoned");
-        cache.asking = false;
         if cache.forgotten != forgotten {
             return Some(unavailable("it changed while it was asked"));
         }
         cache.last = Some((Instant::now(), answer.clone()));
+        drop(cache);
+        drop(asking);
+        if let Some(running) = running {
+            self.settle_own_trial(running);
+        }
         Some(answer)
     }
 
@@ -2860,10 +2881,8 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn held_content(&self) -> Option<&dyn HeldContent> {
-        self.bank_activator
-            .as_ref()?
-            .held_content()
-            .filter(|content| self.single_bank || content.switch().is_some())
+        let held: &dyn HeldContent = self.held.as_ref()?;
+        (self.single_bank || held.switch().is_some()).then_some(held)
     }
 
     fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
@@ -2879,8 +2898,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn own_running_bank(&self) -> Option<Result<Bank, HeldContentError>> {
-        self.own_switch()?;
-        Some(self.ask_running())
+        Some(self.ask_running(self.own_switch()?))
     }
 
     fn keep_manifest(&self, bank: Bank, manifest: &[u8]) -> Result<(), BankError> {
