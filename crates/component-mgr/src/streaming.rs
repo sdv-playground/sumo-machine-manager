@@ -1545,14 +1545,19 @@ pub async fn save_raw_payload(
 
 /// Validate a manifest (small CBOR envelope, no payload).
 /// Uses header-only validation — payloads are uploaded separately.
+/// A manifest that targets another component than `expected_component` is refused.
 pub fn validate_manifest(
     manifest_bytes: &[u8],
     manifest_provider: &dyn ManifestProvider,
     min_security_ver: u32,
+    expected_component: &str,
 ) -> Result<ValidatedFirmware, BackendError> {
-    manifest_provider
-        .validate_header_only(manifest_bytes, min_security_ver)
-        .map_err(|e| BackendError::InvalidRequest(format!("manifest validation: {e}")))
+    validate_header(
+        manifest_provider,
+        manifest_bytes,
+        min_security_ver,
+        expected_component,
+    )
 }
 
 #[cfg(test)]

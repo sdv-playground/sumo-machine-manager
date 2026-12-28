@@ -72,6 +72,10 @@ what a consumer has to touch when it moves its pin.
   - one read of `x-update-state` is built from one answer of the component.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
   carries `needs`: the names of the parts still to be sent (empty when everything is there).
+- component-mgr: a manifest uploaded on its own (its payloads sent separately) that targets another
+  component is refused at the upload, as an integrated package is: `manifest targets '<target>',
+  but this is '<id>'` (400). Before, it was accepted. `streaming::validate_manifest` takes the
+  receiving component's id as a new last argument, `expected_component`.
 - component-mgr: when an activation fails and NV cannot be put back on the previous bank, the
   execute's error says so too, for any two-bank component (it was dropped before).
 

@@ -27,21 +27,25 @@ pub(super) const VM1_PARTS: &[(&str, &[u8])] = &[
 const VM1_GEN: u64 = 3;
 pub(super) const SECVER: u32 = 1;
 
-/// Validates anything, as an update of `release` at security version
-/// `secver` — what happens after the SUIT check is under test here.
+/// Validates any envelope for the component it targets, as an update of
+/// `release` at security version `secver` — what happens after the SUIT check
+/// is under test here.
 pub(super) struct Canned {
     pub(super) secver: u32,
     pub(super) release: &'static str,
 }
 impl ManifestProvider for Canned {
-    fn validate(&self, _d: &[u8], _m: u32) -> Result<ValidatedFirmware, ManifestError> {
+    fn validate(&self, data: &[u8], _m: u32) -> Result<ValidatedFirmware, ManifestError> {
+        let envelope = sumo_codec::decode::decode_envelope(data)
+            .map_err(|e| ManifestError::ParseError(format!("{e:?}")))?;
+        let manifest = sumo_onboard::manifest::Manifest { envelope };
         let mut image_meta = crate::ota::ImageMeta {
             fw_secver: self.secver,
             ..Default::default()
         };
         image_meta.fw_version[..self.release.len()].copy_from_slice(self.release.as_bytes());
         Ok(ValidatedFirmware {
-            component_name: "vm1".into(),
+            component_name: crate::dispatcher::target_component(&manifest)?,
             manifest_type: ManifestType::Firmware,
             image_meta,
             image_data: Vec::new(),

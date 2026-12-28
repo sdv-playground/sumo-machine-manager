@@ -299,7 +299,7 @@ fn multi_component_separate_uploads() {
     let tmp = tempfile::tempdir().unwrap();
 
     // Step 1: Validate manifest (tiny, ~1KB)
-    let validated = validate_manifest(&manifest, &provider, 0).unwrap();
+    let validated = validate_manifest(&manifest, &provider, 0, "vm1").unwrap();
     assert_eq!(validated.component_name, "vm1");
     // The signed manifest signing time (iat) flows offboard → validate →
     // ValidatedFirmware, so the install path can ratchet the safe-time floor

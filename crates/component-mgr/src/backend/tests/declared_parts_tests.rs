@@ -3,6 +3,7 @@
 // ===========================================================================
 use super::super::*;
 use crate::manifest_provider::{ManifestError, ManifestProvider, ValidatedFirmware};
+use crate::suit_provider::SuitProvider;
 use machine_mgr::bank_provider::{BankError, BankProvider};
 use machine_mgr::ResetKind;
 use nv_store::block::MemBlockDevice;
@@ -206,4 +207,126 @@ async fn manifest_naming_an_undeclared_part_is_refused_before_any_payload() {
         ),
         "…and the session advanced to awaiting its payload"
     );
+}
+
+// --- A manifest sent on its own must be for the receiving component ---------
+
+/// The `host` component over `images`, verifying signatures for real, and a
+/// correctly signed detached manifest for each of `targets`.
+fn verifying_backend<const N: usize>(
+    images: &Path,
+    targets: [&str; N],
+) -> (ComponentBackend<MemBlockDevice>, [Vec<u8>; N]) {
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let provider = SuitProvider::with_factory_authority();
+    provider.update_keys(key.public_key_bytes(), None, None);
+
+    let mut nv = NvStore::new(MemBlockDevice::new(MIN_NV_DEVICE_SIZE as usize));
+    nv.write_boot_state(&mut NvBootState::default()).unwrap();
+    let backend = ComponentBackend::with_options(
+        slots::OS,
+        Arc::new(Mutex::new(nv)),
+        Arc::new(provider),
+        ComponentConfig::default(),
+        None,
+        Some(images.to_path_buf()),
+        None,
+    )
+    .with_id("host".into());
+
+    let manifests = targets.map(|target| {
+        MultiComponentBuilder::new()
+            .signing_time(1_700_000_000)
+            .sequence_number(2)
+            .add_component(SuitComponentSpec {
+                id: vec![target.into(), "rootfs".into()],
+                digest: vec![1; 32],
+                size: 16,
+                uri: "#rootfs".into(),
+                encryption_info: None,
+            })
+            .build(&key)
+            .unwrap()
+    });
+    (backend, manifests)
+}
+
+/// Every path under `dir`, sorted.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        if entry.path().is_dir() {
+            paths.extend(tree(&entry.path()));
+        }
+        paths.push(entry.path());
+    }
+    paths.sort();
+    paths
+}
+
+fn assert_wrong_target(err: &BackendError) {
+    assert!(
+        matches!(err, BackendError::InvalidRequest(m)
+            if m == "manifest targets 'vm1', but this is 'host'"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn receive_manifest_refuses_one_for_another_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, [foreign, own]) = verifying_backend(tmp.path(), ["vm1", "host"]);
+
+    assert_wrong_target(&backend.receive_manifest(&foreign).unwrap_err());
+    assert!(backend.manifests.lock().unwrap().is_empty());
+
+    let id = backend
+        .receive_manifest(&own)
+        .expect("a manifest for this component is accepted");
+    assert!(backend.manifests.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test]
+async fn a_session_refuses_a_manifest_for_another_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, [foreign, own]) = verifying_backend(tmp.path(), ["vm1", "host"]);
+    backend.start_flash().await.unwrap();
+    let before = tree(tmp.path());
+
+    let err = backend
+        .receive_package_stream(stream_of(foreign.clone()), None)
+        .await
+        .unwrap_err();
+    assert_wrong_target(&err);
+    assert!(
+        matches!(
+            *backend.flash_session.lock().unwrap(),
+            Some(FlashSessionState::AwaitingManifest)
+        ),
+        "the refused manifest moved nothing — the session still awaits one"
+    );
+    assert!(backend.uploaded_parts.lock().unwrap().is_empty());
+    assert!(backend.manifest_describe.lock().unwrap().is_empty());
+    assert_eq!(tree(tmp.path()), before, "nothing was written");
+
+    // The same session takes the right one.
+    backend
+        .receive_package_stream(stream_of(own), None)
+        .await
+        .expect("a manifest for this component is accepted");
+    assert!(matches!(
+        *backend.flash_session.lock().unwrap(),
+        Some(FlashSessionState::AwaitingPayload { .. })
+    ));
+
+    // After a refusal, an abort leaves no session.
+    backend.abort_flash("").await.unwrap();
+    backend.start_flash().await.unwrap();
+    let err = backend
+        .receive_package_stream(stream_of(foreign), None)
+        .await
+        .unwrap_err();
+    assert_wrong_target(&err);
+    backend.abort_flash("").await.unwrap();
+    assert!(!backend.flash_in_progress());
 }

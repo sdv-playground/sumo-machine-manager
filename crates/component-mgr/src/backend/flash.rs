@@ -771,7 +771,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     // =================================================================
 
     /// Upload a manifest (small CBOR envelope without integrated payloads).
-    /// Validates signature + anti-rollback. Returns manifest_id.
+    /// Validates signature + anti-rollback + target component. Returns manifest_id.
     pub fn receive_manifest(&self, data: &[u8]) -> BackendResult<String> {
         self.ensure_updatable()?;
         let min_security_ver = {
@@ -789,6 +789,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             data,
             self.manifest_provider.as_ref(),
             min_security_ver,
+            &self.entity_info.id,
         )?;
 
         let id = self.next_id();
@@ -984,6 +985,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             &data,
             self.manifest_provider.as_ref(),
             min_security_ver,
+            &self.entity_info.id,
         )?;
 
         // Check if this is an integrated envelope (has inline payloads)
