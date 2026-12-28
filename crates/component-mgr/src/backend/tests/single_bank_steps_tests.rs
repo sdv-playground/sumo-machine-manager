@@ -802,7 +802,6 @@ async fn the_update_state_is_the_components_own_report() {
                 "bank": "B",
                 "images": {
                     "kernel": { "size": 4, "sha256": hex::encode(sha(b"idle")) },
-                    "rootfs": {},
                 },
                 "install_boot_id": null,
                 "sealed": false,

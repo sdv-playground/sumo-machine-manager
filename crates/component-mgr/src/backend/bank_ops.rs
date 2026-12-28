@@ -200,6 +200,88 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         Ok(self.bank_provider.target_bank())
     }
 
+    /// The switch of a two-bank component that changes between its banks
+    /// itself ([`HeldContent::switch`](machine_mgr::HeldContent::switch)).
+    fn own_switch(&self) -> Option<&dyn machine_mgr::OwnSwitch> {
+        self.bank_provider
+            .held_content()
+            .filter(|_| !self.config.single_bank)?
+            .switch()
+    }
+
+    /// Whether this component switches between its banks itself: its trial,
+    /// commit and rollback are its own work and NV's, with nothing in the
+    /// boot vector and no restart owed.
+    pub(crate) fn owns_switch(&self) -> bool {
+        self.own_switch().is_some()
+    }
+
+    /// The bank a component that switches itself runs, asked now.
+    fn own_running_bank(&self, switch: &dyn machine_mgr::OwnSwitch) -> BackendResult<Bank> {
+        switch.running().map_err(|e| {
+            BackendError::Transport(format!(
+                "update refused: '{}' does not say which bank it runs: {e}",
+                self.entity_info.id
+            ))
+        })
+    }
+
+    /// Before an update of a component that switches itself is staged: its
+    /// target is the sibling of the bank the component runs, so NV's
+    /// committed bank, which every step derives the target from, is set to
+    /// that one when the component was found on the other. A component that
+    /// does not say refuses the update, nothing written. Any other component:
+    /// nothing.
+    pub(super) fn settle_running_bank(&self) -> BackendResult<()> {
+        let Some(switch) = self.own_switch() else {
+            return Ok(());
+        };
+        let running = self.own_running_bank(switch)?;
+        let moved = {
+            let mut nv = self
+                .nv
+                .lock()
+                .map_err(|_| BackendError::Internal("nv lock".into()))?;
+            ota::follow_running_bank(&mut nv, self.bank_set, running).map_err(map_ota_error)?
+        };
+        if moved {
+            tracing::warn!(
+                component = %self.entity_info.id,
+                running = ?running,
+                "NV's committed bank set to the one the component runs — the update targets the other"
+            );
+            self.reread_running_bank();
+        }
+        Ok(())
+    }
+
+    /// Before the staged update of a component that switches itself is
+    /// installed: the bank it was staged for must still be the idle one.
+    pub(super) fn ensure_target_is_idle(&self) -> BackendResult<()> {
+        let Some(switch) = self.own_switch() else {
+            return Ok(());
+        };
+        let target = self.determine_target_bank()?;
+        if self.own_running_bank(switch)? == target {
+            return Err(BackendError::InvalidRequest(format!(
+                "the component runs bank {target:?}, which the update was staged for — send the update again"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Take the running bank from NV and re-read what is served from it: for a
+    /// component that switches itself NV follows the switch, without a restart.
+    pub(super) fn reread_running_bank(&self) {
+        let Ok(nv) = self.nv.lock() else {
+            return;
+        };
+        if let Some(state) = nv.read_boot_state() {
+            *self.running_bank.lock().unwrap() = state.banks[self.bank_set.as_index()].active_bank;
+        }
+        self.refresh_did_cache_locked(&nv);
+    }
+
     /// Self-sign the staged bank with the HSM's `ivd-signing` key so
     /// external secure boot can validate it before launch. Called at
     /// each `AwaitingActivation` transition — bank contents are

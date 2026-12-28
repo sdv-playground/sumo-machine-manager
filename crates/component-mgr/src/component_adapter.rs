@@ -189,6 +189,10 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
         self.inner.bank_provider().held_report()
     }
 
+    fn owns_switch(&self) -> bool {
+        self.inner.owns_switch()
+    }
+
     fn staged_needs(&self) -> Option<Vec<String>> {
         self.inner.staged_needs()
     }

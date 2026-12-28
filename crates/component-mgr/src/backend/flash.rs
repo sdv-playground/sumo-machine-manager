@@ -749,6 +749,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 self.bank_provider.active_bank()
             )));
         }
+        self.settle_running_bank()?;
 
         // Node-level update-transaction gate (see `machine_mgr::node_update`):
         // refuse a new flash while any component is pending a node reset, in
@@ -965,6 +966,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
 
         tracing::info!(size = data.len(), "manifest uploaded, validating");
+        self.settle_running_bank()?;
 
         // Validate
         let min_security_ver = {

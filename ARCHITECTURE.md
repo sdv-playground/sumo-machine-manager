@@ -754,6 +754,23 @@ activator must decide again what its device holds. After the promotion `bank_a/`
 manifest and signature and loses the payload files the manifest names; the removal is repeated
 at start. `verify_bank_crypto` therefore does not apply to that live bank.
 
+**A component that switches itself.** When that `HeldContent` also has a `switch()`
+(`OwnSwitch`), the component is configured with two banks and rollback, and is an A/B component
+whose switch, commit and rollback are its own work. NV records its trial (`committed`) as for
+any A/B component; the boot vector has no row for it, and its provider is given no selector.
+
+| Step | What happens |
+|---|---|
+| Manifest upload | `running()` is asked; an error refuses the update. The target is the other bank: NV's committed bank is set to the running one first if they differ (`ota::follow_running_bank`) |
+| Execute | NV install (in trial), activator on the bank dir, `switch(target)`; not part of the node arming. An error rolls NV's row back as for a failed activator. Then the payload files go; the transfer is `Activated` |
+| Commit | `commit()`, then NV. Refused when the component runs another bank than the trial's |
+| Rollback | `rollback(previous)`, then NV, then the trial bank's dir is wiped |
+| Start | In trial and `running()` is the trial bank: still in trial. The other bank: NV rolled back, logged. Error: nothing changes. Committed and the other bank: logged only |
+
+`banks` reports `running()` as the active bank, cached with the report; when the component cannot
+be asked, NV's active bank and `content: "unavailable"`. `run_verdict` holds the vector's commit
+only when a member is on the vector, and `seed_selector` passes such a component over.
+
 **Read-only components.** A component spec with `updates: false` (default `true`) is listed and
 read as any other — its data, identity DIDs and `x-ota-installed-manifest` come from its bank
 through the same report-only read (`read_installed`: decode, no HSM verify, no boot-id check) —

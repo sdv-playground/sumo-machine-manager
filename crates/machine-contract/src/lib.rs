@@ -67,7 +67,7 @@ pub mod wall_clock_floor;
 
 pub use bank_activator::{
     BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldPart, HeldParts,
-    HeldReport,
+    HeldReport, OwnSwitch,
 };
 pub use bank_provider::{
     BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,

@@ -50,6 +50,14 @@ pub trait Component: Send + Sync {
         None
     }
 
+    /// Whether the component switches between its banks itself
+    /// (see [`HeldContent::switch`](crate::HeldContent::switch)): its trial,
+    /// commit and rollback touch nothing in the node's boot vector, and it has
+    /// no row there. Default `false`.
+    fn owns_switch(&self) -> bool {
+        false
+    }
+
     /// The parts of the staged update's manifest that are neither staged nor
     /// held by the component, by part name: what the client still has to send.
     /// Empty when everything is there, `None` when no update is staged.

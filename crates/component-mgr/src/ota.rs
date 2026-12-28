@@ -400,6 +400,36 @@ pub fn rollback<D: BlockDevice>(nv: &mut NvStore<D>, set: BankSet) -> Result<Ban
     Ok(previous)
 }
 
+/// Make `running` the committed bank of a set whose component switches itself
+/// and was found on it while NV names the other. The anti-rollback floor goes
+/// with it, first: it never drops. `Ok(false)`, nothing written, when NV names
+/// `running` already; refused in trial.
+pub fn follow_running_bank<D: BlockDevice>(
+    nv: &mut NvStore<D>,
+    set: BankSet,
+    running: Bank,
+) -> Result<bool, OtaError> {
+    let mut state = nv.read_boot_state().ok_or(OtaError::NoBootState)?;
+    let row = &mut state.banks[set.as_index()];
+    if !row.committed {
+        return Err(OtaError::InTrial);
+    }
+    if row.active_bank == running {
+        return Ok(false);
+    }
+    row.active_bank = running;
+    let floor = nv
+        .read_fw_meta(set, running.other())
+        .map_or(0, |m| m.min_security_ver);
+    let mut meta = nv.read_fw_meta(set, running).unwrap_or_default();
+    if meta.min_security_ver < floor {
+        meta.min_security_ver = floor;
+        nv.write_fw_meta(set, running, &mut meta)?;
+    }
+    nv.write_boot_state(&mut state)?;
+    Ok(true)
+}
+
 /// Start-up repair of an NV row whose trial ended outside this provider.
 ///
 /// The row is in trial on bank X while the boot selector holds this component

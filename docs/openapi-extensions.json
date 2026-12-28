@@ -871,19 +871,17 @@
       },
       "BankImageResponse": {
         "type": "object",
-        "description": "One installed image: its size in bytes and SHA-256 (lowercase hex). Both\nare absent for a part whose component holds it itself and does not know its\ncontent without reading the device.",
+        "description": "One installed image: its size in bytes and SHA-256 (lowercase hex).",
+        "required": [
+          "size",
+          "sha256"
+        ],
         "properties": {
           "sha256": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "size": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
             "minimum": 0
           }

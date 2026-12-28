@@ -176,6 +176,9 @@ impl MachineRegistry {
     /// later verdict, and a rollback — a verdict, or the boot stage — would
     /// take it below an update whose security floor NV has already raised.
     ///
+    /// The entry of a registered component that switches itself
+    /// ([`Component::owns_switch`]) is passed over: it has no row.
+    ///
     /// A failed selector write is returned as `Err`; the in-memory selector
     /// then holds whatever the last successful write left.
     pub fn seed_selector<'a>(
@@ -185,7 +188,11 @@ impl MachineRegistry {
         // One write lock for the whole seed: the compare and the stage/seal/
         // commit sequence must see a consistent view of the selector.
         let mut sb = self.system_bank.write().expect("selector poisoned");
-        let mut entries: Vec<(&str, &BankBootState)> = entries.into_iter().collect();
+        // A component that switches itself has no row in the vector.
+        let mut entries: Vec<(&str, &BankBootState)> = entries
+            .into_iter()
+            .filter(|(id, _)| !self.component(id).is_some_and(|c| c.owns_switch()))
+            .collect();
         // No committed copy: not a trial the node can resolve by rollback.
         // The seed anchors it — the missing ids (possibly none) through the
         // ordinary sequence — when what stands is its own baseline.

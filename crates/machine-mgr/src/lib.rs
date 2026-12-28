@@ -79,7 +79,7 @@ mod tests;
 
 pub use bank_activator::{
     BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldPart, HeldParts,
-    HeldReport,
+    HeldReport, OwnSwitch,
 };
 pub use bank_provider::{
     BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,

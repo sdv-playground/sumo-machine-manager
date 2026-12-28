@@ -654,6 +654,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             provider = provider.with_hsm_crypto(crypto);
         }
         self.bank_provider = Arc::new(provider);
+        // Building it may have recorded a trial the component ended itself.
+        if self.owns_switch() {
+            self.reread_running_bank();
+        }
     }
 
     /// The in-backend `IvdBankProvider`, with no boot selector: a
@@ -706,6 +710,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     pub fn with_bank_provider(mut self, provider: Arc<dyn BankProvider>) -> Self {
         self.bank_provider = provider;
         self.bank_provider_override = true;
+        // Building it may have recorded a trial the component ended itself.
+        if self.owns_switch() {
+            self.reread_running_bank();
+        }
         // The DID cache holds the identity the replaced provider read; re-read
         // it through this one.
         self.refresh_did_cache();

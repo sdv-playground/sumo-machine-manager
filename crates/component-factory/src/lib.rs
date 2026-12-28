@@ -925,8 +925,27 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
         // with extra hooks attached below (IFS activator / HSM
         // provisioning).
         "bank" | "hpc" | "hsm" => {
-            // A read-only component's NV row is not this node's to repair.
-            if spec.updates {
+            // A component that switches between its banks itself is an A/B
+            // component with rollback, or misconfigured.
+            let owns_switch = spec.updates
+                && !deps.partition_parts.contains_key(&spec.id)
+                && deps
+                    .bank_activators
+                    .get(&spec.id)
+                    .and_then(|a| a.held_content())
+                    .is_some_and(|content| content.switch().is_some());
+            if owns_switch && (spec.single_bank || !spec.rollback) {
+                return Err(format!(
+                    "component '{}' switches between its banks itself (its activator's held \
+                     content has a switch) — configure it with two banks and rollback \
+                     (single_bank: false, rollback: true)",
+                    spec.id
+                ));
+            }
+            // A read-only component's NV row is not this node's to repair;
+            // one that switches itself is settled by its provider, against the
+            // bank it runs: the boot vector knows nothing of it.
+            if spec.updates && !owns_switch {
                 settle_ended_trial(deps, &spec.id, bank_set, spec.single_bank);
             }
             let comp_config = ComponentConfig {
@@ -1328,6 +1347,81 @@ mod tests {
         let banks = built.component.banks().unwrap();
         assert_eq!(banks.active.bank, Bank::A);
         assert!(!banks.in_trial);
+    }
+
+    /// A component that holds its content and switches itself; it runs the
+    /// bank given.
+    struct OwnSwitched(Bank);
+
+    impl machine_mgr::BankActivator for OwnSwitched {
+        fn activate(&self, _: &std::path::Path) -> Result<(), machine_mgr::BankActivatorError> {
+            Ok(())
+        }
+        fn held_content(&self) -> Option<&dyn machine_mgr::HeldContent> {
+            Some(self)
+        }
+    }
+
+    impl machine_mgr::HeldContent for OwnSwitched {
+        fn holds(&self, _: &machine_mgr::HeldPart) -> Result<bool, machine_mgr::HeldContentError> {
+            Ok(false)
+        }
+        fn report(&self) -> Result<machine_mgr::HeldReport, machine_mgr::HeldContentError> {
+            Ok(Default::default())
+        }
+        fn switch(&self) -> Option<&dyn machine_mgr::OwnSwitch> {
+            Some(self)
+        }
+    }
+
+    impl machine_mgr::OwnSwitch for OwnSwitched {
+        fn running(&self) -> Result<Bank, machine_mgr::HeldContentError> {
+            Ok(self.0)
+        }
+        fn switch(&self, _: Bank) -> Result<(), machine_mgr::HeldContentError> {
+            Ok(())
+        }
+        fn commit(&self) -> Result<(), machine_mgr::HeldContentError> {
+            Ok(())
+        }
+        fn rollback(&self, _: Bank) -> Result<(), machine_mgr::HeldContentError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_component_that_switches_itself_needs_two_banks_and_rollback() {
+        let mut deps = ten_slot_deps();
+        deps.bank_activators
+            .insert("nad".into(), Arc::new(OwnSwitched(Bank::A)));
+        assert!(build_component(&spec_on_slot("nad", 4), &deps).is_ok());
+        for (single_bank, rollback) in [(true, false), (true, true), (false, false)] {
+            let mut spec = spec_on_slot("nad", 4);
+            (spec.single_bank, spec.rollback) = (single_bank, rollback);
+            let Err(e) = build_component(&spec, &deps) else {
+                panic!("built with single_bank {single_bank}, rollback {rollback}");
+            };
+            assert!(e.contains("'nad'") && e.contains("two banks"), "{e}");
+        }
+    }
+
+    /// The boot vector says the trial ended; the component runs its trial
+    /// bank: only the component is asked.
+    #[test]
+    fn the_factory_leaves_the_trial_of_a_component_that_switches_itself_to_the_component() {
+        for (runs, row, tag) in [
+            (Bank::B, (Bank::B, false), b'B'),
+            (Bank::A, (Bank::A, true), b'A'),
+        ] {
+            let mut deps = ended_trial_deps();
+            deps.bank_activators
+                .insert("vm1".into(), Arc::new(OwnSwitched(runs)));
+            let built = build_component(&spec_on_slot("vm1", 4), &deps).unwrap();
+            assert_eq!(slot_4_row(&deps), row);
+            assert_eq!(running_bank_tag(&built), tag);
+            assert!(built.component.owns_switch());
+            assert_eq!(built.component.banks().unwrap().in_trial, !row.1);
+        }
     }
 
     /// `deps` with a first install of `vm1` armed in boot `boot-a`: NV slot 4

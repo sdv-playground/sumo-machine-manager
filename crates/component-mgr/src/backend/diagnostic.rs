@@ -2202,9 +2202,10 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         }
 
         // A banked dual-bank update on a node with a boot vector arms the
-        // node; otherwise this component arms alone, as before.
+        // node; otherwise this component arms alone, as before. One that
+        // switches itself is not on the vector.
         match (&coord, vector) {
-            (Some(coord), Some(vector)) if !self.config.single_bank => {
+            (Some(coord), Some(vector)) if !self.config.single_bank && !self.owns_switch() => {
                 self.arm_node(coord, &vector).await
             }
             _ => self.finalize_local().await,
@@ -2272,7 +2273,8 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // event is the reboot — we move to AwaitingReboot and the
         // orchestrator must call ecu_reset() to complete. For single-bank
         // components (HSM, config) the artifact write itself was the
-        // activation event during finalize, so we go straight to
+        // activation event during finalize, and for one that switches
+        // itself its switch was, so we go straight to
         // Activated; the orchestrator should then commit_flash() to
         // reach the Complete terminal.
         let mut ft = self.flash_transfer.lock().unwrap();
@@ -2281,7 +2283,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             .ok_or_else(|| BackendError::EntityNotFound("No flash transfer in progress".into()))?;
         match transfer.state {
             FlashState::Validated => {
-                transfer.state = if self.config.single_bank {
+                transfer.state = if self.config.single_bank || self.owns_switch() {
                     FlashState::Activated
                 } else {
                     FlashState::AwaitingReboot
@@ -2923,6 +2925,10 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         self.bank_provider
             .rollback()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
+        // Back on the previous bank already, with no restart to follow.
+        if self.owns_switch() {
+            self.reread_running_bank();
+        }
         // The rolled-back trial bank is dead content: wipe it now instead of
         // leaving hundreds of MB staged until the next flash's `prepare_target`
         // — on a space-constrained partition those leftovers are what turn the

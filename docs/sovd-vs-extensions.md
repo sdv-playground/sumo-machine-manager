@@ -111,8 +111,10 @@ On `/v1` an entry can carry two more members. `needs` is present while an update
 the names of its parts still to be sent, empty when everything is there. It is absent after a
 restart in the middle of an upload; the client sends the manifest again. `content` is present
 for a component that holds its content itself: `component` means `active` and `inactive` are
-the component's own report of its two banks, where a part it does not know has neither `size`
-nor `sha256`; `unavailable` means it could not be asked, and no images are listed.
+the component's own report of its two banks, where a part whose content it does not know is not
+listed; `unavailable` means it could not be asked, and no images are listed. A component that
+also switches between its banks itself is in trial as soon as its update is executed: it owes no
+restart, and the node verdict settles it.
 
 A client that names its parts (`PUT …/bulk-data/{part_id}`, SOVDd's `receive_package_part`)
 has them taken by name: the part id is a manifest component's payload `uri` (`#kernel`), its

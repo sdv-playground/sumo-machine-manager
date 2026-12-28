@@ -319,22 +319,18 @@ pub(crate) struct BankContentsResponse {
     pub sealed: bool,
 }
 
-/// One installed image: its size in bytes and SHA-256 (lowercase hex). Both
-/// are absent for a part whose component holds it itself and does not know its
-/// content without reading the device.
+/// One installed image: its size in bytes and SHA-256 (lowercase hex).
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct BankImageResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub size: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
+    pub size: u64,
+    pub sha256: String,
 }
 
-impl From<Option<ImageEntry>> for BankImageResponse {
-    fn from(img: Option<ImageEntry>) -> Self {
+impl From<ImageEntry> for BankImageResponse {
+    fn from(img: ImageEntry) -> Self {
         Self {
-            size: img.map(|i| i.size),
-            sha256: img.map(|i| hex::encode(i.sha256)),
+            size: img.size,
+            sha256: hex::encode(img.sha256),
         }
     }
 }
@@ -346,7 +342,7 @@ impl From<BankContents> for BankContentsResponse {
             images: c
                 .images
                 .into_iter()
-                .map(|(name, img)| (name, Some(img).into()))
+                .map(|(name, img)| (name, img.into()))
                 .collect(),
             install_boot_id: c.install_boot_id,
             update_id: c.update_id,
@@ -421,7 +417,7 @@ fn update_state_body(
 
 /// The `banks` member: one entry per component that reports bank contents,
 /// in `machine.components()` order. On `/v1`, a component that holds its
-/// content itself lists every part it reports, known or not, and says so.
+/// content itself lists the parts it reports and knows, and says so.
 fn component_banks(tree: Tree, machine: &dyn Machine) -> Vec<ComponentBanksResponse> {
     machine
         .components()
@@ -460,10 +456,12 @@ fn component_banks(tree: Tree, machine: &dyn Machine) -> Vec<ComponentBanksRespo
         .collect()
 }
 
+/// The parts of a component's report whose content it knows: every image
+/// listed has its size and SHA-256.
 fn held_images(parts: HeldParts) -> BTreeMap<String, BankImageResponse> {
     parts
         .into_iter()
-        .map(|(name, img)| (name, img.into()))
+        .filter_map(|(name, img)| Some((name, img?.into())))
         .collect()
 }
 
@@ -894,7 +892,9 @@ pub(crate) struct VerdictOutcome {
 /// them: one commit for the whole vector, whatever the number of members.
 /// The in-place candidates run after the release — their pins need the trial
 /// ended. A release that fails stops there, with the members' NV committed;
-/// a retry of the commit completes it.
+/// a retry of the commit completes it. A component that switches itself
+/// (`owns_switch`) is settled by its own means: with no other banked candidate
+/// the vector is neither checked, held nor written.
 pub(crate) async fn run_verdict(
     components: &[Arc<dyn Component>],
     verdict: Verdict,
@@ -985,7 +985,10 @@ pub(crate) async fn run_verdict(
     // commit, which cannot be undone.
     let mut held = None;
     if let (Verdict::Commit, Some(sb)) = (verdict, system_bank) {
-        if candidates.iter().any(|comp| !comp.staged_in_place()) {
+        if candidates
+            .iter()
+            .any(|comp| !comp.staged_in_place() && !comp.owns_switch())
+        {
             let mut g = sb.write().expect("selector poisoned");
             if let Err(e) = g.check_commit() {
                 out.all_errors_busy = false;
@@ -3623,7 +3626,6 @@ mod tests {
         held["content"] = "component".into();
         held["active"]["images"] = serde_json::json!({
             "modem": { "size": 3, "sha256": "ab".repeat(32) },
-            "rootfs": {},
         });
         assert_eq!(entry(Some(Ok(report)), None), held);
         let down = machine_mgr::HeldContentError::Unavailable("link down".into());

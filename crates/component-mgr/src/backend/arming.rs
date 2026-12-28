@@ -80,7 +80,8 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         let Some(session) = session.as_ref() else {
             return MemberState::None;
         };
-        if self.config.single_bank {
+        // Not on the boot vector's shared seal: it activates on its own.
+        if self.config.single_bank || self.owns_switch() {
             return MemberState::Other;
         }
         match session {
@@ -287,6 +288,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// [`ArmingMember`].
     pub(super) async fn finalize_local(&self) -> BackendResult<()> {
         self.arm_installed.store(false, Ordering::SeqCst);
+        self.ensure_target_is_idle()?;
         // An update complete with parts the component holds itself still took
         // their payloads: no more once it executes.
         {
@@ -512,6 +514,14 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     .ok_or_else(|| BackendError::Internal("no boot state".into()))?;
                 state.banks[self.bank_set.as_index()].active_bank
             };
+            // Without the install in NV that is the bank the component runs,
+            // with no trial to roll back: it is not switched.
+            if self.owns_switch() && !self.arm_installed.load(Ordering::SeqCst) {
+                return Err(BackendError::Internal(
+                    "bank activation failed: the install is not recorded in NV — nothing activated"
+                        .into(),
+                ));
+            }
             if let Err(e) = self.bank_provider.activate(wrote_to) {
                 tracing::error!(
                     bank_set = ?self.bank_set,
@@ -526,6 +536,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     "bank activation failed: {e}"
                 )));
             }
+            // It runs the new bank already; the served DIDs follow.
+            if self.owns_switch() {
+                self.reread_running_bank();
+            }
         }
 
         let mut ft = self.flash_transfer.lock().unwrap();
@@ -538,8 +552,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             //
             // Dual-bank (boot, hypervisor, vm1, vm2): finalize flips the
             // next-boot bank pointer; new code starts running after the
-            // orchestrator-driven `ecu_reset`.
-            t.state = if self.config.single_bank {
+            // orchestrator-driven `ecu_reset`. Not so a component that
+            // switches itself: it runs the new bank now, in trial.
+            t.state = if self.config.single_bank || self.owns_switch() {
                 FlashState::Activated
             } else {
                 FlashState::AwaitingReboot

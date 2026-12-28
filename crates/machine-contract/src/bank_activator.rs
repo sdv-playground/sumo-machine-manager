@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use nv_store::selector::ImageEntry;
+use nv_store::types::Bank;
 
 use crate::ResetKind;
 
@@ -88,10 +89,11 @@ pub trait BankActivator: Send + Sync {
     /// `bank_dir` holds the delivered parts only: the activator must find the
     /// others on its device again, and fail when it cannot.
     ///
-    /// Honoured for a single-bank component only (the node switches it in one
-    /// activation, however many banks the component itself has). An activator
-    /// that wraps another forwards it. Default `None`: the bank directory is
-    /// the component's content.
+    /// Honoured for a single-bank component (the node switches it in one
+    /// activation, however many banks the component itself has), and for a
+    /// two-bank one that also switches itself ([`HeldContent::switch`]). An
+    /// activator that wraps another forwards it. Default `None`: the bank
+    /// directory is the component's content.
     fn held_content(&self) -> Option<&dyn HeldContent> {
         None
     }
@@ -110,6 +112,36 @@ pub trait HeldContent: Send + Sync {
     /// not by reading the device, and says `Unavailable` promptly when the
     /// component cannot be asked, during an activation included.
     fn report(&self) -> Result<HeldReport, HeldContentError>;
+
+    /// `Some`: the component also switches between its banks itself. It is
+    /// then an A/B component of the node like any other — an activation leaves
+    /// it in trial, the node's verdict commits it or rolls it back — except
+    /// that the component carries these out, and nothing of it is in the
+    /// node's boot vector. It must be configured with two banks and rollback.
+    /// Default `None`: the node switches it.
+    fn switch(&self) -> Option<&dyn OwnSwitch> {
+        None
+    }
+}
+
+/// The switch of a component that changes between its banks itself. Every call
+/// is repeatable: it may have been cut, or have succeeded without the node
+/// recording it. See [`HeldContent::switch`].
+pub trait OwnSwitch: Send + Sync {
+    /// The bank the component runs now. Read by status polls (cached like
+    /// [`HeldContent::report`]), before an update is staged, and at start.
+    fn running(&self) -> Result<Bank, HeldContentError>;
+
+    /// Make the component run `to`. `Ok`: it runs `to` now. `Err`: it does
+    /// not, and the component has put the previous bank back as far as it
+    /// could.
+    fn switch(&self, to: Bank) -> Result<(), HeldContentError>;
+
+    /// Keep the running bank: the trial is over.
+    fn commit(&self) -> Result<(), HeldContentError>;
+
+    /// Make the component run `to` again, the bank it ran before the trial.
+    fn rollback(&self, to: Bank) -> Result<(), HeldContentError>;
 }
 
 /// One part of a manifest, as [`HeldContent::holds`] is asked about it.
@@ -134,17 +166,21 @@ pub struct HeldReport {
     pub inactive: Option<HeldParts>,
 }
 
-/// Why a component could not answer for its content.
+/// Why a component could not answer for its content, or not switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeldContentError {
     /// The component cannot be asked (it is down, or its link is).
     Unavailable(String),
+    /// The component answers, and did not do what was asked (a bank that does
+    /// not come up).
+    Failed(String),
 }
 
 impl std::fmt::Display for HeldContentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HeldContentError::Unavailable(msg) => write!(f, "component unavailable: {msg}"),
+            HeldContentError::Failed(msg) => write!(f, "component failed: {msg}"),
         }
     }
 }

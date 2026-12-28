@@ -20,19 +20,39 @@ what a consumer has to touch when it moves its pin.
   - `x-update-state` lists what the component reports (`report`), both of its banks, not what
     the kept manifest says; asked for again after an activation and at most every 5 s. On `/v1`
     the entry says `"content": "component"`, or `"unavailable"` when the component could not be
-    asked, and then lists no images. A part whose content it does not know is listed without
-    `size` and `sha256`;
+    asked, and then lists no images. A part whose content it does not know is not listed:
+    every image has its `size` and `sha256`, as before;
   - once an activation is installed, the payload files its manifest names are removed from the
     live bank; manifest and signature stay. A cut before that is made up for at the next start.
+- machine-contract / machine-mgr / component-mgr / component-factory: such a component can also
+  switch between its two banks itself (`HeldContent::switch()`, default `None`, returning an
+  `OwnSwitch`: `running`, `switch`, `commit`, `rollback`). It is then configured with two banks and
+  rollback and is an A/B component of the node like any other, except that nothing of it is in the
+  boot vector:
+  - an update targets the bank the component does not run. When it does not say which one it
+    runs, the update is refused before anything is staged. NV's committed bank is set to the
+    running one first when the two differ, the security floor kept;
+  - an execute runs the activator, then `switch`; the component is in trial at once (`Activated`,
+    reset kind `none`, never `AwaitingReboot`, no restart owed). A failed `switch` fails the
+    execute as a failed activator does: NV back on the previous bank, the update still prepared;
+  - the node verdict calls the component's `commit` or `rollback`, then writes NV; when the
+    component fails, it stays in trial and the error is in the verdict. A verdict over such
+    components alone does not check, hold or write the boot vector;
+  - at start a trial stands while the component runs its trial bank, whatever the number of
+    boots. A component that went back on its own is recorded as rolled back, never switched
+    again; one that cannot be asked leaves NV as it is.
+
+  Held content without a switch stays honoured on a single bank only. `component-factory` refuses
+  a component with a switch that is configured with one bank or without rollback.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
   carries `needs`: the names of the parts still to be sent (empty when everything is there).
 
   Host-facing: `StagingRecord` has a new field `held` (`Vec::new()` in a literal; a record
   without it reads as empty). A type wrapping a `BankActivator`, `BankProvider` or `Component`
   must forward the new defaulted methods (`held_content`; `held_content` and `held_report`;
-  `held_report` and `staged_needs`), or the opt-in is lost. A client must accept an image
-  without `size` and `sha256` before a component that reports unknown parts is deployed. The
-  live bank of such a component has no files to verify: do not run a launch verify on it.
+  `held_report`, `staged_needs` and `owns_switch`), or the opt-in is lost. The live bank of such
+  a component has no files to verify: do not run a launch verify on it. A boot stage that counts
+  trial boots in NV (no boot vector) must leave the row of a component that switches itself alone.
 
 - component-factory / component-mgr / node-shell: a component spec may say `updates: false`
   (default `true`, no change for existing configs): the component is listed and its data and

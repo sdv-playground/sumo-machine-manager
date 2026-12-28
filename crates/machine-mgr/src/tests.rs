@@ -501,6 +501,39 @@ fn seed_writes_nothing_for_missing_ids_while_a_trial_stands() {
     assert!(m.boot_selector().is_trial(), "the trial still stands");
 }
 
+/// A component that switches between its banks itself.
+struct OwnSwitchComponent(BareComponent);
+
+impl Component for OwnSwitchComponent {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn capabilities(&self) -> &Capabilities {
+        self.0.capabilities()
+    }
+    fn owns_switch(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn seed_gives_a_component_that_switches_itself_no_row() {
+    use crate::system_bank_state::InMemorySelectorStore;
+    use nv_store::types::Bank;
+
+    let mut m = MachineRegistry::builder(entity("veh"))
+        .with_selector_store(Box::new(InMemorySelectorStore::new()))
+        .with_arc(std::sync::Arc::new(OwnSwitchComponent(bare("nad"))))
+        .with_arc(std::sync::Arc::new(bare("vm1")))
+        .build()
+        .unwrap();
+    let (nad, vm1) = (nv_boot(Bank::B, false), nv_boot(Bank::A, true));
+    m.seed_selector([("nad", &nad), ("vm1", &vm1)]).unwrap();
+    assert_eq!(m.boot_selector().active_bank("nad"), None);
+    assert_eq!(m.boot_selector().active_bank("vm1"), Some(Bank::A));
+    assert!(!m.boot_selector().is_trial());
+}
+
 #[test]
 fn seed_anchors_a_vector_with_no_committed_copy() {
     use crate::system_bank_state::{InMemorySelectorStore, SelectorStore, Transaction};

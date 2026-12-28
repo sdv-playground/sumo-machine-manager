@@ -34,7 +34,8 @@ use machine_mgr::bank_provider::{
     InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
 };
 use machine_mgr::{
-    HeldContent, HeldContentError, HeldParts, HeldReport, ImageEntry, ResetKind, SealOutcome,
+    HeldContent, HeldContentError, HeldParts, HeldReport, ImageEntry, OwnSwitch, ResetKind,
+    SealOutcome,
 };
 
 use crate::ota;
@@ -43,8 +44,16 @@ use crate::ota;
 /// the component is asked anew (an activation drops it at once).
 const HELD_REPORT_TTL: Duration = Duration::from_secs(5);
 
+/// A component's last answer: what it reports it holds and, of one that
+/// switches itself, the bank it runs (`None`: any other, or it could not say).
+#[derive(Clone)]
+struct HeldAnswer {
+    report: Result<HeldReport, HeldContentError>,
+    running: Option<Bank>,
+}
+
 /// A component's last answer and when it was given.
-type HeldReportCache = Option<(Instant, Result<HeldReport, HeldContentError>)>;
+type HeldReportCache = Option<(Instant, HeldAnswer)>;
 
 /// The IVD/A-B [`BankProvider`]: signed CBOR manifest in a bank dir, optional
 /// activator, NV boot-state + boot selector. Backs VMs, host-os and hsm bank
@@ -174,17 +183,35 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             bank_activator,
             selector,
         );
-        if !single_bank
-            && provider
-                .bank_activator
-                .as_ref()
-                .is_some_and(|a| a.held_content().is_some())
-        {
-            tracing::warn!(
+        // Whether the activator's held content also switches itself.
+        let switches = provider
+            .bank_activator
+            .as_ref()
+            .and_then(|a| a.held_content())
+            .map(|c| c.switch().is_some());
+        match switches {
+            Some(false) if !single_bank => tracing::warn!(
                 component = %provider.component_id,
                 "the activator holds its content itself, which is honoured for a single-bank \
-                 component only — ignored"
-            );
+                 component, or one that also switches itself, only — ignored"
+            ),
+            // The component factory refuses this configuration; here there is
+            // no error to return.
+            Some(true) if single_bank => tracing::error!(
+                component = %provider.component_id,
+                "the component switches itself and is configured single-bank — its switch is not \
+                 used; configure it with two banks"
+            ),
+            // Nothing of a component that switches itself is in the boot vector.
+            Some(true) => {
+                let provider = Self {
+                    selector: None,
+                    ..provider
+                };
+                provider.settle_own_trial();
+                return provider;
+            }
+            _ => {}
         }
         provider.settle_pending();
         provider
@@ -305,9 +332,9 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// renames. [`check_manifest_row`] compares a bank with it before launch;
     /// [`settle_manifest_row`](Self::settle_manifest_row) is the start-up step.
     /// What the bank reports (`banks`, identity, SOVD) still comes from the
-    /// manifest's per-file list.
+    /// manifest's per-file list. A component that switches itself has no row.
     pub fn with_manifest_row(mut self, on: bool) -> Self {
-        self.manifest_row = on;
+        self.manifest_row = on && self.own_switch().is_none();
         self
     }
 
@@ -325,12 +352,24 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             // images, never the manifest's.
             let report = report.unwrap_or_default();
             active.images = known_images(report.active);
+            let other = active.bank.other();
+            // The other bank's manifest says which update it holds, unless
+            // one is staged there now, which the component does not hold yet.
+            let recorded =
+                if self.own_switch().is_some() && self.read_staging_record(other).is_none() {
+                    self.read_bank(other)
+                } else {
+                    BankContents {
+                        bank: other,
+                        images: BTreeMap::new(),
+                        install_boot_id: None,
+                        update_id: None,
+                        sealed: false,
+                    }
+                };
             report.inactive.map(|parts| BankContents {
-                bank: active.bank.other(),
                 images: known_images(parts),
-                install_boot_id: None,
-                update_id: None,
-                sealed: false,
+                ..recorded
             })
         } else if self.single_bank {
             None
@@ -908,13 +947,14 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// A component that holds its content itself needs the payload files only
-    /// until its activation is installed: remove from the live bank the files
-    /// its manifest names, keeping manifest and signature. Repeatable: run
-    /// after every promotion and at start, so a cut (or a file that could not
-    /// be removed, logged) is made up for. Any other component: nothing.
-    fn drop_held_payloads(&self) {
+    /// until its activation is installed: remove from `bank`, the one it now
+    /// runs, the files its manifest names, keeping manifest and signature.
+    /// Repeatable: run after every promotion (or switch) and at start, so a
+    /// cut (or a file that could not be removed, logged) is made up for. Any
+    /// other component: nothing.
+    fn drop_held_payloads(&self, bank: Bank) {
         let Some(live) = self
-            .target_bank_dir(Bank::A)
+            .target_bank_dir(bank)
             .filter(|_| self.held_content().is_some())
         else {
             return;
@@ -1006,7 +1046,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                         std::fs::copy(live.join(name), bank_dir.join(name))?;
                     }
                 }
-                self.drop_held_payloads();
+                self.drop_held_payloads(target);
             }
         }
         std::fs::create_dir_all(&bank_dir).map_err(|e| {
@@ -1077,7 +1117,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         target: Bank,
         required: &[String],
     ) -> Result<(), BankError> {
-        if self.single_bank {
+        // A component that holds its content itself has no files here to copy.
+        if self.single_bank || self.own_switch().is_some() {
             return Ok(());
         }
         let Some(images_dir) = self.images_dir.as_ref() else {
@@ -1285,7 +1326,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         if let Some(activator) = &self.bank_activator {
             let activated = activator.activate(pending);
             // Whatever it did, what the component holds may have changed.
-            *self.held_report.lock().expect("held_report poisoned") = None;
+            self.forget_held_answer();
             activated.map_err(|e| {
                 tracing::error!(
                     component = %self.component_id,
@@ -1372,7 +1413,168 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         {
             self.settle_old_layout_staging(&set.join(bank_dir_name(Bank::A)));
         }
-        self.drop_held_payloads();
+        self.drop_held_payloads(Bank::A);
+    }
+
+    /// The switch of a component that changes between its two banks itself
+    /// ([`HeldContent::switch`]). Such a provider has no boot selector.
+    fn own_switch(&self) -> Option<&dyn OwnSwitch> {
+        self.held_content()
+            .filter(|_| !self.single_bank)
+            .and_then(|content| content.switch())
+    }
+
+    /// NV's row of this set: the active bank and whether it is committed.
+    fn nv_row(&self) -> Option<(Bank, bool)> {
+        let state = self.nv.lock().ok()?.read_boot_state()?;
+        let row = &state.banks[self.bank_set.as_index()];
+        Some((row.active_bank, row.committed))
+    }
+
+    /// Start-up step of a component that switches itself: its trial, as NV
+    /// records it, against the bank it runs.
+    /// - In trial on that bank: still in trial, whatever the number of
+    ///   starts; what a cut left of the activation is finished.
+    /// - In trial and it runs the other bank (it went back on its own, or the
+    ///   activation was cut before its switch): the trial is over, recorded in
+    ///   NV as rolled back. The component is never switched here.
+    /// - Committed and it runs the other bank: logged; the next update targets
+    ///   the bank it does not run.
+    /// - It cannot be asked: NV stays as it is.
+    fn settle_own_trial(&self) {
+        let (Some(switch), Some((active, committed))) = (self.own_switch(), self.nv_row()) else {
+            return;
+        };
+        let running = match switch.running() {
+            Ok(running) => running,
+            Err(e) => {
+                tracing::warn!(component = %self.component_id, error = %e, "the component does not say which bank it runs — NV left as it is");
+                return;
+            }
+        };
+        if running == active {
+            if !committed {
+                self.settle_armed(active);
+            }
+            self.drop_held_payloads(active);
+            return;
+        }
+        if committed {
+            tracing::warn!(component = %self.component_id, nv = ?active, running = ?running, "the component runs the other bank than the one NV records as committed — nothing changed");
+            return;
+        }
+        let recorded = match self.nv.lock() {
+            Ok(mut nv) => ota::rollback(&mut nv, self.bank_set).map_err(|e| e.to_string()),
+            Err(_) => Err("nv lock poisoned".to_string()),
+        };
+        match recorded {
+            Ok(_) => {
+                tracing::warn!(component = %self.component_id, trial = ?active, running = ?running, "the component no longer runs its trial bank — trial recorded as rolled back")
+            }
+            Err(e) => {
+                tracing::error!(component = %self.component_id, trial = ?active, running = ?running, error = %e, "the component no longer runs its trial bank and NV could not record it")
+            }
+        }
+    }
+
+    /// Activate `bank` of a component that switches itself: the activator
+    /// writes the delivered parts, then the component switches. No boot-vector
+    /// row; the engine wrote NV before (in trial) and undoes that on an error.
+    /// The payload files are not needed once it runs the bank.
+    fn activate_own(&self, bank: Bank, switch: &dyn OwnSwitch) -> Result<ResetKind, BankError> {
+        let written = match (self.bank_activator.as_ref(), self.target_bank_dir(bank)) {
+            (Some(activator), Some(dir)) => activator.activate(&dir).map_err(|e| e.to_string()),
+            _ => Ok(()),
+        };
+        let switched = written.and_then(|()| switch.switch(bank).map_err(|e| e.to_string()));
+        // Whatever it did, what the component holds and runs may have changed.
+        self.forget_held_answer();
+        switched.map_err(BankError::Failed)?;
+        self.drop_held_payloads(bank);
+        self.settle_armed(bank);
+        tracing::info!(component = %self.component_id, bank = ?bank, "the component switched — in trial");
+        Ok(ResetKind::None)
+    }
+
+    /// Commit the trial of a component that switches itself: the component
+    /// first, then NV; an error leaves NV in trial. Refused when it runs
+    /// another bank than the one in trial, which its commit would keep.
+    /// Already committed: nothing to do, as for any commit.
+    fn commit_own(&self, switch: &dyn OwnSwitch) -> Result<(), BankError> {
+        let (active, committed) = self
+            .nv_row()
+            .ok_or_else(|| BankError::Failed(ota::OtaError::NoBootState.to_string()))?;
+        if committed {
+            return Ok(());
+        }
+        let failed =
+            |e: HeldContentError| BankError::Failed(format!("commit failed, still in trial: {e}"));
+        let running = switch.running().map_err(failed)?;
+        if running != active {
+            return Err(BankError::Failed(format!(
+                "commit refused: the component runs bank {running:?}, the trial is bank {active:?}"
+            )));
+        }
+        let kept = switch.commit();
+        self.forget_held_answer();
+        kept.map_err(failed)?;
+        let mut nv = self
+            .nv
+            .lock()
+            .map_err(|_| BankError::Failed("nv lock poisoned".into()))?;
+        ota::commit(&mut nv, self.bank_set).map_err(|e| BankError::Failed(e.to_string()))
+    }
+
+    /// Roll back the trial of a component that switches itself: the component
+    /// first, then NV; an error leaves NV in trial.
+    fn rollback_own(&self, switch: &dyn OwnSwitch) -> Result<(), BankError> {
+        let previous = self.rollback_target()?;
+        let back = switch.rollback(previous);
+        self.forget_held_answer();
+        back.map_err(|e| BankError::Failed(format!("rollback failed, still in trial: {e}")))?;
+        let mut nv = self
+            .nv
+            .lock()
+            .map_err(|_| BankError::Failed("nv lock poisoned".into()))?;
+        ota::rollback(&mut nv, self.bank_set)
+            .map(|_| ())
+            .map_err(|e| BankError::Failed(e.to_string()))
+    }
+
+    /// The component's last answer, asked anew once it is older than
+    /// [`HELD_REPORT_TTL`]. `None` for a component without held content. One
+    /// that switches itself and does not say which bank it runs reports
+    /// nothing: its report could not be put to a bank.
+    fn held_answer(&self) -> Option<HeldAnswer> {
+        let content = self.held_content()?;
+        let mut cache = self.held_report.lock().expect("held_report poisoned");
+        if let Some((_, answer)) = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < HELD_REPORT_TTL)
+        {
+            return Some(answer.clone());
+        }
+        let running = self.own_switch().map(|s| s.running()).transpose();
+        let answer = match running {
+            Ok(running) => HeldAnswer {
+                report: content.report(),
+                running,
+            },
+            Err(e) => HeldAnswer {
+                report: Err(e),
+                running: None,
+            },
+        };
+        if let Err(e) = &answer.report {
+            tracing::warn!(component = %self.component_id, error = %e, "the component does not answer for its content");
+        }
+        *cache = Some((Instant::now(), answer.clone()));
+        Some(answer)
+    }
+
+    /// The component's last answer no longer holds: it is asked again.
+    fn forget_held_answer(&self) {
+        *self.held_report.lock().expect("held_report poisoned") = None;
     }
 
     /// Settle a single-bank activation that did not complete, by what the set
@@ -1704,11 +1906,21 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // `NvBootState`, so a populated selector returns the same bank the
         // fallback would — behaviour-preserving. An absent selection for this
         // set (e.g. selector not yet seeded for it) falls through to NV too.
-        self.selected_bank()
-            .unwrap_or_else(|| self.fallback_active_bank())
+        // A component that switches itself says which bank it runs; when it
+        // cannot be asked, NV's active bank.
+        self.selected_bank().unwrap_or_else(|| {
+            if self.own_switch().is_some() {
+                self.fallback_target_active()
+            } else {
+                self.fallback_active_bank()
+            }
+        })
     }
 
     fn selected_bank(&self) -> Option<Bank> {
+        if self.own_switch().is_some() {
+            return self.held_answer()?.running;
+        }
         // ONLY the shared boot selector's selection for this set — no NV /
         // symlink / `running_bank` fallback. `None` when no selector is wired
         // or it has no selection for this set, letting the caller pick its own
@@ -1731,6 +1943,10 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // following). Either way a flash can't safely pick a target: the
         // caller refuses the update until the reboot reconverges the two.
         // No selector ⇒ no reboot pending.
+        // A component that switches itself never waits for a reboot.
+        if self.own_switch().is_some() {
+            return false;
+        }
         if self.rollback_restart_owed() {
             return true;
         }
@@ -2041,6 +2257,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn activate(&self, bank: Bank) -> Result<ResetKind, BankError> {
+        if let Some(switch) = self.own_switch() {
+            return self.activate_own(bank, switch);
+        }
         // Single-bank: the update staged beside the live bank is what is
         // activated; the bank itself moves only at `promote`.
         if let Some(pending) = self
@@ -2114,7 +2333,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         if !self.settle_promotion(&set)? {
             return Ok(false);
         }
-        self.drop_held_payloads();
+        self.drop_held_payloads(bank);
         self.seal_row(bank)?;
         Ok(true)
     }
@@ -2139,12 +2358,15 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
                 ))
             })?;
         tracing::info!(component = %self.component_id, "staged update installed");
-        self.drop_held_payloads();
+        self.drop_held_payloads(bank);
         self.drop_staging_record();
         self.seal_row(bank).map(|_| ())
     }
 
     fn commit(&self) -> Result<(), BankError> {
+        if let Some(switch) = self.own_switch() {
+            return self.commit_own(switch);
+        }
         let mut nv = self
             .nv
             .lock()
@@ -2186,6 +2408,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn rollback(&self) -> Result<(), BankError> {
+        if let Some(switch) = self.own_switch() {
+            return self.rollback_own(switch);
+        }
         // The NV precondition first, before anything is written: a committed
         // set is refused with the error `ota::rollback` would give.
         let _target = self.rollback_target()?;
@@ -2302,6 +2527,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn reset_kind(&self) -> ResetKind {
+        if self.own_switch().is_some() {
+            return ResetKind::None;
+        }
         self.bank_activator
             .as_ref()
             .map(|a| a.reset_kind())
@@ -2314,26 +2542,13 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
 
     fn held_content(&self) -> Option<&dyn HeldContent> {
         self.bank_activator
-            .as_ref()
-            .filter(|_| self.single_bank)?
+            .as_ref()?
             .held_content()
+            .filter(|content| self.single_bank || content.switch().is_some())
     }
 
     fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
-        let content = self.held_content()?;
-        let mut cache = self.held_report.lock().expect("held_report poisoned");
-        if let Some((_, report)) = cache
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < HELD_REPORT_TTL)
-        {
-            return Some(report.clone());
-        }
-        let report = content.report();
-        if let Err(e) = &report {
-            tracing::warn!(component = %self.component_id, error = %e, "the component does not answer for its content");
-        }
-        *cache = Some((Instant::now(), report.clone()));
-        Some(report)
+        Some(self.held_answer()?.report)
     }
 
     fn staging_record(&self, bank: Bank) -> Result<Option<StagingRecord>, BankError> {
@@ -2354,7 +2569,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         {
             if let Some(set) = self.set_dir() {
                 if self.settle_promotion(&set)? {
-                    self.drop_held_payloads();
+                    self.drop_held_payloads(bank);
                 }
             }
         }
@@ -2362,9 +2577,14 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     /// A bank dir on disk, two banks and a signer: the staged pair is a
-    /// signed manifest beside the live one in the active bank dir.
+    /// signed manifest beside the live one in the active bank dir. Not for a
+    /// component that holds its content itself: its manifest lists only what
+    /// was delivered.
     fn supports_in_place(&self) -> bool {
-        !self.single_bank && self.images_dir.is_some() && self.hsm_crypto.is_some()
+        !self.single_bank
+            && self.images_dir.is_some()
+            && self.hsm_crypto.is_some()
+            && self.own_switch().is_none()
     }
 
     /// Sign `identity` over the active bank's installed inventory, at its
