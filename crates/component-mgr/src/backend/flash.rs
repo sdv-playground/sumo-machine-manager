@@ -274,6 +274,29 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
     }
 
+    /// Refuse a manifest with a part named [`MANIFEST_PART_ID`] for a
+    /// component that holds its content itself: its `needs` says that name for
+    /// the manifest. Any other component: nothing.
+    fn ensure_no_part_is_named_manifest(
+        &self,
+        manifest: &sumo_onboard::manifest::Manifest,
+    ) -> BackendResult<()> {
+        if self.bank_provider.held_content().is_none() {
+            return Ok(());
+        }
+        for i in (0..manifest.component_count()).filter(|&i| manifest.image_digest(i).is_some()) {
+            if crate::bank_spec::payload_target_name_for_id(manifest.component_id(i))
+                .is_ok_and(|name| name == MANIFEST_PART_ID)
+            {
+                return Err(BackendError::InvalidRequest(format!(
+                    "manifest part name '{MANIFEST_PART_ID}' is reserved for the manifest itself, \
+                     for a component that holds its content itself"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Settle `bank` against a freshly validated manifest before any payload
     /// arrives. Each part the staging record names is kept when it is the
     /// on-medium part of a manifest component, its recorded digest is that
@@ -1027,17 +1050,18 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         };
         let named_floor = floor()?;
         let mut validated = validate(named_floor)?;
+        // Check if this is an integrated envelope (has inline payloads)
+        let envelope = sumo_codec::decode::decode_envelope(&data)
+            .map_err(|e| BackendError::Internal(format!("decode manifest: {e:?}")))?;
+        let has_integrated = !envelope.integrated_payloads.is_empty();
+        let manifest = sumo_onboard::manifest::Manifest { envelope };
+        self.ensure_no_part_is_named_manifest(&manifest)?;
         self.settle_running_bank()?;
         let min_security_ver = floor()?;
         if min_security_ver != named_floor {
             validated = validate(min_security_ver)?;
         }
 
-        // Check if this is an integrated envelope (has inline payloads)
-        let envelope = sumo_codec::decode::decode_envelope(&data)
-            .map_err(|e| BackendError::Internal(format!("decode manifest: {e:?}")))?;
-        let has_integrated = !envelope.integrated_payloads.is_empty();
-        let manifest = sumo_onboard::manifest::Manifest { envelope };
         let total_components = manifest.component_count();
         // Detached payload PARTS — not the same thing as components. A part
         // exists only where the manifest declares an `image_digest`, which is

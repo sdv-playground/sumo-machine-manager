@@ -222,10 +222,14 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             .own_running_bank()
             .transpose()
             .map_err(|e| {
-                BackendError::Transport(format!(
-                    "update refused: '{}' has not answered yet which bank it runs: {e}",
-                    self.entity_info.id
-                ))
+                let id = &self.entity_info.id;
+                BackendError::Transport(match e {
+                    HeldContentError::Unavailable(_) => format!(
+                        "update refused: '{id}' has not answered yet which bank it runs: {e}"
+                    ),
+                    // It answered, and the answer cannot be acted on.
+                    HeldContentError::Failed(why) => format!("update refused: '{id}': {why}"),
+                })
             })?;
         if let Ok(nv) = self.nv.lock() {
             self.follow_settled_trial_locked(&nv);

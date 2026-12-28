@@ -111,7 +111,8 @@ On `/v1` an entry can carry two more members. `needs` is present while an update
 the names of its parts still to be sent, empty when everything is there. It is absent after a
 restart in the middle of an upload; the client sends the manifest again. For a component that
 switches between its banks itself, `["manifest"]` says the same of a complete upload that was not
-executed before a restart; its execute is refused until then. `content` is present
+executed before a restart; its execute is refused until then. The name is reserved: a manifest
+with a part `manifest` is refused for a component that holds its content itself. `content` is present
 for a component that holds its content itself: `component` means `active` and `inactive` are
 the component's own report of its two banks, where a part whose content it does not know is not
 listed; `unavailable` means it could not be asked, and no images are listed. With `component`,

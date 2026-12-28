@@ -945,7 +945,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Present while an update is staged: the names of its parts still to be\nsent, neither staged nor held by the component; empty when everything\nis there. Only `/v1` carries it."
+            "description": "Present while an update is staged: the names of its parts still to be\nsent, neither staged nor held by the component; empty when everything\nis there. `[\"manifest\"]`, for a component that switches between its\nbanks itself: the manifest must be sent again, the node restarted\nsince a complete upload that was not executed. No part of a component\nthat holds its content itself can have that name: such a manifest is\nrefused. Only `/v1` carries it."
           },
           "pending_reset": {
             "type": "boolean",

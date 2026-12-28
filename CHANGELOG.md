@@ -45,10 +45,12 @@ what a consumer has to touch when it moves its pin.
     boots. A component that went back on its own is recorded as rolled back, never switched
     again; one that cannot be asked leaves NV as it is, and is settled the same way, once, the
     first time it answers. Until then the stored state is shown and a new session is refused:
-    the component has not answered yet which bank it runs;
+    the component has not answered yet which bank it runs. The same when NV cannot record that
+    the trial is over: refused with NV's error, and tried again at the next answer;
   - an update sealed before a restart and not executed has `needs: ["manifest"]` in
     `x-update-state`, and its execute is refused with the same advice: send the manifest again
-    (no part that is there is sent again).
+    (no part that is there is sent again). A manifest with a part named `manifest` is refused for
+    a component that holds its content itself.
 
   Held content without a switch stays honoured on a single bank only. `component-factory` refuses
   a component with a switch that is configured with one bank or without rollback.

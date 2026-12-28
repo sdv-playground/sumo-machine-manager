@@ -294,7 +294,11 @@ pub(crate) struct ComponentBanksResponse {
     pub content: Option<&'static str>,
     /// Present while an update is staged: the names of its parts still to be
     /// sent, neither staged nor held by the component; empty when everything
-    /// is there. Only `/v1` carries it.
+    /// is there. `["manifest"]`, for a component that switches between its
+    /// banks itself: the manifest must be sent again, the node restarted
+    /// since a complete upload that was not executed. No part of a component
+    /// that holds its content itself can have that name: such a manifest is
+    /// refused. Only `/v1` carries it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<String>>,
 }

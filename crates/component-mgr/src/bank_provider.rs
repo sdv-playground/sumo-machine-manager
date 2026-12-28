@@ -153,9 +153,10 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     held_report: Mutex<HeldReportCache>,
     /// That component as this provider calls it, each call for a limited time.
     held: Option<HeldQuery>,
-    /// A component that switches itself has not said yet which bank it runs:
-    /// the start-up step ([`settle_own_trial`](Self::settle_own_trial)) is
-    /// still to be done. Locked while it is done.
+    /// Of a component that switches itself: the start-up step
+    /// ([`settle_own_trial`](Self::settle_own_trial)) is still to be done. It
+    /// has not said yet which bank it runs, or NV could not record it. Locked
+    /// while the step is done.
     trial_unsettled: Mutex<bool>,
     /// Verifies the manifests that component stores with its content. Set via
     /// [`with_manifest_provider`](Self::with_manifest_provider).
@@ -181,6 +182,9 @@ pub(crate) enum Step {
     Installed,
     /// `bank_a.old` removed; the staging record not yet.
     RetiredRemoved,
+    /// Not an activation: a component that switches itself has rolled back;
+    /// NV not written.
+    OwnRolledBack,
 }
 
 #[cfg(test)]
@@ -245,7 +249,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                     ..provider
                 };
                 if let Some(Err(e)) = provider.own_running_bank() {
-                    tracing::warn!(component = %provider.component_id, error = %e, "the component does not say which bank it runs — NV left as it is until it does");
+                    tracing::warn!(component = %provider.component_id, error = %e, "the bank the component runs is not settled with NV — NV left as it is until the component answers again");
                 }
                 return provider;
             }
@@ -1639,9 +1643,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// records it, against `running`, the bank it runs. Done with the first
     /// answer it gives, once in the life of this provider: when it is built,
     /// or, of a component that could not be asked then, at the first later
-    /// question it answers. Until then NV stays as it is. Every update asks
-    /// it before anything is installed, so a trial of this process never
-    /// starts before this is done.
+    /// question it answers. Until then NV stays as it is. An error is NV's:
+    /// the step is not done, and the next answer does it. Every update asks
+    /// the component before anything is installed and is refused on that
+    /// error, so a trial of this process never starts before this is done.
+    /// A rollback of the trial ends it instead
+    /// ([`rollback_own`](Self::rollback_own)).
     /// - In trial on that bank: still in trial, whatever the number of
     ///   starts; what a cut left of the activation is finished.
     /// - In trial and it runs the other bank (it went back on its own, or the
@@ -1649,40 +1656,37 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     ///   NV as rolled back. The component is never switched here.
     /// - Committed and it runs the other bank: logged; the next update targets
     ///   the bank it does not run.
-    fn settle_own_trial(&self, running: Bank) {
+    fn settle_own_trial(&self, running: Bank) -> Result<(), String> {
         let mut unsettled = self
             .trial_unsettled
             .lock()
             .expect("trial_unsettled poisoned");
-        if !std::mem::take(&mut *unsettled) {
-            return;
+        if !*unsettled {
+            return Ok(());
         }
-        let Some((active, committed)) = self.nv_row() else {
-            return;
-        };
+        let (active, committed) = self
+            .nv_row()
+            .ok_or_else(|| ota::OtaError::NoBootState.to_string())?;
         if running == active {
             if !committed {
                 self.settle_armed(active);
             }
             self.drop_held_payloads(active);
-            return;
-        }
-        if committed {
+        } else if committed {
             tracing::warn!(component = %self.component_id, nv = ?active, running = ?running, "the component runs the other bank than the one NV records as committed — nothing changed");
-            return;
+        } else {
+            let recorded = match self.nv.lock() {
+                Ok(mut nv) => ota::rollback(&mut nv, self.bank_set).map_err(|e| e.to_string()),
+                Err(_) => Err("nv lock poisoned".to_string()),
+            };
+            recorded.map_err(|e| {
+                tracing::error!(component = %self.component_id, trial = ?active, running = ?running, error = %e, "the component no longer runs its trial bank and NV could not record it — tried again at its next answer");
+                format!("it no longer runs its trial bank {active:?} and NV could not record it: {e}")
+            })?;
+            tracing::warn!(component = %self.component_id, trial = ?active, running = ?running, "the component no longer runs its trial bank — trial recorded as rolled back");
         }
-        let recorded = match self.nv.lock() {
-            Ok(mut nv) => ota::rollback(&mut nv, self.bank_set).map_err(|e| e.to_string()),
-            Err(_) => Err("nv lock poisoned".to_string()),
-        };
-        match recorded {
-            Ok(_) => {
-                tracing::warn!(component = %self.component_id, trial = ?active, running = ?running, "the component no longer runs its trial bank — trial recorded as rolled back")
-            }
-            Err(e) => {
-                tracing::error!(component = %self.component_id, trial = ?active, running = ?running, error = %e, "the component no longer runs its trial bank and NV could not record it")
-            }
-        }
+        *unsettled = false;
+        Ok(())
     }
 
     /// Activate `bank` of a component that switches itself: the activator
@@ -1736,12 +1740,30 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// Roll back the trial of a component that switches itself: the component
-    /// first, then NV; an error leaves NV in trial.
+    /// first, then NV; an error leaves NV in trial. This ends the trial, not
+    /// an answer the component gives meanwhile: the start-up step
+    /// ([`settle_own_trial`](Self::settle_own_trial)) is not owed from here
+    /// on, unless the component did not go back. No lock is held while it
+    /// does. A commit needs none of this: it asks the component first, which
+    /// does the step.
     fn rollback_own(&self, switch: &dyn OwnSwitch) -> Result<(), BankError> {
-        let previous = self.rollback_target()?;
-        let back = switch.rollback(previous);
+        let unsettled = || {
+            self.trial_unsettled
+                .lock()
+                .expect("trial_unsettled poisoned")
+        };
+        let owed = std::mem::take(&mut *unsettled());
+        let back = self.rollback_target().and_then(|previous| {
+            switch
+                .rollback(previous)
+                .map_err(|e| BankError::Failed(format!("rollback failed, still in trial: {e}")))
+        });
         self.forget_held_answer();
-        back.map_err(|e| BankError::Failed(format!("rollback failed, still in trial: {e}")))?;
+        if back.is_err() {
+            *unsettled() |= owed;
+        }
+        back?;
+        self.at(Step::OwnRolledBack)?;
         let mut nv = self
             .nv
             .lock()
@@ -1751,10 +1773,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .map_err(|e| BankError::Failed(e.to_string()))
     }
 
-    /// The bank a component that switches itself runs, asked now.
+    /// The bank a component that switches itself runs, asked now. `Failed`
+    /// also when it answers and NV cannot record what that means for its trial.
     fn ask_running(&self, switch: &dyn OwnSwitch) -> Result<Bank, HeldContentError> {
         let running = switch.running()?;
-        self.settle_own_trial(running);
+        self.settle_own_trial(running)
+            .map_err(HeldContentError::Failed)?;
         Ok(running)
     }
 
@@ -1892,7 +1916,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         drop(cache);
         drop(asking);
         if let Some(running) = running {
-            self.settle_own_trial(running);
+            // An error is logged there, and refuses an update, not a report.
+            let _ = self.settle_own_trial(running);
         }
         Some(answer)
     }

@@ -799,7 +799,7 @@ any A/B component; the boot vector has no row for it, and its provider is given 
 | Execute | NV install (in trial), activator on the bank dir, `store_manifest`, `switch(target)`; not part of the node arming. An error rolls NV's row back as for a failed activator; when NV cannot be written, the execute's error says both. Then the payload files go; the transfer is `Activated` |
 | Commit | `commit()`, then NV. Refused when the component runs another bank than the trial's |
 | Rollback | `rollback(previous)`, then NV, then the trial bank's dir is wiped |
-| Start | In trial and `running()` is the trial bank: still in trial. The other bank: NV rolled back, logged. Error: nothing changes, and the first answer after it is treated so instead, once; until then the stored state is shown and an update is refused. Committed and the other bank: logged only |
+| Start | In trial and `running()` is the trial bank: still in trial. The other bank: NV rolled back, logged. Error: nothing changes, and the first answer after it is treated so instead, once (again at the next one when NV cannot be written); a rollback verdict before that ends the trial itself; until then the stored state is shown and an update is refused. Committed and the other bank: logged only |
 | Restart before the execute | The install is not in NV, so the execute is refused and `needs` is `["manifest"]`: the client sends the manifest again, and no part that is there |
 
 `banks` reports `running()` as the active bank, cached with the report; when the component cannot

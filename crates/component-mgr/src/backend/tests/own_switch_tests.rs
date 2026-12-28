@@ -6,12 +6,13 @@
 use super::super::*;
 use super::in_place_tests::{manifest_for, push_manifest, stream_of, Canned, Node, SECVER};
 use super::single_bank_steps_tests::{FlakyDev, Rig};
+use crate::bank_provider::Step;
 use crate::component_adapter::ComponentAdapter;
 use crate::held_query::Limits;
 use crate::manifest_provider::ManifestError;
 use crate::sovd::routes::{run_verdict, Verdict, VerdictOutcome};
 use crate::suit_provider::SuitProvider;
-use machine_mgr::node_update::MemberState;
+use machine_mgr::node_update::{MemberState, NodePhase};
 use machine_mgr::{
     BankActivator, BankActivatorError, HeldBanks, HeldContent, HeldContentError, HeldManifest,
     HeldManifestState, HeldPart, HeldParts, HeldReport, ImageEntry, OwnSwitch, ResetKind,
@@ -543,9 +544,9 @@ fn rig_provider(rig: &Rig, device: &Arc<Device>) -> IvdBankProvider<FlakyDev> {
     .with_hsm_crypto(Arc::new(sim()))
 }
 
-/// That component, an update of [`KERNEL`], which it holds, prepared.
-async fn rig_prepared(rig: &Rig, device: &Arc<Device>) -> ComponentBackend<FlakyDev> {
-    let b = ComponentBackend::with_options(
+/// The backend of that component.
+fn rig_backend(rig: &Rig, device: &Arc<Device>) -> ComponentBackend<FlakyDev> {
+    ComponentBackend::with_options(
         SET,
         rig.nv.clone(),
         Arc::new(Canned {
@@ -558,7 +559,12 @@ async fn rig_prepared(rig: &Rig, device: &Arc<Device>) -> ComponentBackend<Flaky
         None,
     )
     .with_id("nad".into())
-    .with_bank_provider(Arc::new(rig_provider(rig, device)));
+    .with_bank_provider(Arc::new(rig_provider(rig, device)))
+}
+
+/// That backend, an update of [`KERNEL`], which the component holds, prepared.
+async fn rig_prepared(rig: &Rig, device: &Arc<Device>) -> ComponentBackend<FlakyDev> {
+    let b = rig_backend(rig, device);
     b.start_flash().await.unwrap();
     b.receive_package_stream(stream_of(manifest_for("nad", &[KERNEL])), None)
         .await
@@ -1597,6 +1603,125 @@ async fn a_late_answer_settles_the_trial_once() {
     device.run(Bank::A);
     assert_eq!(p.own_running_bank().unwrap(), Ok(Bank::A));
     assert_eq!(row(&node), (Bank::B, false), "not settled again");
+}
+
+/// The component answers for the first time since the start between its
+/// rollback and NV's: the verdict ends the trial, not that answer. It
+/// succeeds, once, with the trial bank's dir wiped and the node transaction
+/// resolved.
+#[tokio::test]
+async fn an_answer_during_a_rollback_verdict_does_not_settle_the_trial() {
+    let (mut node, device, _) = in_trial("own-late-rollback").await;
+    device.set_fails(Some(Fails::Running));
+    node.restart();
+    // The node transaction the verdict resolves; no component is known yet
+    // that would refuse it.
+    node.coord.gate_new_session("nad").unwrap();
+    let polled = Arc::new(Mutex::new(Vec::new()));
+    let p = Arc::new_cyclic(|p: &std::sync::Weak<IvdBankProvider<MemBlockDevice>>| {
+        let (p, device, polled) = (p.clone(), device.clone(), polled.clone());
+        nad_provider(&node, &device.clone()).with_step_hook(Arc::new(move |step| {
+            assert_eq!(step, Step::OwnRolledBack);
+            device.set_fails(None);
+            let running = p.upgrade().unwrap().own_running_bank().unwrap();
+            polled.lock().unwrap().push(running);
+            Ok(())
+        }))
+    });
+    let b = nad_with(&node, p.clone());
+    let nad = [component(&b)];
+
+    let out = verdict(&node, &nad, Verdict::Rollback).await;
+
+    assert_eq!(*polled.lock().unwrap(), [Ok(Bank::A)], "polled in between");
+    assert_eq!(out.acted, ["nad"], "{:?}", out.errors);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!((device.runs(), row(&node)), (Bank::A, (Bank::A, true)));
+    let bank_b = node.images().join("nad/bank_b");
+    assert!(files_in(&bank_b).is_empty(), "the trial bank is wiped");
+    let phase = || node.coord.node_update_state().phase;
+    assert_eq!(phase(), NodePhase::Idle, "the node transaction is resolved");
+
+    // Neither an answer nor the verdict given again does any of it again.
+    std::fs::write(bank_b.join("later"), b"").unwrap();
+    node.coord.gate_new_session("nad").unwrap();
+    assert_eq!(p.own_running_bank().unwrap(), Ok(Bank::A));
+    let out = verdict(&node, &nad, Verdict::Rollback).await;
+    assert!(out.acted.is_empty() && out.errors.is_empty());
+    assert_eq!(files_in(&bank_b), ["later"]);
+    assert_eq!(phase(), NodePhase::Staging);
+    assert_eq!(device.calls(), ["switch B", "rollback A"]);
+}
+
+/// The component does not carry the verdict's rollback out: its trial is
+/// still settled with its first answer.
+#[tokio::test]
+async fn a_failed_rollback_leaves_the_trial_to_the_first_answer() {
+    let (mut node, device, _) = in_trial("own-late-rollback-fails").await;
+    device.set_fails(Some(Fails::Running));
+    node.restart();
+    let p = nad_provider(&node, &device);
+    device.set_fails(Some(Fails::Rollback));
+    p.rollback().expect_err("the rollback fails");
+    assert_eq!(row(&node), (Bank::B, false));
+
+    device.run(Bank::A);
+    device.set_fails(None);
+    assert_eq!(p.own_running_bank().unwrap(), Ok(Bank::A));
+    assert_eq!(row(&node), (Bank::A, true));
+}
+
+/// NV cannot record that the trial is over when the component first answers:
+/// a new session is refused, naming NV, and the next answer records it.
+#[tokio::test]
+async fn a_settle_nv_does_not_record_is_done_at_the_next_answer() {
+    let rig = Rig::new();
+    let device = Device::new(&[KERNEL]);
+    rig_prepared(&rig, &device)
+        .await
+        .finalize_flash()
+        .await
+        .unwrap();
+    device.run(Bank::A);
+    rig.nv_fails.store(true, Ordering::SeqCst);
+    let b = rig_backend(&rig, &device);
+    assert_eq!(rig_row(&rig), (Bank::B, false));
+
+    let e = b.start_flash().await.expect_err("refused").to_string();
+    assert!(e.contains("injected NV write failure"), "{e}");
+    assert!(!e.contains("has not answered yet"), "{e}");
+    assert_eq!(rig_row(&rig), (Bank::B, false));
+
+    rig.nv_fails.store(false, Ordering::SeqCst);
+    b.start_flash().await.unwrap();
+    assert_eq!(rig_row(&rig), (Bank::A, true));
+    assert_eq!(device.calls(), ["switch B"], "never switched");
+}
+
+/// `needs` says `manifest` for the manifest itself: no part of a component
+/// that holds its content itself can have that name. Refused with nothing
+/// written.
+#[tokio::test]
+async fn a_part_named_manifest_is_refused() {
+    let node = Node::new("own-part-name");
+    let device = Device::new(&[KERNEL]);
+    let b = nad(&node, &device);
+    b.start_flash().await.unwrap();
+    // A manifest that is taken would set NV's committed bank to this one.
+    device.run(Bank::B);
+    let nv = node.nv_bytes();
+    let manifest = manifest_for("nad", &[KERNEL, ("manifest", b"a part")]);
+
+    let e = b
+        .receive_package_stream(stream_of(manifest), None)
+        .await
+        .expect_err("refused");
+
+    assert!(matches!(e, BackendError::InvalidRequest(_)), "{e:?}");
+    assert!(e.to_string().contains("'manifest' is reserved"), "{e}");
+    assert_eq!(node.nv_bytes(), nv);
+    assert!(!node.images().join("nad").exists(), "nothing staged");
+    assert_eq!(device.times("holds"), 0);
 }
 
 /// The node restarted since a complete upload: what is needed and what the
