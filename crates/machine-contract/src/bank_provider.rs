@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use nv_store::selector::ImageEntry;
 use nv_store::types::Bank;
 
-use crate::ResetKind;
+use crate::{HeldContent, HeldContentError, HeldReport, ResetKind};
 
 /// Firmware SW-identity, decoupled from any single on-disk encoding: the IVD
 /// CBOR carries all ten fields, a raw-partition kind may fill only a couple.
@@ -126,6 +126,12 @@ pub struct StagingRecord {
     pub started_unix: u64,
     /// The parts the bank holds, each verified on intake.
     pub parts: Vec<StagedPart>,
+    /// The parts of the manifest that were not delivered because the
+    /// component holds them itself ([`HeldContent::holds`]): no file, not in
+    /// `parts`, not covered by the seal. Absent (empty) in a record written
+    /// before the field existed.
+    #[serde(default)]
+    pub held: Vec<StagedPart>,
     /// The bank is sealed over exactly `parts` and not yet activated: the
     /// update is prepared. Absent (`false`) in a record written before the
     /// field existed.
@@ -473,6 +479,21 @@ pub trait BankProvider: Send + Sync {
     /// for status reporting. Not a verification. Default `None` (a provider
     /// that does not report bank contents).
     fn banks(&self) -> Option<ComponentBanks> {
+        None
+    }
+
+    /// `Some` when the component holds its content outside the provider's
+    /// bank dir and answers for it (its activator's
+    /// [`held_content`](crate::BankActivator::held_content)). A provider that
+    /// wraps another forwards this and [`Self::held_report`]. Default `None`.
+    fn held_content(&self) -> Option<&dyn HeldContent> {
+        None
+    }
+
+    /// What the component of [`Self::held_content`] reports it holds, cached
+    /// for a few seconds; the images of [`Self::banks`] come from it. `None`
+    /// without held content. Default `None`.
+    fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
         None
     }
 

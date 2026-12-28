@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nv_store::block::BlockDevice;
 use nv_store::store::NvStore;
@@ -32,9 +33,18 @@ use machine_mgr::bank_provider::{
     BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
     InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
 };
-use machine_mgr::{ImageEntry, ResetKind, SealOutcome};
+use machine_mgr::{
+    HeldContent, HeldContentError, HeldParts, HeldReport, ImageEntry, ResetKind, SealOutcome,
+};
 
 use crate::ota;
+
+/// How long a component's own report of what it holds is served again before
+/// the component is asked anew (an activation drops it at once).
+const HELD_REPORT_TTL: Duration = Duration::from_secs(5);
+
+/// A component's last answer and when it was given.
+type HeldReportCache = Option<(Instant, Result<HeldReport, HeldContentError>)>;
 
 /// The IVD/A-B [`BankProvider`]: signed CBOR manifest in a bank dir, optional
 /// activator, NV boot-state + boot selector. Backs VMs, host-os and hsm bank
@@ -102,6 +112,10 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     /// bank, so a read reports what is on disk and finishes nothing (no
     /// [`hsm::ivd::finish_interrupted_commit`]).
     read_only: bool,
+    /// The last answer of the component that holds its content itself — an
+    /// error too, so a component that is down is not asked on every poll.
+    /// Locked while the component is asked: one question at a time.
+    held_report: Mutex<HeldReportCache>,
     /// Test seam: fails a single-bank activation at a step boundary.
     #[cfg(test)]
     step_hook: Option<StepHook>,
@@ -160,6 +174,18 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             bank_activator,
             selector,
         );
+        if !single_bank
+            && provider
+                .bank_activator
+                .as_ref()
+                .is_some_and(|a| a.held_content().is_some())
+        {
+            tracing::warn!(
+                component = %provider.component_id,
+                "the activator holds its content itself, which is honoured for a single-bank \
+                 component only — ignored"
+            );
+        }
         provider.settle_pending();
         provider
     }
@@ -232,6 +258,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             node_boot_id: None,
             manifest_row: false,
             read_only: false,
+            held_report: Mutex::new(None),
             #[cfg(test)]
             step_hook: None,
         }
@@ -291,8 +318,21 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     pub(crate) fn banks_for(&self, reset_kind: ResetKind) -> Option<ComponentBanks> {
         // Unverified manifest reads only (`read_bank`): this backs a status
         // poll, so it reports what each bank records, never re-hashes payloads.
-        let active = self.read_bank(self.active_bank());
-        let inactive = if self.single_bank {
+        let mut active = self.read_bank(self.active_bank());
+        let inactive = if let Some(report) = self.held_report() {
+            // The component answers for its content, both of its banks; the
+            // manifest here only for what the engine knows. No answer: no
+            // images, never the manifest's.
+            let report = report.unwrap_or_default();
+            active.images = known_images(report.active);
+            report.inactive.map(|parts| BankContents {
+                bank: active.bank.other(),
+                images: known_images(parts),
+                install_boot_id: None,
+                update_id: None,
+                sealed: false,
+            })
+        } else if self.single_bank {
             None
         } else {
             let other = active.bank.other();
@@ -867,6 +907,35 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .map(|set| set.join(STAGING_DIR).join(bank_dir_name(bank)))
     }
 
+    /// A component that holds its content itself needs the payload files only
+    /// until its activation is installed: remove from the live bank the files
+    /// its manifest names, keeping manifest and signature. Repeatable: run
+    /// after every promotion and at start, so a cut (or a file that could not
+    /// be removed, logged) is made up for. Any other component: nothing.
+    fn drop_held_payloads(&self) {
+        let Some(live) = self
+            .target_bank_dir(Bank::A)
+            .filter(|_| self.held_content().is_some())
+        else {
+            return;
+        };
+        let Ok(installed) = hsm::ivd::read_manifest_unverified(&live) else {
+            return;
+        };
+        let files = &installed.manifest.files;
+        for f in files.iter().filter(|f| !hsm::ivd::is_disabled_record(f)) {
+            match std::fs::remove_file(live.join(&f.relative_path)) {
+                Ok(()) => {
+                    tracing::info!(component = %self.component_id, file = %f.relative_path, "payload removed — the component holds it")
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(component = %self.component_id, file = %f.relative_path, error = %e, "payload not removed — the next start retries")
+                }
+            }
+        }
+    }
+
     /// Remove `bank`'s staging dir — torn uploads a crash left behind, or
     /// leftovers once the bank is sealed. Best-effort.
     fn clear_staging_dir(&self, bank: Bank) {
@@ -937,6 +1006,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                         std::fs::copy(live.join(name), bank_dir.join(name))?;
                     }
                 }
+                self.drop_held_payloads();
             }
         }
         std::fs::create_dir_all(&bank_dir).map_err(|e| {
@@ -1201,6 +1271,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                         sha256: hex::encode(img.sha256),
                     })
                     .collect(),
+                held: Vec::new(),
                 sealed: images.sealed,
                 activating: false,
             }
@@ -1212,7 +1283,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         }
         self.at(Step::Marked)?;
         if let Some(activator) = &self.bank_activator {
-            activator.activate(pending).map_err(|e| {
+            let activated = activator.activate(pending);
+            // Whatever it did, what the component holds may have changed.
+            *self.held_report.lock().expect("held_report poisoned") = None;
+            activated.map_err(|e| {
                 tracing::error!(
                     component = %self.component_id,
                     pending = %pending.display(),
@@ -1298,6 +1372,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         {
             self.settle_old_layout_staging(&set.join(bank_dir_name(Bank::A)));
         }
+        self.drop_held_payloads();
     }
 
     /// Settle a single-bank activation that did not complete, by what the set
@@ -1427,6 +1502,11 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
              the update is sent again"
         );
         self.drop_staging_record();
+        // A component that holds its content itself: no files in its bank is
+        // how it stands, not a sign of the older layout.
+        if self.held_content().is_some() {
+            return;
+        }
         let Ok(installed) = hsm::ivd::read_manifest_unverified(live) else {
             return;
         };
@@ -1800,7 +1880,13 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             );
             return Ok(());
         }
-        if bank_dir_is_payload_empty(&bank_dir) {
+        // Parts the component holds itself have no file: the seal attests the
+        // delivered files only, and a set of nothing but held parts is sealed
+        // over an empty inventory (its gen, identity and update id).
+        let held = self
+            .read_staging_record(bank)
+            .is_some_and(|r| !r.held.is_empty());
+        if bank_dir_is_payload_empty(&bank_dir) && !held {
             tracing::debug!(
                 bank_dir = %bank_dir.display(),
                 "ivd sign: bank dir has no payload files; skipping (HSM bank / out-of-band attestation)",
@@ -2028,6 +2114,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         if !self.settle_promotion(&set)? {
             return Ok(false);
         }
+        self.drop_held_payloads();
         self.seal_row(bank)?;
         Ok(true)
     }
@@ -2052,6 +2139,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
                 ))
             })?;
         tracing::info!(component = %self.component_id, "staged update installed");
+        self.drop_held_payloads();
         self.drop_staging_record();
         self.seal_row(bank).map(|_| ())
     }
@@ -2224,6 +2312,30 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         self.banks_for(self.reset_kind())
     }
 
+    fn held_content(&self) -> Option<&dyn HeldContent> {
+        self.bank_activator
+            .as_ref()
+            .filter(|_| self.single_bank)?
+            .held_content()
+    }
+
+    fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
+        let content = self.held_content()?;
+        let mut cache = self.held_report.lock().expect("held_report poisoned");
+        if let Some((_, report)) = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < HELD_REPORT_TTL)
+        {
+            return Some(report.clone());
+        }
+        let report = content.report();
+        if let Err(e) = &report {
+            tracing::warn!(component = %self.component_id, error = %e, "the component does not answer for its content");
+        }
+        *cache = Some((Instant::now(), report.clone()));
+        Some(report)
+    }
+
     fn staging_record(&self, bank: Bank) -> Result<Option<StagingRecord>, BankError> {
         Ok(self.read_staging_record(bank))
     }
@@ -2241,7 +2353,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             && self.read_staging_record(bank).is_some_and(|r| r.activating)
         {
             if let Some(set) = self.set_dir() {
-                self.settle_promotion(&set)?;
+                if self.settle_promotion(&set)? {
+                    self.drop_held_payloads();
+                }
             }
         }
         self.store_staging_record(bank, record)
@@ -2470,6 +2584,14 @@ fn bank_dir_is_payload_empty(bank_dir: &Path) -> bool {
         return false;
     }
     true
+}
+
+/// The parts of a component's own report whose content it knows.
+fn known_images(parts: HeldParts) -> BTreeMap<String, ImageEntry> {
+    parts
+        .into_iter()
+        .filter_map(|(name, img)| Some((name, img?)))
+        .collect()
 }
 
 /// The boot-vector row images naming `bank_dir`'s live manifest: one entry,
@@ -3694,6 +3816,7 @@ mod tests {
                 size: 4,
                 sha256: "00".repeat(32),
             }],
+            held: Vec::new(),
             sealed: false,
             activating: false,
         }

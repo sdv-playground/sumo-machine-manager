@@ -190,6 +190,7 @@ fn stage(p: &IvdBankProvider<MemBlockDevice>, nv: &SharedNv, image: &[u8]) -> u6
                 size: image.len() as u64,
                 sha256: hex::encode(sha(image)),
             }],
+            held: Vec::new(),
             sealed: false,
             activating: false,
         }),

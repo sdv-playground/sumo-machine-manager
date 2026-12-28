@@ -1435,6 +1435,7 @@ mod tests {
                 size: 19,
                 sha256: "ab".repeat(32),
             }],
+            held: Vec::new(),
             sealed: false,
             activating: false,
         };

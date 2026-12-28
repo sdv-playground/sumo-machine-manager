@@ -6,7 +6,10 @@ use crate::types::{
     Capabilities, Csr, DidFilter, DidKind, DtcFilter, EnvelopeStream, FlashId, FlashSession,
     InstallSource, KeyInventory, RuntimeState,
 };
-use crate::{ActivationState, ClearFaultsResult, ComponentBanks, Fault, FlashStatus};
+use crate::{
+    ActivationState, ClearFaultsResult, ComponentBanks, Fault, FlashStatus, HeldContentError,
+    HeldReport,
+};
 use nv_store::types::BankSet;
 
 /// One independently-updatable thing on the machine: the host OS, a guest VM,
@@ -37,6 +40,20 @@ pub trait Component: Send + Sync {
     /// reporting (see [`BankProvider::banks`](crate::BankProvider::banks)).
     /// `None` for components that do not report bank contents.
     fn banks(&self) -> Option<ComponentBanks> {
+        None
+    }
+
+    /// What the component reports it holds, when it holds its content itself
+    /// (see [`BankProvider::held_report`](crate::BankProvider::held_report)).
+    /// Default `None`: [`Self::banks`] is the installed manifests' account.
+    fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
+        None
+    }
+
+    /// The parts of the staged update's manifest that are neither staged nor
+    /// held by the component, by part name: what the client still has to send.
+    /// Empty when everything is there, `None` when no update is staged.
+    fn staged_needs(&self) -> Option<Vec<String>> {
         None
     }
 

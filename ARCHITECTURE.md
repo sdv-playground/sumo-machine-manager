@@ -743,6 +743,17 @@ to forward them. The
 provider-generic contract is `machine_contract::contract::exercise_single_bank_activation`
 (feature `test-seams`).
 
+**Content held by the component itself.** A single-bank component whose content lives outside
+the node (behind a link, in banks of its own) opts in through `BankActivator::held_content()`.
+The engine then asks its `HeldContent` instead of assuming that the bank directory is the
+content: `holds` for each part of a new manifest that is not staged (a held part needs no
+payload and is noted as `held` in the staging record; an error means the payload is needed), and
+`report` for `banks`. The seal attests the files delivered, so an update whose parts are all
+held is sealed over an empty inventory, and `activate` is handed only the delivered files; the
+activator must decide again what its device holds. After the promotion `bank_a/` keeps the
+manifest and signature and loses the payload files the manifest names; the removal is repeated
+at start. `verify_bank_crypto` therefore does not apply to that live bank.
+
 **Read-only components.** A component spec with `updates: false` (default `true`) is listed and
 read as any other — its data, identity DIDs and `x-ota-installed-manifest` come from its bank
 through the same report-only read (`read_installed`: decode, no HSM verify, no boot-id check) —

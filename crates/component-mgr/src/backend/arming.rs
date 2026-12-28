@@ -287,6 +287,16 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// [`ArmingMember`].
     pub(super) async fn finalize_local(&self) -> BackendResult<()> {
         self.arm_installed.store(false, Ordering::SeqCst);
+        // An update complete with parts the component holds itself still took
+        // their payloads: no more once it executes.
+        {
+            let mut session = self.flash_session.lock().unwrap();
+            if matches!(session.as_ref(), Some(FlashSessionState::AwaitingPayload { parts, present, .. })
+                if !parts.is_empty() && absent_parts(parts, present).is_empty())
+            {
+                *session = Some(FlashSessionState::Complete);
+            }
+        }
         // Manifest-only / partial push reconciliation. The orchestrator pushed
         // the L2 manifest but no payload for some components — "the vehicle
         // already has these" (push path) or "fetch them yourself" (pull path).

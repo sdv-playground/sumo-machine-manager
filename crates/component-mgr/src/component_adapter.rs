@@ -18,8 +18,8 @@ use machine_mgr::component::DidEntry;
 use machine_mgr::{
     ActivationState, Capabilities, ClearFaultsResult, Component, ComponentBanks, Csr, DidFilter,
     DidKind, DtcFilter, EnvelopeStream, Fault, FlashCaps, FlashId, FlashSession, FlashStatus,
-    HsmCaps, KeyDescriptor, KeyInventory, LifecycleCaps, MachineError, MachineResult, RuntimeState,
-    SlotKind,
+    HeldContentError, HeldReport, HsmCaps, KeyDescriptor, KeyInventory, LifecycleCaps,
+    MachineError, MachineResult, RuntimeState, SlotKind,
 };
 
 use crate::backend::{ComponentBackend, DID_REGISTRY};
@@ -183,6 +183,14 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
 
     fn banks(&self) -> Option<ComponentBanks> {
         self.inner.bank_provider().banks()
+    }
+
+    fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
+        self.inner.bank_provider().held_report()
+    }
+
+    fn staged_needs(&self) -> Option<Vec<String>> {
+        self.inner.staged_needs()
     }
 
     fn staged_in_place(&self) -> bool {

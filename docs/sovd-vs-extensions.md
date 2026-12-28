@@ -107,6 +107,13 @@ the other bank has neither an installed manifest nor a staging record. Each bank
 `sealed` (`false` for an unsealed inactive bank, which reports the verified parts of an update
 still being staged) and, when the executor was told it, the client's `update_id`.
 
+On `/v1` an entry can carry two more members. `needs` is present while an update is staged:
+the names of its parts still to be sent, empty when everything is there. It is absent after a
+restart in the middle of an upload; the client sends the manifest again. `content` is present
+for a component that holds its content itself: `component` means `active` and `inactive` are
+the component's own report of its two banks, where a part it does not know has neither `size`
+nor `sha256`; `unavailable` means it could not be asked, and no images are listed.
+
 A client that names its parts (`PUT …/bulk-data/{part_id}`, SOVDd's `receive_package_part`)
 has them taken by name: the part id is a manifest component's payload `uri` (`#kernel`), its
 on-medium name, or that name behind a `#`. A part the bank already holds is accepted with

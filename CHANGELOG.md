@@ -8,6 +8,32 @@ what a consumer has to touch when it moves its pin.
 
 ## Unreleased
 
+- machine-contract / machine-mgr / component-mgr: a single-bank component can hold its content
+  itself, outside the node's bank directory, and answer for it. A `BankActivator` opts in with
+  `held_content()` (default `None`, no change for any existing component), which returns a
+  `HeldContent`:
+  - at the manifest upload the component is asked (`holds`) for each part that is not staged. A
+    part it holds needs no payload; an update whose parts are all staged or held seals and can
+    be executed. A component that cannot be asked holds nothing. A held part that is sent
+    anyway is verified and staged as any other. The seal attests the delivered files only: the
+    parts held are named in the staging record (`held`), not in the installed manifest;
+  - `x-update-state` lists what the component reports (`report`), both of its banks, not what
+    the kept manifest says; asked for again after an activation and at most every 5 s. On `/v1`
+    the entry says `"content": "component"`, or `"unavailable"` when the component could not be
+    asked, and then lists no images. A part whose content it does not know is listed without
+    `size` and `sha256`;
+  - once an activation is installed, the payload files its manifest names are removed from the
+    live bank; manifest and signature stay. A cut before that is made up for at the next start.
+- component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
+  carries `needs`: the names of the parts still to be sent (empty when everything is there).
+
+  Host-facing: `StagingRecord` has a new field `held` (`Vec::new()` in a literal; a record
+  without it reads as empty). A type wrapping a `BankActivator`, `BankProvider` or `Component`
+  must forward the new defaulted methods (`held_content`; `held_content` and `held_report`;
+  `held_report` and `staged_needs`), or the opt-in is lost. A client must accept an image
+  without `size` and `sha256` before a component that reports unknown parts is deployed. The
+  live bank of such a component has no files to verify: do not run a launch verify on it.
+
 - component-factory / component-mgr / node-shell: a component spec may say `updates: false`
   (default `true`, no change for existing configs): the component is listed and its data and
   installed manifest are served from its bank, but this process never updates its software.

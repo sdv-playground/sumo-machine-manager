@@ -871,17 +871,19 @@
       },
       "BankImageResponse": {
         "type": "object",
-        "description": "One installed image: its size in bytes and SHA-256 (lowercase hex).",
-        "required": [
-          "size",
-          "sha256"
-        ],
+        "description": "One installed image: its size in bytes and SHA-256 (lowercase hex). Both\nare absent for a part whose component holds it itself and does not know its\ncontent without reading the device.",
         "properties": {
           "sha256": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "size": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "minimum": 0
           }
@@ -900,6 +902,13 @@
           "active": {
             "$ref": "#/components/schemas/BankContentsResponse"
           },
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Present for a component that holds its content itself: `component` =\n`active` and `inactive` list what the component says it holds (its own\ntwo banks), `unavailable` = it could not be asked and no images are\nlisted. Only `/v1` carries it."
+          },
           "id": {
             "type": "string"
           },
@@ -915,6 +924,16 @@
                 "$ref": "#/components/schemas/BankContentsResponse"
               }
             ]
+          },
+          "needs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Present while an update is staged: the names of its parts still to be\nsent, neither staged nor held by the component; empty when everything\nis there. Only `/v1` carries it."
           },
           "pending_reset": {
             "type": "boolean",

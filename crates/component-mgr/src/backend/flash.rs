@@ -1,5 +1,10 @@
 use super::*;
 
+/// What [`ComponentBackend::reconcile_staging`] found without an upload: the
+/// staged parts kept (component index, file) and the component indices of the
+/// parts the component holds itself.
+type SettledParts = (Vec<(usize, hsm::ivd::IvdFile)>, Vec<usize>);
+
 impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// Reconcile the manifested-but-un-pushed components `absent` (component
     /// indices, in manifest order) so the target bank is
@@ -260,6 +265,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             parts,
+            held: Vec::new(),
             sealed: false,
             activating: false,
         }
@@ -273,14 +279,18 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// staging leftovers with it. The record is rewritten with the kept parts
     /// — or removed when the manifest owes no payload.
     ///
+    /// A part not kept is then asked of a component that holds its content
+    /// itself ([`resolve_held`](Self::resolve_held)); the ones it holds are
+    /// recorded as `held`.
+    ///
     /// Returns the kept parts as the transfer's inventory, with the component
-    /// index each one settles.
+    /// index each one settles, and the component indices of the held parts.
     pub(super) fn reconcile_staging(
         &self,
         bank: Bank,
         manifest: &sumo_onboard::manifest::Manifest,
         parts: &[usize],
-    ) -> BackendResult<Vec<(usize, hsm::ivd::IvdFile)>> {
+    ) -> BackendResult<SettledParts> {
         let record = self
             .bank_provider
             .staging_record(bank)
@@ -327,8 +337,14 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         self.bank_provider
             .prune_target(bank, &keep)
             .map_err(|e| BackendError::Internal(e.to_string()))?;
-        let record = (!parts.is_empty()).then(|| {
-            self.new_staging_record(
+        let staged: BTreeSet<usize> = kept.iter().map(|(i, _)| *i).collect();
+        let (held, held_parts): (Vec<usize>, Vec<StagedPart>) = self
+            .resolve_held(manifest, &absent_parts(parts, &staged))
+            .into_iter()
+            .unzip();
+        let record = (!parts.is_empty()).then(|| StagingRecord {
+            held: held_parts,
+            ..self.new_staging_record(
                 kept.iter()
                     .map(|(_, f)| StagedPart {
                         name: f.relative_path.clone(),
@@ -341,7 +357,157 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         self.bank_provider
             .write_staging_record(bank, record.as_ref())
             .map_err(|e| BackendError::Internal(format!("write staging record: {e}")))?;
-        Ok(kept)
+        Ok((kept, held))
+    }
+
+    /// The parts of `absent` (component indices) that a component holding its
+    /// content itself says it holds: such an update needs no payload for
+    /// them. A component that cannot be asked holds nothing, nor is a part
+    /// asked about whose manifest entry states no size or no SHA-256 — the
+    /// client delivers. Empty for a component without held content.
+    fn resolve_held(
+        &self,
+        manifest: &sumo_onboard::manifest::Manifest,
+        absent: &[usize],
+    ) -> Vec<(usize, StagedPart)> {
+        let Some(content) = self.bank_provider.held_content() else {
+            return Vec::new();
+        };
+        let ask = |i: usize| -> Option<StagedPart> {
+            let part = machine_mgr::HeldPart {
+                name: crate::bank_spec::payload_target_name_for_id(manifest.component_id(i))
+                    .ok()?,
+                sha256: manifest
+                    .image_digest(i)?
+                    .0
+                    .bytes
+                    .as_slice()
+                    .try_into()
+                    .ok()?,
+                size: manifest.image_size(i)?,
+            };
+            match content.holds(&part) {
+                Ok(true) => {
+                    tracing::info!(component = i, part = %part.name, "part held by the component — no payload needed");
+                    Some(StagedPart {
+                        name: part.name,
+                        size: part.size,
+                        sha256: hex::encode(part.sha256),
+                    })
+                }
+                Ok(false) => None,
+                Err(e) => {
+                    tracing::warn!(component = i, part = %part.name, error = %e, "component not asked for its part — the payload is needed");
+                    None
+                }
+            }
+        };
+        absent.iter().filter_map(|&i| Some((i, ask(i)?))).collect()
+    }
+
+    /// The components of `parts` that `bank`'s staging record counts as held
+    /// by the component itself. Empty for a component without held content.
+    fn held_components(
+        &self,
+        bank: Bank,
+        manifest: &sumo_onboard::manifest::Manifest,
+        parts: &[usize],
+    ) -> BackendResult<BTreeSet<usize>> {
+        if self.bank_provider.held_content().is_none() {
+            return Ok(BTreeSet::new());
+        }
+        let record = self
+            .bank_provider
+            .staging_record(bank)
+            .map_err(|e| BackendError::Internal(format!("read staging record: {e}")))?;
+        let held = record.map(|r| r.held).unwrap_or_default();
+        Ok(parts
+            .iter()
+            .copied()
+            .filter(|&i| {
+                crate::bank_spec::payload_target_name_for_id(manifest.component_id(i))
+                    .is_ok_and(|n| held.iter().any(|p| p.name == n))
+            })
+            .collect())
+    }
+
+    /// The payload of a held part (`component`, on-medium `name`) arrived
+    /// after all and is about to be placed in `bank`: until it is verified
+    /// there the part is neither staged nor held and the update not sealed,
+    /// so an execute cannot run on it.
+    pub(super) fn unhold_part(
+        &self,
+        bank: Bank,
+        component: usize,
+        name: &str,
+    ) -> BackendResult<()> {
+        let record = self
+            .bank_provider
+            .staging_record(bank)
+            .map_err(|e| BackendError::Internal(format!("read staging record: {e}")))?;
+        if let Some(mut record) = record {
+            record.held.retain(|p| p.name != name);
+            record.sealed = false;
+            self.bank_provider
+                .write_staging_record(bank, Some(&record))
+                .map_err(|e| BackendError::Internal(format!("write staging record: {e}")))?;
+        }
+        if let Some(FlashSessionState::AwaitingPayload { present, .. }) =
+            self.flash_session.lock().unwrap().as_mut()
+        {
+            present.remove(&component);
+        }
+        if let Some(t) = self.flash_transfer.lock().unwrap().as_mut() {
+            t.state = FlashState::Transferring;
+        }
+        Ok(())
+    }
+
+    /// The parts of the staged update's manifest still to be sent: neither
+    /// staged nor held by the component. Empty when the update is complete;
+    /// `None` when nothing is staged — also after a restart in the middle of
+    /// an upload, whose manifest is gone: the client sends it again.
+    pub(crate) fn staged_needs(&self) -> Option<Vec<String>> {
+        if !self.config.updates {
+            return None;
+        }
+        let complete = {
+            let session = self.flash_session.lock().unwrap();
+            match session.as_ref() {
+                Some(FlashSessionState::AwaitingPayload { in_place: true, .. }) => {
+                    return Some(Vec::new())
+                }
+                Some(FlashSessionState::AwaitingPayload {
+                    manifest_bytes,
+                    parts,
+                    present,
+                    ..
+                }) if !parts.is_empty() => {
+                    let envelope = sumo_codec::decode::decode_envelope(manifest_bytes).ok()?;
+                    let manifest = sumo_onboard::manifest::Manifest { envelope };
+                    return Some(
+                        absent_parts(parts, present)
+                            .into_iter()
+                            .filter_map(|i| {
+                                crate::bank_spec::payload_target_name_for_id(
+                                    manifest.component_id(i),
+                                )
+                                .ok()
+                            })
+                            .collect(),
+                    );
+                }
+                session => matches!(session, Some(FlashSessionState::Complete)),
+            }
+        };
+        // No payload awaited: a sealed update not yet activated needs nothing.
+        // Without a session, a record without an id is a part cache.
+        self.bank_provider
+            .staging_record(self.bank_provider.target_bank())
+            .ok()
+            .flatten()
+            .filter(|r| r.sealed && (complete || r.update_id.is_some()))
+            .map(|_| Vec::new())
     }
 
     /// Note one verified part in `bank`'s staging record, BEFORE the upload
@@ -423,7 +589,8 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         let target = self.determine_target_bank()?;
         let envelope = sumo_codec::decode::decode_envelope(&manifest_bytes)
             .map_err(|e| BackendError::Internal(format!("decode manifest: {e:?}")))?;
-        let kept = self.reconcile_staging(
+        // Only a two-bank component runs in place; it holds nothing itself.
+        let (kept, _) = self.reconcile_staging(
             target,
             &sumo_onboard::manifest::Manifest { envelope },
             &parts,
@@ -878,12 +1045,12 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         let target_bank = self.determine_target_bank()?;
         let in_place =
             !has_integrated && self.runs_in_place(&manifest, &parts, &validated.image_meta);
-        let kept = if in_place {
+        let (kept, held) = if in_place {
             tracing::info!(
                 "manifest declares exactly what the active bank holds — may run in place, \
                  target bank left as it stands"
             );
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
             self.reconcile_staging(
                 target_bank,
@@ -975,11 +1142,16 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     manifest_id = %id,
                     components = total_components,
                     kept = kept.len(),
+                    held = held.len(),
                     "manifest validated — awaiting {} payload(s)",
-                    payload_parts - kept.len(),
+                    payload_parts - kept.len() - held.len(),
                 );
             }
-            let present: BTreeSet<usize> = kept.iter().map(|(i, _)| *i).collect();
+            let present: BTreeSet<usize> = kept
+                .iter()
+                .map(|(i, _)| *i)
+                .chain(held.iter().copied())
+                .collect();
             let all_present = payload_parts > 0 && present.len() == payload_parts;
 
             // Store as package so finalize_flash can find it
@@ -1026,10 +1198,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 }
             }
 
-            if all_present {
+            // With held parts the session keeps taking payloads although the
+            // update is complete: the client may send a held part after all.
+            // The execute closes it (`finalize_local`).
+            if all_present && held.is_empty() {
                 *self.flash_session.lock().unwrap() = Some(FlashSessionState::Complete);
-                tracing::info!("every part already staged — ready for transferexit");
-                self.ivd_sign_staged_bank(target_bank)?;
             } else {
                 *self.flash_session.lock().unwrap() = Some(FlashSessionState::AwaitingPayload {
                     manifest_bytes: data,
@@ -1038,6 +1211,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     present,
                     in_place,
                 });
+            }
+            if all_present {
+                tracing::info!("every part already staged or held — ready for transferexit");
+                self.ivd_sign_staged_bank(target_bank)?;
             }
         }
 
@@ -1085,7 +1262,6 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 }
             }
         };
-        let absent = absent_parts(&parts, &present);
         let total = parts.len();
 
         let key_unwrap = self.manifest_provider.key_unwrap_for_decryption();
@@ -1102,6 +1278,14 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         };
 
         let target_bank = self.determine_target_bank()?;
+
+        // A part the component holds itself has no staged bytes to accept its
+        // payload against: sent after all, it streams like an absent one. The
+        // parts really owed come first.
+        let mut held = self.held_components(target_bank, &manifest, &parts)?;
+        let present: BTreeSet<usize> = present.difference(&held).copied().collect();
+        let mut absent = absent_parts(&parts, &present);
+        absent.sort_by_key(|i| held.contains(i));
 
         // A part the bank already holds, sent again: accepted as it stands,
         // nothing written. `as_received`: this upload's bytes are the staged
@@ -1215,6 +1399,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 };
                 let target_name =
                     crate::bank_spec::payload_target_name_for_id(manifest.component_id(comp_idx))?;
+                if held.remove(&comp_idx) {
+                    self.unhold_part(target_bank, comp_idx, &target_name)?;
+                }
                 if let Err(e) =
                     self.bank_provider
                         .commit_staged(target_bank, handle.clone(), &target_name)
@@ -1239,6 +1426,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 // file as `sha256:…` (un-bootable).
                 let target_name =
                     crate::bank_spec::payload_target_name_for_id(manifest.component_id(comp_idx))?;
+                if held.remove(&comp_idx) {
+                    self.unhold_part(target_bank, comp_idx, &target_name)?;
+                }
                 // Open the payload sink through the bank provider — it owns
                 // where the bytes land and creates the bank dir as needed.
                 let writer = self
@@ -1349,8 +1539,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 _ => false,
             };
             if all_present {
-                // All payloads received
-                *session = Some(FlashSessionState::Complete);
+                // All payloads received (while parts are held, the session
+                // still takes theirs)
+                if held.is_empty() {
+                    *session = Some(FlashSessionState::Complete);
+                }
                 tracing::info!("all payloads received — ready for transferexit");
 
                 // Update flash transfer state to AwaitingActivation

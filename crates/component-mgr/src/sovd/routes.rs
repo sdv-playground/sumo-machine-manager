@@ -19,7 +19,9 @@ use machine_mgr::node_update::NodeCoordinator;
 use machine_mgr::system_bank_state::{
     Outcome, Reason, Resolution, SelectorError, SharedSystemBankState,
 };
-use machine_mgr::{BankContents, Component, FlashId, FlashState, Machine, MachineError};
+use machine_mgr::{
+    BankContents, Component, FlashId, FlashState, HeldParts, ImageEntry, Machine, MachineError,
+};
 use nv_store::types::Bank;
 use sovd_api::state::WaitingVerdict;
 use sovd_api::{AppState, Tree};
@@ -282,6 +284,18 @@ pub(crate) struct ComponentBanksResponse {
     /// active bank was sealed in the node boot that is still running. `false`
     /// when either boot id is unknown.
     pub pending_reset: bool,
+    /// Present for a component that holds its content itself: `component` =
+    /// `active` and `inactive` list what the component says it holds (its own
+    /// two banks), `unavailable` = it could not be asked and no images are
+    /// listed. Only `/v1` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub content: Option<&'static str>,
+    /// Present while an update is staged: the names of its parts still to be
+    /// sent, neither staged nor held by the component; empty when everything
+    /// is there. Only `/v1` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Vec<String>>,
 }
 
 /// What one bank holds, by part name: as its installed manifest records it,
@@ -305,11 +319,24 @@ pub(crate) struct BankContentsResponse {
     pub sealed: bool,
 }
 
-/// One installed image: its size in bytes and SHA-256 (lowercase hex).
+/// One installed image: its size in bytes and SHA-256 (lowercase hex). Both
+/// are absent for a part whose component holds it itself and does not know its
+/// content without reading the device.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct BankImageResponse {
-    pub size: u64,
-    pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl From<Option<ImageEntry>> for BankImageResponse {
+    fn from(img: Option<ImageEntry>) -> Self {
+        Self {
+            size: img.map(|i| i.size),
+            sha256: img.map(|i| hex::encode(i.sha256)),
+        }
+    }
 }
 
 impl From<BankContents> for BankContentsResponse {
@@ -319,15 +346,7 @@ impl From<BankContents> for BankContentsResponse {
             images: c
                 .images
                 .into_iter()
-                .map(|(name, img)| {
-                    (
-                        name,
-                        BankImageResponse {
-                            size: img.size,
-                            sha256: hex::encode(img.sha256),
-                        },
-                    )
-                })
+                .map(|(name, img)| (name, Some(img).into()))
                 .collect(),
             install_boot_id: c.install_boot_id,
             update_id: c.update_id,
@@ -389,7 +408,7 @@ fn update_state_body(
         },
         rebooted_since_arming: st.rebooted_since_arming,
         node_boot_id: coord.node_boot_id().map(str::to_string),
-        banks: component_banks(machine),
+        banks: component_banks(tree, machine),
         trial_boots,
         trial_boot_limit: match tree {
             Tree::V1 => None,
@@ -401,21 +420,50 @@ fn update_state_body(
 }
 
 /// The `banks` member: one entry per component that reports bank contents,
-/// in `machine.components()` order.
-fn component_banks(machine: &dyn Machine) -> Vec<ComponentBanksResponse> {
+/// in `machine.components()` order. On `/v1`, a component that holds its
+/// content itself lists every part it reports, known or not, and says so.
+fn component_banks(tree: Tree, machine: &dyn Machine) -> Vec<ComponentBanksResponse> {
     machine
         .components()
         .iter()
         .filter_map(|c| {
             let b = c.banks()?;
-            Some(ComponentBanksResponse {
+            let mut entry = ComponentBanksResponse {
                 id: c.id().to_string(),
                 active: b.active.into(),
                 inactive: b.inactive.map(Into::into),
                 in_trial: b.in_trial,
                 pending_reset: b.pending_reset,
-            })
+                content: None,
+                needs: None,
+            };
+            if tree == Tree::V1 {
+                entry.needs = c.staged_needs();
+                entry.content = c.held_report().map(|report| match report {
+                    Ok(report) => {
+                        entry.active.images = held_images(report.active);
+                        if let (Some(bank), Some(parts)) = (&mut entry.inactive, report.inactive) {
+                            bank.images = held_images(parts);
+                        }
+                        "component"
+                    }
+                    // `banks()` may have had the answer before this one.
+                    Err(_) => {
+                        entry.active.images.clear();
+                        entry.inactive = None;
+                        "unavailable"
+                    }
+                });
+            }
+            Some(entry)
         })
+        .collect()
+}
+
+fn held_images(parts: HeldParts) -> BTreeMap<String, BankImageResponse> {
+    parts
+        .into_iter()
+        .map(|(name, img)| (name, img.into()))
         .collect()
 }
 
@@ -3520,6 +3568,107 @@ mod tests {
                 "resolution": null,
             })
         );
+        // A component's `banks` entry: as it was for one with neither; `needs`
+        // while an update is staged; `content` for one that holds its content
+        // itself, a part it does not know listed bare.
+        let entry = |held, needs| {
+            let stub = Arc::new(BanksStub {
+                inner: VerdictStub::new("ext", false, None),
+                held,
+                needs,
+            });
+            let machine = MachineRegistry::builder(EntityInfo {
+                id: "vehicle".into(),
+                name: "vehicle".into(),
+                entity_type: "vehicle".into(),
+                description: None,
+                href: "/v1".into(),
+                status: None,
+            })
+            .with_arc(stub as Arc<dyn Component>)
+            .build()
+            .unwrap();
+            #[cfg(feature = "legacy-tree")]
+            {
+                let legacy = serde_json::to_value(component_banks(Tree::Legacy, &machine)).unwrap();
+                assert!(legacy[0].get("content").is_none() && legacy[0].get("needs").is_none());
+            }
+            serde_json::to_value(component_banks(Tree::V1, &machine)).unwrap()[0].clone()
+        };
+        let plain = serde_json::json!({
+            "id": "ext",
+            "active": { "bank": "A", "images": {}, "install_boot_id": null, "sealed": true },
+            "inactive": null,
+            "in_trial": false,
+            "pending_reset": false,
+        });
+        assert_eq!(entry(None, None), plain);
+        let mut staged = plain.clone();
+        staged["needs"] = serde_json::json!(["modem"]);
+        assert_eq!(entry(None, Some(vec!["modem".into()])), staged);
+        let report = machine_mgr::HeldReport {
+            active: BTreeMap::from([
+                (
+                    "modem".into(),
+                    Some(ImageEntry {
+                        size: 3,
+                        sha256: [0xab; 32],
+                    }),
+                ),
+                ("rootfs".into(), None),
+            ]),
+            inactive: None,
+        };
+        let mut held = plain.clone();
+        held["content"] = "component".into();
+        held["active"]["images"] = serde_json::json!({
+            "modem": { "size": 3, "sha256": "ab".repeat(32) },
+            "rootfs": {},
+        });
+        assert_eq!(entry(Some(Ok(report)), None), held);
+        let down = machine_mgr::HeldContentError::Unavailable("link down".into());
+        let mut unavailable = plain;
+        unavailable["content"] = "unavailable".into();
+        assert_eq!(entry(Some(Err(down)), None), unavailable);
+    }
+
+    /// A component reporting an empty sealed bank, with fixed answers for what
+    /// it holds itself and what its staged update still needs.
+    struct BanksStub {
+        inner: VerdictStub,
+        held: Option<Result<machine_mgr::HeldReport, machine_mgr::HeldContentError>>,
+        needs: Option<Vec<String>>,
+    }
+
+    impl Component for BanksStub {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn capabilities(&self) -> &Capabilities {
+            self.inner.capabilities()
+        }
+        fn banks(&self) -> Option<machine_mgr::ComponentBanks> {
+            Some(machine_mgr::ComponentBanks {
+                active: BankContents {
+                    bank: Bank::A,
+                    images: BTreeMap::new(),
+                    install_boot_id: None,
+                    update_id: None,
+                    sealed: true,
+                },
+                inactive: None,
+                in_trial: false,
+                pending_reset: false,
+            })
+        }
+        fn held_report(
+            &self,
+        ) -> Option<Result<machine_mgr::HeldReport, machine_mgr::HeldContentError>> {
+            self.held.clone()
+        }
+        fn staged_needs(&self) -> Option<Vec<String>> {
+            self.needs.clone()
+        }
     }
 
     /// A verdict rollback of a trial the node still runs: `/v1` says the

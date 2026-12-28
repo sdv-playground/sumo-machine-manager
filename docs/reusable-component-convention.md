@@ -50,12 +50,13 @@ document is a reaction to.
 
 ## What is in `machine-contract` — and what is not
 
-Three synchronous traits plus the value types they name:
+Four synchronous traits plus the value types they name:
 
 | Name | Also | What it is |
 |---|---|---|
 | `BankProvider` | `BankError`, `FirmwareIdentity`, `InstalledFile`, `InstalledFirmware` | Every bank touch: stage, seal, read-back, activate, commit, rollback |
 | `BankActivator` | `BankActivatorError` | The platform-specific "make this staged dir active" step |
+| `HeldContent` | `HeldContentError`, `HeldPart`, `HeldParts`, `HeldReport` | Optional, from `BankActivator::held_content`: a component that holds its content itself answers for it |
 | `Deactivator` | `DeactivateError`, `DeactivateOutcome` | Admin-state disable for components that support it |
 | `ResetKind` | — | What kind of reset makes the activated bank actually run |
 

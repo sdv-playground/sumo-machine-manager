@@ -77,7 +77,10 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
-pub use bank_activator::{BankActivator, BankActivatorError};
+pub use bank_activator::{
+    BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldPart, HeldParts,
+    HeldReport,
+};
 pub use bank_provider::{
     BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
     InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
