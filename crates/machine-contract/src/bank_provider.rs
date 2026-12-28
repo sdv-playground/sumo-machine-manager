@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use nv_store::selector::ImageEntry;
 use nv_store::types::Bank;
 
-use crate::{HeldContent, HeldContentError, HeldReport, ResetKind};
+use crate::{HeldBank, HeldBanks, HeldContent, HeldContentError, HeldReport, ResetKind};
 
 /// Firmware SW-identity, decoupled from any single on-disk encoding: the IVD
 /// CBOR carries all ten fields, a raw-partition kind may fill only a couple.
@@ -190,6 +190,16 @@ pub struct ComponentBanks {
     /// id (also `Some`). Anything else, including an unknown boot id on
     /// either side, is `false`.
     pub pending_reset: bool,
+}
+
+/// [`BankProvider::banks`] together with what the component reports it holds,
+/// both from one answer of the component. See [`BankProvider::banks_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BanksReport {
+    pub banks: ComponentBanks,
+    /// What the component holds by its own report; an error when it could not
+    /// be asked, `None` for one that does not hold its content itself.
+    pub held: Option<Result<HeldBanks, HeldContentError>>,
 }
 
 /// Errors from [`BankProvider`] operations.
@@ -485,7 +495,9 @@ pub trait BankProvider: Send + Sync {
     /// `Some` when the component holds its content outside the provider's
     /// bank dir and answers for it (its activator's
     /// [`held_content`](crate::BankActivator::held_content)). A provider that
-    /// wraps another forwards this and [`Self::held_report`]. Default `None`.
+    /// wraps another forwards this, [`Self::held_report`],
+    /// [`Self::banks_report`], [`Self::own_running_bank`] and
+    /// [`Self::keep_manifest`]. Default `None`.
     fn held_content(&self) -> Option<&dyn HeldContent> {
         None
     }
@@ -495,6 +507,35 @@ pub trait BankProvider: Send + Sync {
     /// without held content. Default `None`.
     fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
         None
+    }
+
+    /// [`Self::banks`] and [`Self::held_report`] of one answer of the
+    /// component, its stored manifests verified: what a status answer is
+    /// built from. `None` as for `banks`.
+    fn banks_report(&self) -> Option<BanksReport> {
+        Some(BanksReport {
+            banks: self.banks()?,
+            held: self
+                .held_report()
+                .map(|report| report.map(|r| r.map_banks(HeldBank::unverified))),
+        })
+    }
+
+    /// The bank a component that switches itself
+    /// ([`HeldContent::switch`]) runs, asked now; `None` for any other. A
+    /// provider may limit how long it waits for the answer.
+    fn own_running_bank(&self) -> Option<Result<Bank, HeldContentError>> {
+        self.held_content()?.switch().map(|s| s.running())
+    }
+
+    /// Keep the uploaded manifest of the update being staged for `bank`,
+    /// durably, for the component that stores it with its content
+    /// ([`HeldContent::store_manifest`]): beside the staging record and as
+    /// long as it, so an activation after a restart has it. Called once the
+    /// record names the update's parts. Default no-op (a provider without held
+    /// content).
+    fn keep_manifest(&self, _bank: Bank, _manifest: &[u8]) -> Result<(), BankError> {
+        Ok(())
     }
 
     /// The staging record kept beside `bank`, `None` when there is none (or

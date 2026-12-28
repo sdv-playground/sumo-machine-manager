@@ -200,30 +200,32 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         Ok(self.bank_provider.target_bank())
     }
 
-    /// The switch of a two-bank component that changes between its banks
-    /// itself ([`HeldContent::switch`](machine_mgr::HeldContent::switch)).
-    fn own_switch(&self) -> Option<&dyn machine_mgr::OwnSwitch> {
-        self.bank_provider
-            .held_content()
-            .filter(|_| !self.config.single_bank)?
-            .switch()
-    }
-
-    /// Whether this component switches between its banks itself: its trial,
+    /// Whether this two-bank component switches between its banks itself
+    /// ([`HeldContent::switch`](machine_mgr::HeldContent::switch)): its trial,
     /// commit and rollback are its own work and NV's, with nothing in the
     /// boot vector and no restart owed.
     pub(crate) fn owns_switch(&self) -> bool {
-        self.own_switch().is_some()
+        self.bank_provider
+            .held_content()
+            .filter(|_| !self.config.single_bank)
+            .is_some_and(|content| content.switch().is_some())
     }
 
-    /// The bank a component that switches itself runs, asked now.
-    fn own_running_bank(&self, switch: &dyn machine_mgr::OwnSwitch) -> BackendResult<Bank> {
-        switch.running().map_err(|e| {
-            BackendError::Transport(format!(
-                "update refused: '{}' does not say which bank it runs: {e}",
-                self.entity_info.id
-            ))
-        })
+    /// The bank a component that switches itself runs, asked now; `None` for
+    /// any other component.
+    fn own_running_bank(&self) -> BackendResult<Option<Bank>> {
+        if !self.owns_switch() {
+            return Ok(None);
+        }
+        self.bank_provider
+            .own_running_bank()
+            .transpose()
+            .map_err(|e| {
+                BackendError::Transport(format!(
+                    "update refused: '{}' does not say which bank it runs: {e}",
+                    self.entity_info.id
+                ))
+            })
     }
 
     /// Before an update of a component that switches itself is staged: its
@@ -233,10 +235,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// does not say refuses the update, nothing written. Any other component:
     /// nothing.
     pub(super) fn settle_running_bank(&self) -> BackendResult<()> {
-        let Some(switch) = self.own_switch() else {
+        let Some(running) = self.own_running_bank()? else {
             return Ok(());
         };
-        let running = self.own_running_bank(switch)?;
         let moved = {
             let mut nv = self
                 .nv
@@ -258,11 +259,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// Before the staged update of a component that switches itself is
     /// installed: the bank it was staged for must still be the idle one.
     pub(super) fn ensure_target_is_idle(&self) -> BackendResult<()> {
-        let Some(switch) = self.own_switch() else {
+        if !self.owns_switch() {
             return Ok(());
-        };
+        }
         let target = self.determine_target_bank()?;
-        if self.own_running_bank(switch)? == target {
+        if self.own_running_bank()? == Some(target) {
             return Err(BackendError::InvalidRequest(format!(
                 "the component runs bank {target:?}, which the update was staged for — send the update again"
             )));

@@ -1054,11 +1054,18 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             );
             (Vec::new(), Vec::new())
         } else {
-            self.reconcile_staging(
+            let settled = self.reconcile_staging(
                 target_bank,
                 &manifest,
                 if has_integrated { &[] } else { &parts },
-            )?
+            )?;
+            // A disable activates nothing its manifest would be stored with.
+            if validated.disable_target.is_none() {
+                self.bank_provider
+                    .keep_manifest(target_bank, &data)
+                    .map_err(|e| BackendError::Internal(format!("keep the manifest: {e}")))?;
+            }
+            settled
         };
 
         let id = self.next_id();

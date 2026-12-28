@@ -16,9 +16,9 @@ use nv_store::block::BlockDevice;
 
 use machine_mgr::component::DidEntry;
 use machine_mgr::{
-    ActivationState, Capabilities, ClearFaultsResult, Component, ComponentBanks, Csr, DidFilter,
-    DidKind, DtcFilter, EnvelopeStream, Fault, FlashCaps, FlashId, FlashSession, FlashStatus,
-    HeldContentError, HeldReport, HsmCaps, KeyDescriptor, KeyInventory, LifecycleCaps,
+    ActivationState, BanksReport, Capabilities, ClearFaultsResult, Component, ComponentBanks, Csr,
+    DidFilter, DidKind, DtcFilter, EnvelopeStream, Fault, FlashCaps, FlashId, FlashSession,
+    FlashStatus, HeldContentError, HeldReport, HsmCaps, KeyDescriptor, KeyInventory, LifecycleCaps,
     MachineError, MachineResult, RuntimeState, SlotKind,
 };
 
@@ -187,6 +187,10 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
 
     fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
         self.inner.bank_provider().held_report()
+    }
+
+    fn banks_report(&self) -> Option<BanksReport> {
+        self.inner.bank_provider().banks_report()
     }
 
     fn owns_switch(&self) -> bool {

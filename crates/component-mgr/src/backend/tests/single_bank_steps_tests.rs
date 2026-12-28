@@ -11,7 +11,8 @@ use crate::manifest_provider::{ManifestError, ManifestType};
 use crate::ota::ImageMeta;
 use machine_mgr::bank_provider::BankProvider;
 use machine_mgr::{
-    BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldReport, ImageEntry,
+    BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldManifest, HeldParts,
+    HeldReport, ImageEntry,
 };
 use nv_store::block::{BlockError, MemBlockDevice};
 use nv_store::slots;
@@ -59,6 +60,8 @@ pub(super) struct Rig {
     pub(super) nv: SharedNv,
     pub(super) nv_fails: Arc<AtomicBool>,
     activator: Arc<Activator>,
+    /// Verifies the manifests stored with the content.
+    anchors: OnceLock<Arc<dyn ManifestProvider>>,
 }
 
 /// Counts its runs; fails NV writes from inside its run when told to (so
@@ -95,6 +98,9 @@ struct FakeDevice {
     report: Mutex<HeldReport>,
     down: AtomicBool,
     asked: AtomicUsize,
+    /// The manifests it was given to store.
+    stored: Mutex<Vec<Vec<u8>>>,
+    store_fails: AtomicBool,
 }
 
 impl FakeDevice {
@@ -115,6 +121,13 @@ impl HeldContent for FakeDevice {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.answer()?;
         Ok(self.report.lock().unwrap().clone())
+    }
+    fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
+        if self.store_fails.load(Ordering::SeqCst) {
+            return Err(HeldContentError::Failed("store fails".into()));
+        }
+        self.stored.lock().unwrap().push(manifest.to_vec());
+        Ok(())
     }
 }
 
@@ -141,6 +154,7 @@ impl Rig {
             nv: Arc::new(Mutex::new(nv)),
             nv_fails,
             activator: Arc::default(),
+            anchors: OnceLock::new(),
         }
     }
 
@@ -191,6 +205,10 @@ impl Rig {
             None,
         )
         .with_hsm_crypto(Arc::new(hsm_sim_backend::SimHsm::new(ks)));
+        let p = match self.anchors.get() {
+            Some(anchors) => p.with_manifest_provider(anchors.clone()),
+            None => p,
+        };
         Arc::new(match hook {
             Some(hook) => p.with_step_hook(hook),
             None => p,
@@ -572,11 +590,11 @@ impl Rig {
     }
 }
 
-/// Open a session and send a manifest of `parts`.
-async fn send_manifest(b: &ComponentBackend<FlakyDev>, parts: &[(&str, &[u8])]) {
-    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+/// A manifest of `parts` signed by `key`, labelled `2.0`.
+fn signed_manifest(key: &sumo_offboard::CoseKey, parts: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = MultiComponentBuilder::new()
         .signing_time(1_700_000_000)
+        .text_version("2.0")
         .sequence_number(2);
     for (name, bytes) in parts {
         builder = builder.add_component(SuitComponentSpec {
@@ -587,10 +605,18 @@ async fn send_manifest(b: &ComponentBackend<FlakyDev>, parts: &[(&str, &[u8])]) 
             encryption_info: None,
         });
     }
+    builder.build(key).unwrap()
+}
+
+/// Open a session and send a manifest of `parts`; the envelope sent.
+async fn send_manifest(b: &ComponentBackend<FlakyDev>, parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let manifest = signed_manifest(&key, parts);
     b.start_flash().await.unwrap();
-    b.receive_package_stream(stream(builder.build(&key).unwrap()), None)
+    b.receive_package_stream(stream(manifest.clone()), None)
         .await
         .unwrap();
+    manifest
 }
 
 async fn send_part(b: &ComponentBackend<FlakyDev>, (name, bytes): (&str, &[u8])) {
@@ -786,6 +812,7 @@ async fn the_update_state_is_the_components_own_report() {
             ("kernel".into(), Some(image(b"idle"))),
             ("rootfs".into(), None),
         ])),
+        ..Default::default()
     };
     let entry = update_state_entry(rig.backend(2, rig.provider(None))).await;
     assert_eq!(
@@ -797,6 +824,7 @@ async fn the_update_state_is_the_components_own_report() {
                 "images": { "kernel": { "size": 7, "sha256": hex::encode(sha(b"running")) } },
                 "install_boot_id": null,
                 "sealed": true,
+                "manifest": "none",
             },
             "inactive": {
                 "bank": "B",
@@ -805,6 +833,7 @@ async fn the_update_state_is_the_components_own_report() {
                 },
                 "install_boot_id": null,
                 "sealed": false,
+                "manifest": "none",
             },
             "in_trial": false,
             "pending_reset": false,
@@ -1094,6 +1123,198 @@ async fn a_bank_without_payloads_can_be_disabled() {
         rig.provider(None).disabled_record(Bank::A).unwrap(),
         Some(2)
     );
+}
+
+/// The uploaded envelope is stored with the content once the activator has
+/// run and before the update is recorded or installed, also when the node
+/// restarted since the upload; a failure to store it fails the execute, which
+/// then runs again without an upload.
+#[tokio::test]
+async fn the_manifest_is_stored_before_the_promotion() {
+    let rig = Rig::holding(&[KERNEL]);
+    let manifest = send_manifest(&rig.backend(2, rig.provider(None)), &[KERNEL]).await;
+    let kept = rig.set().join("staging-bank_a.suit");
+    assert_eq!(std::fs::read(&kept).unwrap(), manifest);
+    assert_eq!(files_in(&rig.set().join("pending")), PAIR);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook: StepHook = Arc::new({
+        let (seen, activator) = (seen.clone(), rig.activator.clone());
+        move |step| {
+            let stored = activator.held.get().unwrap().stored.lock().unwrap().len();
+            let runs = activator.runs.load(Ordering::SeqCst);
+            seen.lock().unwrap().push((step, runs, stored));
+            Ok(())
+        }
+    });
+    let b = rig.backend(2, rig.provider(Some(hook)));
+    rig.device().store_fails.store(true, Ordering::SeqCst);
+    let e = b.finalize_flash().await.expect_err("not stored");
+    assert!(e.to_string().contains("store fails"), "{e}");
+    assert_eq!(rig.manifest_gen("bank_a"), None, "not installed");
+    assert_eq!(rig.nv_state(), None);
+
+    rig.device().store_fails.store(false, Ordering::SeqCst);
+    b.finalize_flash().await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap()[..4],
+        [
+            (Step::Marked, 0, 0),
+            (Step::Marked, 1, 0),
+            (Step::Activated, 2, 1),
+            (Step::Promoting, 2, 1),
+        ]
+    );
+    assert_eq!(*rig.device().stored.lock().unwrap(), [manifest]);
+    assert_eq!(rig.live_files(), PAIR);
+    assert!(!kept.exists(), "gone with the staging record");
+}
+
+/// The kept manifest is always the last one uploaded, and goes with the
+/// staging state of a factory reset.
+#[tokio::test]
+async fn a_new_manifest_replaces_the_kept_one() {
+    let rig = Rig::holding(&[KERNEL, ROOTFS]);
+    let b = rig.backend(2, rig.provider(None));
+    send_manifest(&b, &[KERNEL]).await;
+    let second = send_manifest(&b, &[ROOTFS]).await;
+    let kept = rig.set().join("staging-bank_a.suit");
+    assert_eq!(std::fs::read(&kept).unwrap(), second);
+    crate::bank_provider::wipe_staging(&rig.set()).unwrap();
+    assert!(!kept.exists());
+}
+
+/// A bank whose content is `parts`, with `manifest` stored, as
+/// `x-update-state` reports it.
+async fn reported(rig: &Rig, parts: &[(&str, &[u8])], manifest: HeldManifest) -> serde_json::Value {
+    *rig.device().report.lock().unwrap() = HeldReport {
+        active: held_parts(parts),
+        active_manifest: manifest,
+        ..Default::default()
+    };
+    let entry = update_state_entry(rig.backend(2, rig.provider(None))).await;
+    assert_eq!(entry["content"], "component");
+    entry["active"].clone()
+}
+
+fn held_parts(parts: &[(&str, &[u8])]) -> HeldParts {
+    parts
+        .iter()
+        .map(|(name, bytes)| {
+            let img = ImageEntry {
+                size: bytes.len() as u64,
+                sha256: sha(bytes),
+            };
+            (name.to_string(), Some(img))
+        })
+        .collect()
+}
+
+/// The manifest stored with a bank's content is served for what it is worth.
+#[tokio::test]
+async fn a_stored_manifest_is_verified_against_what_the_bank_holds() {
+    let rig = Rig::holding(&[]);
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let anchors = crate::suit_provider::SuitProvider::with_factory_authority();
+    anchors.update_keys(key.public_key_bytes(), None, None);
+    assert!(rig.anchors.set(Arc::new(anchors)).is_ok());
+    let both = [KERNEL, ROOTFS];
+    let images = serde_json::json!({
+        "kernel": { "size": KERNEL.1.len(), "sha256": hex::encode(sha(KERNEL.1)) },
+        "rootfs": { "size": ROOTFS.1.len(), "sha256": hex::encode(sha(ROOTFS.1)) },
+    });
+    let envelope = signed_manifest(&key, &both);
+
+    let bank = reported(&rig, &both, HeldManifest::Signed(envelope.clone())).await;
+    assert_eq!(bank["manifest"], "signed");
+    assert_eq!(bank["version"], "2.0");
+    assert_eq!(bank["images"], images);
+
+    // The envelope and the bank agree on another kernel: only the signature
+    // tells.
+    let other: (&str, &[u8]) = ("kernel", b"new kernel");
+    let at = envelope
+        .windows(32)
+        .position(|w| w == sha(KERNEL.1))
+        .unwrap();
+    let mut tampered = envelope.clone();
+    tampered[at..at + 32].copy_from_slice(&sha(other.1));
+    let stranger = keygen::generate_signing_key(keygen::ES256).unwrap();
+    for (what, parts, envelope) in [
+        ("tampered", vec![other, ROOTFS], tampered),
+        (
+            "another signer",
+            both.to_vec(),
+            signed_manifest(&stranger, &both),
+        ),
+        ("not an envelope", both.to_vec(), b"garbage".to_vec()),
+        ("another digest", vec![other, ROOTFS], envelope.clone()),
+        ("a part missing", vec![KERNEL], envelope.clone()),
+    ] {
+        let bank = reported(&rig, &parts, HeldManifest::Signed(envelope)).await;
+        assert_eq!(bank["manifest"], "invalid", "{what}");
+        assert_eq!(bank["images"], serde_json::json!({}), "{what}");
+        assert!(bank.get("version").is_none(), "{what}");
+    }
+
+    let unsigned = HeldManifest::Unsigned {
+        version: Some("factory 1".into()),
+    };
+    let bank = reported(&rig, &both, unsigned).await;
+    assert_eq!(bank["manifest"], "unsigned");
+    assert_eq!(bank["version"], "factory 1");
+    assert_eq!(bank["images"], images);
+    let bank = reported(&rig, &both, HeldManifest::None).await;
+    assert_eq!(bank["manifest"], "none");
+    assert_eq!(bank["images"], images);
+    assert!(bank.get("version").is_none());
+}
+
+/// What a stored manifest or the report says never spares a payload: only
+/// `holds` does.
+#[tokio::test]
+async fn a_reported_part_the_component_does_not_hold_is_needed() {
+    let rig = Rig::holding(&[]);
+    assert!(rig.anchors.set(Arc::new(Firmware { secver: 2 })).is_ok());
+    let key = keygen::generate_signing_key(keygen::ES256).unwrap();
+    let signed = HeldManifest::Signed(signed_manifest(&key, &[KERNEL]));
+    *rig.device().report.lock().unwrap() = HeldReport {
+        active: held_parts(&[KERNEL]),
+        active_manifest: signed.clone(),
+        inactive: Some(held_parts(&[KERNEL])),
+        inactive_manifest: signed,
+    };
+    let b = rig.backend(2, rig.provider(None));
+    send_manifest(&b, &[KERNEL]).await;
+    assert_eq!(b.staged_needs(), Some(vec!["kernel".into()]));
+    let entry = update_state_entry(b).await;
+    assert_eq!(entry["inactive"]["manifest"], "signed");
+    assert_eq!(entry["needs"], serde_json::json!(["kernel"]));
+}
+
+/// One read of `x-update-state` asks the component for one report.
+#[tokio::test]
+async fn an_update_state_read_asks_for_one_report() {
+    let rig = Rig::holding(&[]);
+    let b = rig.backend(2, rig.provider(None));
+    update_state_entry(b).await;
+    assert_eq!(rig.device().asked.load(Ordering::SeqCst), 1);
+}
+
+/// Nothing new is written for a component without held content.
+#[tokio::test]
+async fn a_component_without_held_content_keeps_no_manifest() {
+    let rig = Rig::new();
+    upload(&rig.backend(1, rig.provider(None)), b"firmware").await;
+    assert_eq!(
+        files_in(&rig.set()),
+        ["pending", "staging", "staging-bank_a.cbor"]
+    );
+    rig.backend(1, rig.provider(None))
+        .finalize_flash()
+        .await
+        .unwrap();
+    assert_eq!(files_in(&rig.set()), ["bank_a", "staging"]);
 }
 
 /// The default activator: the payload stays, no `content`; `needs` says what

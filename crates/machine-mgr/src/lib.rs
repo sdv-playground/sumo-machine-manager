@@ -78,12 +78,12 @@ pub mod types;
 mod tests;
 
 pub use bank_activator::{
-    BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldPart, HeldParts,
-    HeldReport, OwnSwitch,
+    BankActivator, BankActivatorError, HeldBank, HeldBanks, HeldContent, HeldContentError,
+    HeldManifest, HeldManifestState, HeldPart, HeldParts, HeldReport, OwnSwitch,
 };
 pub use bank_provider::{
-    BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
-    InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
+    BankContents, BankError, BankProvider, BanksReport, ComponentBanks, FirmwareIdentity,
+    InstalledFile, InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
     DISABLED_RECORD_PATH,
 };
 pub use component::Component;

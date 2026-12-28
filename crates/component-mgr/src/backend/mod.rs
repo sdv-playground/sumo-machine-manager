@@ -648,7 +648,8 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             self.bank_spec.dir_name.clone(),
             self.hsm_provider.clone(),
             self.bank_activator.clone(),
-        );
+        )
+        .with_manifest_provider(self.manifest_provider.clone());
         // Thread the crypto handle so the default provider's IVD `seal` can sign.
         if let Some(crypto) = self.hsm_crypto.clone() {
             provider = provider.with_hsm_crypto(crypto);

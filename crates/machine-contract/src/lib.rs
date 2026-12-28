@@ -66,12 +66,12 @@ pub mod reset_kind;
 pub mod wall_clock_floor;
 
 pub use bank_activator::{
-    BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldPart, HeldParts,
-    HeldReport, OwnSwitch,
+    BankActivator, BankActivatorError, HeldBank, HeldBanks, HeldContent, HeldContentError,
+    HeldManifest, HeldManifestState, HeldPart, HeldParts, HeldReport, OwnSwitch,
 };
 pub use bank_provider::{
-    BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
-    InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
+    BankContents, BankError, BankProvider, BanksReport, ComponentBanks, FirmwareIdentity,
+    InstalledFile, InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
 };
 pub use deactivator::{DeactivateError, DeactivateOutcome, Deactivator};
 pub use floor_sink::{FloorSink, NoopFloorSink};

@@ -684,6 +684,7 @@ fn selector_aware_provider<D: BlockDevice + Send + Sync + 'static>(
         Some(selector),
     )
     .with_component_id(component_id)
+    .with_manifest_provider(deps.manifest_provider.clone())
     .with_node_boot_id(deps.node_boot_id.clone());
     // When a crypto-only HSM handle is configured (the host's link-B client),
     // the IVD `seal` runs its lone `sign` over `HsmCryptoProvider` instead of the

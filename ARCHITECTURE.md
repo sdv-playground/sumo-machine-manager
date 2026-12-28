@@ -762,6 +762,19 @@ staging record with `held` parts is not sealed for a component without `held_con
 The component is asked for its report by one caller at a time, with no lock held. Others are
 meanwhile given its last answer when it is under 30 s old, else `unavailable`; an activation, commit
 or rollback drops the last answer without waiting, and an answer under way across it is discarded.
+`report` and `running` are asked on a helper thread, one at a time, and waited for at most 10 s
+(`with_held_query_limit`): an overrun is `Unavailable`, to every caller at once until the component
+has answered, and the late answer is dropped. `holds`, `store_manifest`, `switch`, `commit` and
+`rollback` are not limited. `banks_report` gives `banks` and the report from one answer.
+
+The signed manifest lives with the content. The uploaded envelope is kept, byte for byte, in
+`<set>/staging-<bank>.suit` (written after the staging record, removed before it or its parts) and
+handed to `store_manifest` once the activator has run, before the switch or the promotion; an error
+fails the activation. A staging record without it is not activated. `report` returns what each bank
+has stored. A signed manifest is verified as at an upload, without the security floor, and each part
+it names is compared with the digest reported: only then are its parts the bank's images, else the
+bank reads `invalid` without images. A factory image may carry an unsigned one, reported as
+such. None of this decides which payloads an update needs: `holds` does.
 
 **A component that switches itself.** When that `HeldContent` also has a `switch()`
 (`OwnSwitch`), the component is configured with two banks and rollback, and is an A/B component
@@ -771,7 +784,7 @@ any A/B component; the boot vector has no row for it, and its provider is given 
 | Step | What happens |
 |---|---|
 | Manifest upload | `running()` is asked; an error refuses the update. The target is the other bank: NV's committed bank is set to the running one first if they differ (`ota::follow_running_bank`) |
-| Execute | NV install (in trial), activator on the bank dir, `switch(target)`; not part of the node arming. An error rolls NV's row back as for a failed activator; when NV cannot be written, the execute's error says both. Then the payload files go; the transfer is `Activated` |
+| Execute | NV install (in trial), activator on the bank dir, `store_manifest`, `switch(target)`; not part of the node arming. An error rolls NV's row back as for a failed activator; when NV cannot be written, the execute's error says both. Then the payload files go; the transfer is `Activated` |
 | Commit | `commit()`, then NV. Refused when the component runs another bank than the trial's |
 | Rollback | `rollback(previous)`, then NV, then the trial bank's dir is wiped |
 | Start | In trial and `running()` is the trial bank: still in trial. The other bank: NV rolled back, logged. Error: nothing changes. Committed and the other bank: logged only |

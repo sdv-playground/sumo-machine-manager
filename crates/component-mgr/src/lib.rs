@@ -57,6 +57,7 @@ pub mod boot_selector_signer;
 pub mod component_adapter;
 pub mod did;
 pub mod dispatcher;
+mod held_query;
 pub mod install_router_diag;
 pub mod lifecycle;
 pub mod manifest;

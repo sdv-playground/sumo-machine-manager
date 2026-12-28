@@ -856,6 +856,13 @@
             ],
             "description": "The node boot id the bank was sealed in; `null` when unknown."
           },
+          "manifest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Present for a component that holds its content itself and could be\nasked: what the manifest stored with this bank's content is worth.\n`signed` = its signature verifies and the bank holds every part it\nnames, which are the `images`; `unsigned` = a factory one; `none` = none\nis stored; `invalid` = it does not verify, or the bank does not hold\nwhat it names: no images are listed. Only `/v1` carries it."
+          },
           "sealed": {
             "type": "boolean",
             "description": "Whether `images` is a sealed (signed) manifest's inventory; `false`\nfor the parts of an update still being staged."
@@ -866,6 +873,13 @@
               "null"
             ],
             "description": "The client's update the bank holds, when the executor was told it;\nabsent otherwise."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The version label of that manifest (`signed` or `unsigned`), when it\nnames one. Only `/v1` carries it."
           }
         }
       },

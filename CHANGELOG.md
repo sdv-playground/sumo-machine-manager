@@ -47,6 +47,23 @@ what a consumer has to touch when it moves its pin.
 
   Held content without a switch stays honoured on a single bank only. `component-factory` refuses
   a component with a switch that is configured with one bank or without rollback.
+- machine-contract / machine-mgr / component-mgr / component-factory: the signed manifest of an
+  update of such a component is stored with its content, and is what the bank is reported by:
+  - the uploaded envelope is kept beside the staging record (`<set>/staging-<bank>.suit`) and
+    handed to the component, byte for byte, by `HeldContent::store_manifest` (default: not
+    stored) after the activator and before the switch or the promotion. An error fails the
+    execute. An update staged before this version has no kept envelope: its execute fails and
+    says to send the manifest again;
+  - `HeldReport` returns each bank's stored manifest (`HeldManifest`: `None`, `Signed`,
+    `Unsigned` for a factory one). On `/v1`, each bank of the component's `x-update-state` entry
+    carries `manifest`: `signed` (the signature verifies and the bank holds every part it names;
+    `images` are those parts), `unsigned`, `none`, or `invalid` (no images), and `version`, the
+    manifest's version label, when it has one. Which payloads an update needs is decided by
+    `holds` alone, never by this;
+  - `report` and `running` are waited for at most 10 s
+    (`IvdBankProvider::with_held_query_limit`), then the component is `unavailable`, to everyone
+    at once until it has answered. The late answer is dropped;
+  - one read of `x-update-state` is built from one answer of the component.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
   carries `needs`: the names of the parts still to be sent (empty when everything is there).
 - component-mgr: when an activation fails and NV cannot be put back on the previous bank, the
@@ -54,8 +71,12 @@ what a consumer has to touch when it moves its pin.
 
   Host-facing: `StagingRecord` has a new field `held` (`Vec::new()` in a literal; not written
   while empty, and a record without it reads as empty). A type wrapping a `BankActivator`, `BankProvider` or `Component`
-  must forward the new defaulted methods (`held_content`; `held_content` and `held_report`;
-  `held_report`, `staged_needs` and `owns_switch`), or the opt-in is lost. The live bank of such
+  must forward the new defaulted methods (`held_content`; `held_content`, `held_report`,
+  `banks_report`, `own_running_bank` and `keep_manifest`; `held_report`, `banks_report`,
+  `staged_needs` and `owns_switch`), or the opt-in is lost. A `HeldReport` literal has two new
+  fields, `active_manifest` and `inactive_manifest` (`..Default::default()`). A host that builds
+  an `IvdBankProvider` for such a component itself gives it the trust anchors
+  (`with_manifest_provider`), or its signed manifests read `invalid`. The live bank of such
   a component has no files to verify: do not run a launch verify on it. A boot stage that counts
   trial boots in NV (no boot vector) must leave the row of a component that switches itself alone.
 

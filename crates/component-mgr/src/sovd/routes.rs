@@ -20,7 +20,8 @@ use machine_mgr::system_bank_state::{
     Outcome, Reason, Resolution, SelectorError, SharedSystemBankState,
 };
 use machine_mgr::{
-    BankContents, Component, FlashId, FlashState, HeldParts, ImageEntry, Machine, MachineError,
+    BankContents, Component, FlashId, FlashState, HeldBank, HeldManifestState, ImageEntry, Machine,
+    MachineError,
 };
 use nv_store::types::Bank;
 use sovd_api::state::WaitingVerdict;
@@ -317,6 +318,36 @@ pub(crate) struct BankContentsResponse {
     /// Whether `images` is a sealed (signed) manifest's inventory; `false`
     /// for the parts of an update still being staged.
     pub sealed: bool,
+    /// Present for a component that holds its content itself and could be
+    /// asked: what the manifest stored with this bank's content is worth.
+    /// `signed` = its signature verifies and the bank holds every part it
+    /// names, which are the `images`; `unsigned` = a factory one; `none` = none
+    /// is stored; `invalid` = it does not verify, or the bank does not hold
+    /// what it names: no images are listed. Only `/v1` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub manifest: Option<HeldManifestState>,
+    /// The version label of that manifest (`signed` or `unsigned`), when it
+    /// names one. Only `/v1` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl BankContentsResponse {
+    /// What the component reports of this bank, in place of what the node
+    /// recorded.
+    fn take_held(&mut self, held: HeldBank) {
+        self.images = image_responses(held.images);
+        self.manifest = Some(held.manifest);
+        self.version = held.version;
+    }
+}
+
+fn image_responses(images: BTreeMap<String, ImageEntry>) -> BTreeMap<String, BankImageResponse> {
+    images
+        .into_iter()
+        .map(|(name, img)| (name, img.into()))
+        .collect()
 }
 
 /// One installed image: its size in bytes and SHA-256 (lowercase hex).
@@ -339,14 +370,12 @@ impl From<BankContents> for BankContentsResponse {
     fn from(c: BankContents) -> Self {
         Self {
             bank: c.bank,
-            images: c
-                .images
-                .into_iter()
-                .map(|(name, img)| (name, img.into()))
-                .collect(),
+            images: image_responses(c.images),
             install_boot_id: c.install_boot_id,
             update_id: c.update_id,
             sealed: c.sealed,
+            manifest: None,
+            version: None,
         }
     }
 }
@@ -423,7 +452,9 @@ fn component_banks(tree: Tree, machine: &dyn Machine) -> Vec<ComponentBanksRespo
         .components()
         .iter()
         .filter_map(|c| {
-            let b = c.banks()?;
+            // One answer of the component for all of its entry.
+            let report = c.banks_report()?;
+            let b = report.banks;
             let mut entry = ComponentBanksResponse {
                 id: c.id().to_string(),
                 active: b.active.into(),
@@ -435,33 +466,19 @@ fn component_banks(tree: Tree, machine: &dyn Machine) -> Vec<ComponentBanksRespo
             };
             if tree == Tree::V1 {
                 entry.needs = c.staged_needs();
-                entry.content = c.held_report().map(|report| match report {
-                    Ok(report) => {
-                        entry.active.images = held_images(report.active);
-                        if let (Some(bank), Some(parts)) = (&mut entry.inactive, report.inactive) {
-                            bank.images = held_images(parts);
+                entry.content = report.held.map(|held| match held {
+                    Ok(held) => {
+                        entry.active.take_held(held.active);
+                        if let (Some(bank), Some(held)) = (&mut entry.inactive, held.inactive) {
+                            bank.take_held(held);
                         }
                         "component"
                     }
-                    // `banks()` may have had the answer before this one.
-                    Err(_) => {
-                        entry.active.images.clear();
-                        entry.inactive = None;
-                        "unavailable"
-                    }
+                    Err(_) => "unavailable",
                 });
             }
             Some(entry)
         })
-        .collect()
-}
-
-/// The parts of a component's report whose content it knows: every image
-/// listed has its size and SHA-256.
-fn held_images(parts: HeldParts) -> BTreeMap<String, BankImageResponse> {
-    parts
-        .into_iter()
-        .filter_map(|(name, img)| Some((name, img?.into())))
         .collect()
 }
 
@@ -3621,13 +3638,35 @@ mod tests {
                 ("rootfs".into(), None),
             ]),
             inactive: None,
+            ..Default::default()
         };
         let mut held = plain.clone();
         held["content"] = "component".into();
         held["active"]["images"] = serde_json::json!({
             "modem": { "size": 3, "sha256": "ab".repeat(32) },
         });
-        assert_eq!(entry(Some(Ok(report)), None), held);
+        held["active"]["manifest"] = "none".into();
+        assert_eq!(entry(Some(Ok(report.clone())), None), held);
+        // A factory manifest: unsigned, with its version label.
+        let factory = machine_mgr::HeldReport {
+            active_manifest: machine_mgr::HeldManifest::Unsigned {
+                version: Some("1.0".into()),
+            },
+            ..report.clone()
+        };
+        let mut unsigned = held.clone();
+        unsigned["active"]["manifest"] = "unsigned".into();
+        unsigned["active"]["version"] = "1.0".into();
+        assert_eq!(entry(Some(Ok(factory)), None), unsigned);
+        // A signed one nobody verified is no statement.
+        let signed = machine_mgr::HeldReport {
+            active_manifest: machine_mgr::HeldManifest::Signed(vec![1]),
+            ..report
+        };
+        let mut invalid = held.clone();
+        invalid["active"]["manifest"] = "invalid".into();
+        invalid["active"]["images"] = serde_json::json!({});
+        assert_eq!(entry(Some(Ok(signed)), None), invalid);
         let down = machine_mgr::HeldContentError::Unavailable("link down".into());
         let mut unavailable = plain;
         unavailable["content"] = "unavailable".into();

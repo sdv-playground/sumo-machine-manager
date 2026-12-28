@@ -112,7 +112,11 @@ the names of its parts still to be sent, empty when everything is there. It is a
 restart in the middle of an upload; the client sends the manifest again. `content` is present
 for a component that holds its content itself: `component` means `active` and `inactive` are
 the component's own report of its two banks, where a part whose content it does not know is not
-listed; `unavailable` means it could not be asked, and no images are listed. A component that
+listed; `unavailable` means it could not be asked, and no images are listed. With `component`,
+each bank carries `manifest`, what the manifest stored with its content is worth: `signed` (it
+verifies and the bank holds every part it names; `images` are those parts), `unsigned` (a factory
+one), `none`, or `invalid` (it does not verify or does not match the bank; no images are listed),
+and with the first two `version`, its version label, when it has one. A component that
 also switches between its banks itself is in trial as soon as its update is executed: it owes no
 restart, and the node verdict settles it.
 

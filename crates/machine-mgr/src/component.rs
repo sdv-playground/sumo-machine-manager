@@ -7,8 +7,8 @@ use crate::types::{
     InstallSource, KeyInventory, RuntimeState,
 };
 use crate::{
-    ActivationState, ClearFaultsResult, ComponentBanks, Fault, FlashStatus, HeldContentError,
-    HeldReport,
+    ActivationState, BanksReport, ClearFaultsResult, ComponentBanks, Fault, FlashStatus, HeldBank,
+    HeldContentError, HeldReport,
 };
 use nv_store::types::BankSet;
 
@@ -48,6 +48,18 @@ pub trait Component: Send + Sync {
     /// Default `None`: [`Self::banks`] is the installed manifests' account.
     fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
         None
+    }
+
+    /// [`Self::banks`] and what the component reports it holds, for a status
+    /// answer (see [`BankProvider::banks_report`](crate::BankProvider::banks_report)).
+    /// One that holds its content itself must give both from one answer.
+    fn banks_report(&self) -> Option<BanksReport> {
+        Some(BanksReport {
+            banks: self.banks()?,
+            held: self
+                .held_report()
+                .map(|report| report.map(|r| r.map_banks(HeldBank::unverified))),
+        })
     }
 
     /// Whether the component switches between its banks itself

@@ -30,14 +30,16 @@ use nv_store::store::NvStore;
 use nv_store::types::{Bank, BankSet};
 
 use machine_mgr::bank_provider::{
-    BankContents, BankError, BankProvider, ComponentBanks, FirmwareIdentity, InstalledFile,
-    InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
+    BankContents, BankError, BankProvider, BanksReport, ComponentBanks, FirmwareIdentity,
+    InstalledFile, InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
 };
 use machine_mgr::{
-    HeldContent, HeldContentError, HeldParts, HeldReport, ImageEntry, OwnSwitch, ResetKind,
-    SealOutcome,
+    HeldBank, HeldBanks, HeldContent, HeldContentError, HeldManifest, HeldManifestState, HeldParts,
+    HeldReport, ImageEntry, OwnSwitch, ResetKind, SealOutcome,
 };
 
+use crate::held_query::HeldQuery;
+use crate::manifest_provider::ManifestProvider;
 use crate::ota;
 
 /// How long a component's own report of what it holds is served again before
@@ -48,11 +50,13 @@ const HELD_REPORT_TTL: Duration = Duration::from_secs(5);
 /// asked anew.
 const HELD_REPORT_STALE: Duration = Duration::from_secs(30);
 
-/// A component's last answer: what it reports it holds and, of one that
-/// switches itself, the bank it runs (`None`: any other, or it could not say).
+/// A component's last answer: what it reports it holds, what that amounts to
+/// with its stored manifests verified and, of one that switches itself, the
+/// bank it runs (`None`: any other, or it could not say).
 #[derive(Clone)]
 struct HeldAnswer {
     report: Result<HeldReport, HeldContentError>,
+    held: Result<HeldBanks, HeldContentError>,
     running: Option<Bank>,
 }
 
@@ -137,6 +141,11 @@ pub struct IvdBankProvider<D: BlockDevice + Send + 'static> {
     /// error too, so a component that is down is not asked on every poll.
     /// Never locked while the component is asked.
     held_report: Mutex<HeldReportCache>,
+    /// Asks that component, for a limited time.
+    held_query: HeldQuery,
+    /// Verifies the manifests that component stores with its content. Set via
+    /// [`with_manifest_provider`](Self::with_manifest_provider).
+    manifest_provider: Option<Arc<dyn ManifestProvider>>,
     /// Test seam: fails a single-bank activation at a step boundary.
     #[cfg(test)]
     step_hook: Option<StepHook>,
@@ -298,6 +307,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             manifest_row: false,
             read_only: false,
             held_report: Mutex::default(),
+            held_query: HeldQuery::default(),
+            manifest_provider: None,
             #[cfg(test)]
             step_hook: None,
         }
@@ -326,6 +337,22 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// `FactoryDeps::hsm_crypto` by the component factory.
     pub fn with_hsm_crypto(mut self, crypto: Arc<dyn hsm::HsmCryptoProvider>) -> Self {
         self.hsm_crypto = Some(crypto);
+        self
+    }
+
+    /// The trust anchors the manifests are verified with that a component
+    /// holding its content itself stores with it. Without one, every signed
+    /// manifest it reports reads as invalid.
+    pub fn with_manifest_provider(mut self, provider: Arc<dyn ManifestProvider>) -> Self {
+        self.manifest_provider = Some(provider);
+        self
+    }
+
+    /// How long a component that holds its content itself is waited for when
+    /// it is asked what it holds or which bank it runs. Default 10 s, which is
+    /// also what the start-up question of [`new`](Self::new) waits.
+    pub fn with_held_query_limit(mut self, limit: Duration) -> Self {
+        self.held_query.limit = limit;
         self
     }
 
@@ -362,23 +389,34 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// [`reset_kind`](BankProvider::reset_kind) reports through this so
     /// `pending_reset` follows its kind, not this provider's activator.
     pub(crate) fn banks_for(&self, reset_kind: ResetKind) -> Option<ComponentBanks> {
+        self.banks_with(reset_kind, self.held_answer())
+    }
+
+    /// [`banks_for`](Self::banks_for), of `held`, the component's answer.
+    fn banks_with(
+        &self,
+        reset_kind: ResetKind,
+        held: Option<HeldAnswer>,
+    ) -> Option<ComponentBanks> {
         // Unverified manifest reads only (`read_bank`): this backs a status
         // poll, so it reports what each bank records, never re-hashes payloads.
         // One answer of the component for both, the bank it runs and what it
         // holds: a second could be another.
-        let held = self.held_answer();
         let mut active = self.read_bank(match &held {
             Some(answer) if self.own_switch().is_some() => answer
                 .running
                 .unwrap_or_else(|| self.fallback_target_active()),
             _ => self.active_bank(),
         });
-        let inactive = if let Some(report) = held.map(|answer| answer.report) {
+        let inactive = if let Some(held) = held.map(|answer| answer.held) {
             // The component answers for its content, both of its banks; the
             // manifest here only for what the engine knows. No answer: no
             // images, never the manifest's.
-            let report = report.unwrap_or_default();
-            active.images = known_images(report.active);
+            let (running, idle) = match held {
+                Ok(held) => (held.active.images, held.inactive),
+                Err(_) => (BTreeMap::new(), None),
+            };
+            active.images = running;
             let other = active.bank.other();
             // The other bank's manifest says which update it holds, unless
             // one is staged there now, which the component does not hold yet.
@@ -394,8 +432,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                         sealed: false,
                     }
                 };
-            report.inactive.map(|parts| BankContents {
-                images: known_images(parts),
+            idle.map(|bank| BankContents {
+                images: bank.images,
                 ..recorded
             })
         } else if self.single_bank {
@@ -832,9 +870,65 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         }
     }
 
+    /// Remove the uploaded manifest kept for `bank`
+    /// ([`keep_manifest`](BankProvider::keep_manifest)), if any. Gone before
+    /// the staging record or the parts it belongs to are, so it is never found
+    /// beside another update's.
+    fn drop_kept_manifest(&self, bank: Bank) -> Result<(), BankError> {
+        let Some(set) = self.set_dir() else {
+            return Ok(());
+        };
+        match std::fs::remove_file(kept_manifest_path(&set, bank)) {
+            Ok(()) => Ok(sync_dir(&set)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The uploaded manifest a component that holds its content itself is
+    /// given with the update staged for `bank`; `None` for any other
+    /// component, and when no manifest upload staged the update. An error for
+    /// a staged update whose manifest is not there: it was staged by a version
+    /// that did not keep it.
+    fn manifest_to_store(&self, bank: Bank) -> Result<Option<Vec<u8>>, BankError> {
+        let Some(set) = self.set_dir().filter(|_| self.held_content().is_some()) else {
+            return Ok(None);
+        };
+        match std::fs::read(kept_manifest_path(&set, bank)) {
+            Ok(manifest) => Ok(Some(manifest)),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && self.read_staging_record(bank).is_none() =>
+            {
+                tracing::warn!(component = %self.component_id, bank = ?bank, "activated without an uploaded manifest — none is stored with the content");
+                Ok(None)
+            }
+            Err(e) => Err(BankError::Failed(format!(
+                "the manifest of the staged update cannot be read ({e}) — nothing activated; send \
+                 the manifest again"
+            ))),
+        }
+    }
+
+    /// Run the activator on `dir`, then have a component that holds its
+    /// content itself store `manifest` with it.
+    fn write_content(&self, dir: &Path, manifest: Option<&[u8]>) -> Result<(), String> {
+        let Some(activator) = &self.bank_activator else {
+            return Ok(());
+        };
+        activator.activate(dir).map_err(|e| e.to_string())?;
+        match (manifest, self.held_content()) {
+            (Some(manifest), Some(content)) => content
+                .store_manifest(manifest)
+                .map_err(|e| format!("manifest not stored: {e}")),
+            _ => Ok(()),
+        }
+    }
+
     /// Replace (`Some`) or remove (`None`) the staging record for `bank`:
     /// written to a temp file, renamed over the record, then the set dir
-    /// fsync'd, so a power cut leaves the old record or the new one.
+    /// fsync'd, so a power cut leaves the old record or the new one. The
+    /// uploaded manifest kept with the record goes with it.
     fn store_staging_record(
         &self,
         bank: Bank,
@@ -866,11 +960,14 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                     return Err(e.into());
                 }
             }
-            None => match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e.into()),
-            },
+            None => {
+                self.drop_kept_manifest(bank)?;
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         if let Err(e) = std::fs::File::open(&dir).and_then(|d| d.sync_all()) {
             tracing::debug!(dir = %dir.display(), error = %e, "staging record dir fsync skipped");
@@ -978,7 +1075,6 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// in [`held_marker_path`]. The installed update of `bank` keeps its own
     /// entry, so both stand until the promotion.
     pub(crate) fn mark_held_install(&self, bank: Bank, dir: &Path) -> Result<(), BankError> {
-        use std::io::Write;
         let Some(set) = self.set_dir() else {
             return Ok(());
         };
@@ -993,13 +1089,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         {
             marker.push_str(&format!("{live}\n"));
         }
-        let path = held_marker_path(&set, bank);
-        let tmp = path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(marker.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(sync_dir(&set)?)
+        Ok(replace_file(
+            &held_marker_path(&set, bank),
+            marker.as_bytes(),
+        )?)
     }
 
     /// Whether the update installed in `bank` was sealed under held content
@@ -1133,6 +1226,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 self.drop_held_payloads(target);
             }
         }
+        self.drop_kept_manifest(target)?;
         std::fs::create_dir_all(&bank_dir).map_err(|e| {
             BankError::Failed(format!("create bank dir {}: {e}", bank_dir.display()))
         })?;
@@ -1374,6 +1468,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 )));
             }
         }
+        let manifest = self.manifest_to_store(bank)?;
         sync_dir_files(pending)?;
         let mut record = self.read_staging_record(bank).unwrap_or_else(|| {
             // Staged without a record (the legacy envelope path): what the
@@ -1407,20 +1502,18 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             sync_dir(set)?;
         }
         self.at(Step::Marked)?;
-        if let Some(activator) = &self.bank_activator {
-            let activated = activator.activate(pending);
-            // Whatever it did, what the component holds may have changed.
-            self.forget_held_answer();
-            activated.map_err(|e| {
-                tracing::error!(
-                    component = %self.component_id,
-                    pending = %pending.display(),
-                    error = %e,
-                    "activator failed — the staged update stays staged, the installed one stays"
-                );
-                BankError::Failed(format!("bank activation failed: {e}"))
-            })?;
-        }
+        let activated = self.write_content(pending, manifest.as_deref());
+        // Whatever it did, what the component holds may have changed.
+        self.forget_held_answer();
+        activated.map_err(|e| {
+            tracing::error!(
+                component = %self.component_id,
+                pending = %pending.display(),
+                error = %e,
+                "activator failed — the staged update stays staged, the installed one stays"
+            );
+            BankError::Failed(format!("bank activation failed: {e}"))
+        })?;
         self.at(Step::Activated)?;
         tracing::info!(
             component = %self.component_id,
@@ -1526,10 +1619,13 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     ///   the bank it does not run.
     /// - It cannot be asked: NV stays as it is.
     fn settle_own_trial(&self) {
-        let (Some(switch), Some((active, committed))) = (self.own_switch(), self.nv_row()) else {
+        let Some((active, committed)) = self.nv_row() else {
             return;
         };
-        let running = match switch.running() {
+        let Some(running) = self.own_running_bank() else {
+            return;
+        };
+        let running = match running {
             Ok(running) => running,
             Err(e) => {
                 tracing::warn!(component = %self.component_id, error = %e, "the component does not say which bank it runs — NV left as it is");
@@ -1562,13 +1658,15 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// Activate `bank` of a component that switches itself: the activator
-    /// writes the delivered parts, then the component switches. No boot-vector
-    /// row; the engine wrote NV before (in trial) and undoes that on an error.
-    /// The payload files are not needed once it runs the bank.
+    /// writes the delivered parts, the component stores the manifest with
+    /// them, then it switches. No boot-vector row; the engine wrote NV before
+    /// (in trial) and undoes that on an error. The payload files are not
+    /// needed once it runs the bank.
     fn activate_own(&self, bank: Bank, switch: &dyn OwnSwitch) -> Result<ResetKind, BankError> {
-        let written = match (self.bank_activator.as_ref(), self.target_bank_dir(bank)) {
-            (Some(activator), Some(dir)) => activator.activate(&dir).map_err(|e| e.to_string()),
-            _ => Ok(()),
+        let manifest = self.manifest_to_store(bank)?;
+        let written = match self.target_bank_dir(bank) {
+            Some(dir) => self.write_content(&dir, manifest.as_deref()),
+            None => Ok(()),
         };
         let switched = written.and_then(|()| switch.switch(bank).map_err(|e| e.to_string()));
         // Whatever it did, what the component holds and runs may have changed.
@@ -1593,7 +1691,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         }
         let failed =
             |e: HeldContentError| BankError::Failed(format!("commit failed, still in trial: {e}"));
-        let running = switch.running().map_err(failed)?;
+        let running = self.ask_running().map_err(failed)?;
         if running != active {
             return Err(BankError::Failed(format!(
                 "commit refused: the component runs bank {running:?}, the trial is bank {active:?}"
@@ -1625,6 +1723,85 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .map_err(|e| BankError::Failed(e.to_string()))
     }
 
+    /// Ask the component a question, for a limited time ([`HeldQuery`]).
+    fn ask<T: Send + 'static>(
+        &self,
+        question: impl FnOnce(&dyn HeldContent) -> Result<T, HeldContentError> + Send + 'static,
+    ) -> Result<T, HeldContentError> {
+        let activator = self
+            .bank_activator
+            .clone()
+            .ok_or_else(|| HeldContentError::Unavailable("no activator".into()))?;
+        self.held_query.ask(activator, question)
+    }
+
+    /// The bank a component that switches itself runs, asked now.
+    fn ask_running(&self) -> Result<Bank, HeldContentError> {
+        self.ask(|content| match content.switch() {
+            Some(switch) => switch.running(),
+            None => Err(HeldContentError::Unavailable("no switch".into())),
+        })
+    }
+
+    /// One bank of the component's report, as it is served. A signed manifest
+    /// stored with the content counts only when its signature verifies (the
+    /// verification of an upload, without the security floor: this decides
+    /// nothing) and the bank holds every part it names; the images are then
+    /// the parts it names.
+    fn judge_bank(&self, parts: HeldParts, manifest: HeldManifest) -> HeldBank {
+        let HeldManifest::Signed(envelope) = &manifest else {
+            return HeldBank::unverified(parts, manifest);
+        };
+        match self.signed_images(envelope, &parts) {
+            Ok((images, version)) => HeldBank {
+                images,
+                manifest: HeldManifestState::Signed,
+                version,
+            },
+            Err(why) => {
+                tracing::warn!(component = %self.component_id, error = %why, "the manifest stored with the content does not hold — the bank reports no images");
+                HeldBank::unverified(parts, manifest)
+            }
+        }
+    }
+
+    /// The parts `envelope` names and its version label, when it verifies and
+    /// `parts` has each of them.
+    fn signed_images(
+        &self,
+        envelope: &[u8],
+        parts: &HeldParts,
+    ) -> Result<(BTreeMap<String, ImageEntry>, Option<String>), String> {
+        let provider = self
+            .manifest_provider
+            .as_ref()
+            .ok_or("no trust anchors to verify it with")?;
+        let validated = provider
+            .validate_header_only(envelope, 0)
+            .map_err(|e| e.to_string())?;
+        let envelope = sumo_codec::decode::decode_envelope(envelope)
+            .map_err(|e| format!("decode envelope: {e:?}"))?;
+        let manifest = sumo_onboard::manifest::Manifest { envelope };
+        let mut images = BTreeMap::new();
+        for i in 0..manifest.component_count() {
+            let Some((digest,)) = manifest.image_digest(i) else {
+                continue;
+            };
+            let name = crate::bank_spec::payload_target_name_for_id(manifest.component_id(i))
+                .map_err(|e| e.to_string())?;
+            let Some(img) = parts.get(&name).copied().flatten() else {
+                return Err(format!("the bank does not report part '{name}'"));
+            };
+            if img.sha256.as_slice() != digest.bytes.as_slice()
+                || manifest.image_size(i).is_some_and(|size| size != img.size)
+            {
+                return Err(format!("the bank reports another part '{name}'"));
+            }
+            images.insert(name, img);
+        }
+        Ok((images, validated.release_version))
+    }
+
     /// The component's last answer, asked anew once it is older than
     /// [`HELD_REPORT_TTL`]. `None` for a component without held content. One
     /// that switches itself and does not say which bank it runs reports
@@ -1636,10 +1813,14 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// [`forget_held_answer`](Self::forget_held_answer) may be from before the
     /// change that caused it: dropped, `Unavailable` to its caller.
     fn held_answer(&self) -> Option<HeldAnswer> {
-        let content = self.held_content()?;
-        let unavailable = |why: &str| HeldAnswer {
-            report: Err(HeldContentError::Unavailable(why.into())),
-            running: None,
+        self.held_content()?;
+        let unavailable = |why: &str| {
+            let e = HeldContentError::Unavailable(why.into());
+            HeldAnswer {
+                report: Err(e.clone()),
+                held: Err(e),
+                running: None,
+            }
         };
         let forgotten = {
             let mut cache = self.held_report.lock().expect("held_report poisoned");
@@ -1657,16 +1838,23 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             cache.asking = true;
             cache.forgotten
         };
-        let running = self.own_switch().map(|s| s.running()).transpose();
-        let answer = match running {
-            Ok(running) => HeldAnswer {
-                report: content.report(),
-                running,
-            },
-            Err(e) => HeldAnswer {
-                report: Err(e),
-                running: None,
-            },
+        let switches = self.own_switch().is_some();
+        let (running, report) = self
+            .ask(move |content| {
+                let running = content
+                    .switch()
+                    .filter(|_| switches)
+                    .map(|s| s.running())
+                    .transpose()?;
+                Ok((running, content.report()))
+            })
+            .unwrap_or_else(|e| (None, Err(e)));
+        let answer = HeldAnswer {
+            held: report
+                .clone()
+                .map(|r| r.map_banks(|parts, manifest| self.judge_bank(parts, manifest))),
+            report,
+            running,
         };
         if let Err(e) = &answer.report {
             tracing::warn!(component = %self.component_id, error = %e, "the component does not answer for its content");
@@ -2674,6 +2862,26 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         Some(self.held_answer()?.report)
     }
 
+    fn banks_report(&self) -> Option<BanksReport> {
+        let answer = self.held_answer();
+        Some(BanksReport {
+            held: answer.as_ref().map(|a| a.held.clone()),
+            banks: self.banks_with(self.reset_kind(), answer)?,
+        })
+    }
+
+    fn own_running_bank(&self) -> Option<Result<Bank, HeldContentError>> {
+        self.own_switch()?;
+        Some(self.ask_running())
+    }
+
+    fn keep_manifest(&self, bank: Bank, manifest: &[u8]) -> Result<(), BankError> {
+        let Some(set) = self.set_dir().filter(|_| self.held_content().is_some()) else {
+            return Ok(());
+        };
+        Ok(replace_file(&kept_manifest_path(&set, bank), manifest)?)
+    }
+
     fn staging_record(&self, bank: Bank) -> Result<Option<StagingRecord>, BankError> {
         Ok(self.read_staging_record(bank))
     }
@@ -2865,6 +3073,29 @@ fn held_marker_path(set_dir: &Path, bank: Bank) -> PathBuf {
     set_dir.join(format!("held-{}", bank_dir_name(bank)))
 }
 
+/// `<set>/staging-<bank>.suit` — the uploaded manifest of the update staged
+/// for `bank`, byte for byte, kept as long as its staging record. Not in
+/// `pending/` or the bank, which the seal attests and the activator is handed.
+fn kept_manifest_path(set_dir: &Path, bank: Bank) -> PathBuf {
+    set_dir.join(format!("staging-{}.suit", bank_dir_name(bank)))
+}
+
+/// The temp file [`replace_file`] writes `path`'s new content to.
+fn replace_tmp_path(path: &Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
+/// Write `path` durably: a power cut leaves what it held or `bytes`.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = replace_tmp_path(path);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
 /// fsync `dir` — its entries (a rename into it, a file created in it).
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
@@ -2887,8 +3118,9 @@ fn staging_record_tmp_path(record: &Path) -> PathBuf {
     record.with_extension("cbor.tmp")
 }
 
-/// Forget `set_dir`'s staging state: both banks' staging records (and any
-/// temp file a torn record write left), the whole `staging/` dir, a
+/// Forget `set_dir`'s staging state: both banks' staging records and the
+/// uploaded manifests kept with them (and any temp file a torn write of
+/// either left), the whole `staging/` dir, a
 /// single-bank update staged in `pending/` and a promotion's leftover
 /// `bank_a.old/`, each only if present, then fsync
 /// `set_dir`. For a factory reset or any
@@ -2902,6 +3134,9 @@ pub fn wipe_staging(set_dir: &Path) -> std::io::Result<()> {
         let record = staging_record_path(set_dir, bank);
         ignore_absent(std::fs::remove_file(&record))?;
         ignore_absent(std::fs::remove_file(staging_record_tmp_path(&record)))?;
+        let manifest = kept_manifest_path(set_dir, bank);
+        ignore_absent(std::fs::remove_file(&manifest))?;
+        ignore_absent(std::fs::remove_file(replace_tmp_path(&manifest)))?;
     }
     ignore_absent(std::fs::remove_dir_all(set_dir.join(STAGING_DIR)))?;
     ignore_absent(std::fs::remove_dir_all(set_dir.join(PENDING_DIR)))?;
@@ -2974,14 +3209,6 @@ fn bank_dir_is_payload_empty(bank_dir: &Path) -> bool {
         return false;
     }
     true
-}
-
-/// The parts of a component's own report whose content it knows.
-fn known_images(parts: HeldParts) -> BTreeMap<String, ImageEntry> {
-    parts
-        .into_iter()
-        .filter_map(|(name, img)| Some((name, img?)))
-        .collect()
 }
 
 /// The boot-vector row images naming `bank_dir`'s live manifest: one entry,

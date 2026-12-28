@@ -110,8 +110,21 @@ pub trait HeldContent: Send + Sync {
     /// What the component holds now, per bank. Read by status polls (the
     /// engine caches the answer for a few seconds): it answers from records,
     /// not by reading the device, and says `Unavailable` promptly when the
-    /// component cannot be asked, during an activation included.
+    /// component cannot be asked, during an activation included. The engine
+    /// waits a limited time for it.
     fn report(&self) -> Result<HeldReport, HeldContentError>;
+
+    /// Store the signed manifest of the update just written (the envelope the
+    /// client uploaded, byte for byte) with the content it describes: in the
+    /// bank an activation writes. [`Self::report`] returns it with that bank
+    /// from then on, until the bank is written again. Called after
+    /// [`BankActivator::activate`] succeeded and before the switch; an error
+    /// fails the activation. Repeatable, as the activation is. Default: not
+    /// stored.
+    fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
+        let _ = manifest;
+        Ok(())
+    }
 
     /// `Some`: the component also switches between its banks itself. It is
     /// then an A/B component of the node like any other — an activation leaves
@@ -129,7 +142,8 @@ pub trait HeldContent: Send + Sync {
 /// recording it. See [`HeldContent::switch`].
 pub trait OwnSwitch: Send + Sync {
     /// The bank the component runs now. Read by status polls (cached like
-    /// [`HeldContent::report`]), before an update is staged, and at start.
+    /// [`HeldContent::report`]), before an update is staged or committed, and
+    /// at start. The engine waits a limited time for it.
     fn running(&self) -> Result<Bank, HeldContentError>;
 
     /// Make the component run `to`. `Ok`: it runs `to` now. `Err`: it does
@@ -162,8 +176,98 @@ pub type HeldParts = BTreeMap<String, Option<ImageEntry>>;
 pub struct HeldReport {
     /// The bank the component runs.
     pub active: HeldParts,
+    /// The manifest stored with the content of that bank.
+    pub active_manifest: HeldManifest,
     /// Its other bank; `None` when it has none.
     pub inactive: Option<HeldParts>,
+    /// The manifest stored with the content of the other bank.
+    pub inactive_manifest: HeldManifest,
+}
+
+impl HeldReport {
+    /// The report with each bank judged by `judge`.
+    pub fn map_banks(self, judge: impl Fn(HeldParts, HeldManifest) -> HeldBank) -> HeldBanks {
+        HeldBanks {
+            active: judge(self.active, self.active_manifest),
+            inactive: self
+                .inactive
+                .map(|parts| judge(parts, self.inactive_manifest)),
+        }
+    }
+}
+
+/// The manifest a component stores with the content of a bank.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum HeldManifest {
+    /// None is stored.
+    #[default]
+    None,
+    /// The envelope given to [`HeldContent::store_manifest`], byte for byte.
+    Signed(Vec<u8>),
+    /// A factory one, which nobody signed; `version` is its version label.
+    Unsigned { version: Option<String> },
+}
+
+/// What the engine makes of a [`HeldReport`]: what is reported as installed.
+/// It decides nothing about an update; [`HeldContent::holds`] does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBanks {
+    /// The bank the component runs.
+    pub active: HeldBank,
+    /// Its other bank; `None` when it has none.
+    pub inactive: Option<HeldBank>,
+}
+
+/// One bank of [`HeldBanks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBank {
+    /// The parts whose content is known: of a signed manifest that holds, the
+    /// ones it names; none when it does not hold; else as the component
+    /// reports them.
+    pub images: BTreeMap<String, ImageEntry>,
+    pub manifest: HeldManifestState,
+    /// The version label of the manifest, when it names one and holds.
+    pub version: Option<String>,
+}
+
+impl HeldBank {
+    /// A bank as the component reports it, no signature checked: one whose
+    /// signed manifest nobody verified is [`HeldManifestState::Invalid`].
+    pub fn unverified(parts: HeldParts, manifest: HeldManifest) -> Self {
+        let (manifest, version) = match manifest {
+            HeldManifest::Signed(_) => {
+                return Self {
+                    images: BTreeMap::new(),
+                    manifest: HeldManifestState::Invalid,
+                    version: None,
+                }
+            }
+            HeldManifest::Unsigned { version } => (HeldManifestState::Unsigned, version),
+            HeldManifest::None => (HeldManifestState::None, None),
+        };
+        Self {
+            images: parts
+                .into_iter()
+                .filter_map(|(name, img)| Some((name, img?)))
+                .collect(),
+            manifest,
+            version,
+        }
+    }
+}
+
+/// What the manifest stored with a bank's content is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldManifestState {
+    /// Its signature verifies, and the bank holds every part it names.
+    Signed,
+    /// A factory one, not signed.
+    Unsigned,
+    /// None is stored.
+    None,
+    /// It does not verify, or the bank does not hold what it names.
+    Invalid,
 }
 
 /// Why a component could not answer for its content, or not switch.
