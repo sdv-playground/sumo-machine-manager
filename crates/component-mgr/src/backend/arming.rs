@@ -289,6 +289,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     pub(super) async fn finalize_local(&self) -> BackendResult<()> {
         self.arm_installed.store(false, Ordering::SeqCst);
         self.ensure_target_is_idle()?;
+        // Single-bank: in `activate_single_bank`, once an update NV has
+        // recorded already is installed.
+        if !self.config.single_bank {
+            self.ensure_still_held(self.determine_target_bank()?)?;
+        }
         // An update complete with parts the component holds itself still took
         // their payloads: no more once it executes.
         {
@@ -642,6 +647,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             self.refresh_did_cache();
             return Ok(());
         }
+        self.ensure_still_held(Bank::A)?;
         if let Some(meta) = meta {
             crate::ota::check_install(&*self.nv_write()?, self.bank_set, meta).map_err(|e| {
                 tracing::error!(

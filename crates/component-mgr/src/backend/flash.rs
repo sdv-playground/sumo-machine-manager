@@ -449,6 +449,57 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         Ok(held)
     }
 
+    /// Before the update staged for `bank` is executed: the component must
+    /// still hold each part the staging record counts as held, asked now — its
+    /// bank may have been written since the manifest upload. A part that is
+    /// staged is not asked about. Refused, naming the parts, when it does not
+    /// hold one or cannot be asked; the first question not answered in time
+    /// ends it, as in [`resolve_held`](Self::resolve_held). Any component
+    /// without held content: nothing.
+    pub(super) fn ensure_still_held(&self, bank: Bank) -> BackendResult<()> {
+        let Some(content) = self.bank_provider.held_content() else {
+            return Ok(());
+        };
+        let record = self
+            .bank_provider
+            .staging_record(bank)
+            .map_err(|e| BackendError::Internal(format!("read staging record: {e}")))?;
+        let id = &self.entity_info.id;
+        let mut gone = Vec::new();
+        for part in record.map(|r| r.held).unwrap_or_default() {
+            let sha256 = hex::decode(&part.sha256)
+                .ok()
+                .and_then(|sha| sha.try_into().ok())
+                .ok_or_else(|| {
+                    BackendError::Internal(format!("staging record: digest of '{}'", part.name))
+                })?;
+            let asked = machine_mgr::HeldPart {
+                name: part.name,
+                sha256,
+                size: part.size,
+            };
+            match content.holds(&asked) {
+                Ok(true) => {}
+                Ok(false) => gone.push(format!("'{}'", asked.name)),
+                Err(e) => {
+                    return Err(BackendError::Transport(format!(
+                        "execute refused: '{id}' does not say whether it still holds part '{}': \
+                         {e} — nothing activated; send the update again",
+                        asked.name
+                    )));
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        Err(BackendError::PreconditionFailed(format!(
+            "execute refused: '{id}' no longer holds part {} — nothing activated; send the update \
+             again",
+            gone.join(", ")
+        )))
+    }
+
     /// The components of `parts` that `bank`'s staging record counts as held
     /// by the component itself. Empty for a component without held content.
     fn held_components(

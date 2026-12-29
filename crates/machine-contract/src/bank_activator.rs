@@ -113,6 +113,9 @@ pub trait HeldContent: Send + Sync {
     /// being delivered. Asked once per undelivered part when a manifest
     /// arrives. An error reads as "not held": the client must deliver. Limit:
     /// 120 s per part; without an answer by then the manifest is refused.
+    ///
+    /// Asked again for each such part at the execute, before anything is
+    /// written: `false` or any error refuses the execute then.
     fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError>;
 
     /// What the component holds now, per bank. Read by status polls (the

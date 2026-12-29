@@ -785,6 +785,42 @@ async fn a_held_part_being_replaced_is_needed_until_verified() {
     b.finalize_flash().await.unwrap();
 }
 
+/// A held part gone, or the component not reachable, by the time of the
+/// execute: refused before the activator, the update still staged. Held again,
+/// it is executed.
+#[tokio::test]
+async fn an_execute_is_refused_when_a_held_part_is_gone() {
+    let rig = Rig::holding(&[KERNEL]);
+    let p = rig.provider(None);
+    let b = rig.backend(2, p.clone());
+    send_manifest(&b, &[KERNEL, ROOTFS]).await;
+    send_part(&b, ROOTFS).await;
+    let record = p.staging_record(Bank::A).unwrap();
+    let device = rig.device();
+    let holds = |idle: &[(&str, &[u8])]| {
+        *device.idle.lock().unwrap() = idle.iter().map(|(_, bytes)| sha(bytes)).collect();
+    };
+    for down in [false, true] {
+        holds(if down { &[KERNEL] } else { &[] });
+        device.down.store(down, Ordering::SeqCst);
+
+        let e = b.finalize_flash().await.expect_err("refused").to_string();
+
+        assert!(
+            e.contains("'kernel'") && e.contains("send the update again"),
+            "{e}"
+        );
+        assert!(!e.contains("rootfs"), "{e}");
+        assert_eq!(rig.activator.runs.load(Ordering::SeqCst), 0);
+        assert_eq!(rig.nv_state(), None);
+        assert_eq!(p.staging_record(Bank::A).unwrap(), record);
+        assert_eq!(transfer_state(&b), FlashState::AwaitingActivation);
+    }
+    device.down.store(false, Ordering::SeqCst);
+    b.finalize_flash().await.unwrap();
+    assert_eq!(rig.activator.runs.load(Ordering::SeqCst), 1);
+}
+
 /// A component that cannot be asked holds nothing: every part is needed.
 #[tokio::test]
 async fn a_component_that_cannot_be_asked_needs_every_part() {

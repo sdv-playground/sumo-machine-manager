@@ -17,6 +17,9 @@ what a consumer has to touch when it moves its pin.
     be executed. A component that cannot be asked holds nothing. A held part that is sent
     anyway is verified and staged as any other. The seal attests the delivered files only: the
     parts held are named in the staging record (`held`), not in the installed manifest;
+  - at the execute it is asked again for each part it was to hold, before anything is written. When
+    it no longer holds one (409), or does not say (503), the execute is refused, names the part and
+    says to send the update again; NV is unchanged and the update still prepared;
   - `x-update-state` lists what the component reports (`report`), both of its banks, not what
     the kept manifest says; asked for again after an activation and at most every 5 s. On `/v1`
     the entry says `"content": "component"`, or `"unavailable"` when the component could not be

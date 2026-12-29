@@ -777,6 +777,13 @@ and are refused at once behind a call that has overrun; a question is also refus
 A `holds` without an answer in time refuses the manifest and leaves what was staged before as it
 is; an error the component itself gives still means that the payload is needed.
 
+`holds` is asked again at the execute, for each part the staging record counts as `held` and before
+the NV install or the activator (`ensure_still_held`): the component's bank may have been written
+since. A part no longer held (409), an error, or no answer in time (503) refuses the execute with an
+error that names the part; nothing is activated, NV is unchanged and the update stays staged. The
+client sends the update again, whose `needs` then names what the component lacks. Staged parts are
+not asked about.
+
 The signed manifest lives with the content. The uploaded envelope is kept, byte for byte, in
 `<set>/staging-<bank>.suit` (written after the staging record, removed before it or its parts) and
 handed to `store_manifest` once the activator has run, before the switch or the promotion; an error

@@ -67,6 +67,8 @@ struct State {
     hangs: Option<(&'static str, mpsc::Receiver<()>)>,
     /// Every call as it came in, with the name of the thread it is on.
     entered: Vec<(&'static str, Option<String>)>,
+    /// The parts `holds` was asked about.
+    asked_for: Vec<String>,
 }
 
 /// A device with two banks and a switch of its own.
@@ -116,6 +118,7 @@ impl Device {
             reports: 0,
             hangs: None,
             entered: Vec::new(),
+            asked_for: Vec::new(),
         })))
     }
 
@@ -214,7 +217,8 @@ impl BankActivator for Device {
 impl HeldContent for Device {
     fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError> {
         self.enter("holds");
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        s.asked_for.push(part.name.clone());
         Ok(s.banks[index(s.running.other())]
             .get(&part.name)
             .is_some_and(|img| img.is_some_and(|i| i.sha256 == part.sha256)))
@@ -1921,4 +1925,94 @@ async fn a_kept_manifest_does_not_outlive_the_update_it_is_of() {
     assert!(e.contains("send the manifest again"), "{e}");
     assert!(device.0.lock().unwrap().steps.is_empty());
     assert_eq!(device.runs(), Bank::A);
+}
+
+/// At the execute the component is asked again for each part it was to hold,
+/// and for no other. One it does not hold any more refuses the execute before
+/// anything is written; sent again, the update needs that part.
+#[tokio::test]
+async fn an_execute_is_refused_when_a_held_part_is_gone() {
+    let node = Node::new("own-gone");
+    let device = Device::new(&[KERNEL]);
+    let b = nad(&node, &device);
+    prepare(&b).await;
+    let nv = node.nv_bytes();
+    let files = bank_files(&node, "bank_b");
+    {
+        let mut s = device.0.lock().unwrap();
+        s.banks[1] = parts(&[OLD]);
+        s.asked_for.clear();
+    }
+
+    let e = b.finalize_flash().await.expect_err("refused").to_string();
+
+    assert!(
+        e.contains("'kernel'") && e.contains("send the update again"),
+        "{e}"
+    );
+    assert!(!e.contains("rootfs"), "{e}");
+    assert_eq!(device.0.lock().unwrap().asked_for, ["kernel"]);
+    assert!(device.0.lock().unwrap().steps.is_empty(), "nothing written");
+    assert!(device.calls().is_empty(), "not switched");
+    assert_eq!(node.nv_bytes(), nv, "NV as it was");
+    assert_eq!(bank_files(&node, "bank_b"), files, "still prepared");
+    let state = b.get_activation_state().await.unwrap();
+    assert_eq!(state.state, FlashState::AwaitingActivation);
+
+    push_manifest(&b, "u-nad", manifest_for("nad", &[KERNEL, ROOTFS])).await;
+    assert_eq!(b.staged_needs(), Some(vec!["kernel".into()]));
+    b.receive_package_part("kernel", stream_of(KERNEL.1.to_vec()), None)
+        .await
+        .unwrap();
+    device.0.lock().unwrap().asked_for.clear();
+    b.finalize_flash().await.unwrap();
+    assert!(device.0.lock().unwrap().asked_for.is_empty(), "all sent");
+    assert_eq!((device.runs(), row(&node)), (Bank::B, (Bank::B, false)));
+}
+
+/// The component still holds what it held: executed as before, asked once per
+/// part that was not sent.
+#[tokio::test]
+async fn an_execute_asks_once_for_each_held_part() {
+    let node = Node::new("own-still-held");
+    let device = Device::new(&[KERNEL]);
+    let b = nad(&node, &device);
+    prepare(&b).await;
+    device.0.lock().unwrap().asked_for.clear();
+    b.finalize_flash().await.unwrap();
+    assert_eq!(device.0.lock().unwrap().asked_for, ["kernel"]);
+    assert_eq!((device.runs(), row(&node)), (Bank::B, (Bank::B, false)));
+}
+
+/// The component does not say at the execute whether it still holds a part:
+/// refused within the limit of the question, nothing written.
+#[tokio::test]
+async fn an_execute_is_refused_when_holds_does_not_return() {
+    let node = Node::new("own-gone-silent");
+    let device = Device::new(&[KERNEL]);
+    let limits = Limits {
+        holds: SHORT,
+        ..Limits::default()
+    };
+    let b = nad_with(&node, nad_provider(&node, &device).with_held_limits(limits));
+    prepare(&b).await;
+    let nv = node.nv_bytes();
+    let release = device.hang("holds");
+
+    let start = Instant::now();
+    let e = b.finalize_flash().await.expect_err("refused").to_string();
+
+    assert!(start.elapsed() < Duration::from_secs(8), "{e}");
+    assert!(
+        e.contains("'kernel'") && e.contains("send the update again"),
+        "{e}"
+    );
+    assert!(e.contains(&format!("{SHORT:?}")), "{e}");
+    assert!(device.0.lock().unwrap().steps.is_empty(), "nothing written");
+    assert!(device.calls().is_empty(), "not switched");
+    assert_eq!(node.nv_bytes(), nv, "NV as it was");
+    drop(release);
+    until_ok(|| b.bank_provider().own_running_bank().unwrap());
+    b.finalize_flash().await.unwrap();
+    assert_eq!((device.runs(), row(&node)), (Bank::B, (Bank::B, false)));
 }
