@@ -51,7 +51,7 @@ use machine_mgr::bank_provider::{
     BankError, BankProvider, BanksReport, FirmwareIdentity, InstalledFirmware, RequiredPart,
     StagedPart, StagingRecord,
 };
-use machine_mgr::{HeldBanks, HeldContentError, HeldManifestState};
+use machine_mgr::{HeldBank, HeldBanks, HeldContentError, HeldManifestState};
 
 use crate::bank_provider::IvdBankProvider;
 use crate::did;

@@ -805,7 +805,10 @@ no SOVDd change (SOVDd routes `/data` generically and stays spec-pure).
 - Served from the **running / committed bank** — the same source as the F187–F19E
   identData DIDs, so the manifest and the DIDs can never disagree.
 - **Signature-verified server-side** before return; **404** when the bank has no
-  signed manifest (never flashed / no-HSM smoke path) — never fabricated.
+  signed manifest (never flashed / no-HSM smoke path) — never fabricated. A component
+  that holds its content itself has its own report served instead, marked `content:
+  "component"` and without the signed members, or **503** when it does not answer
+  (`docs/sovd-vs-extensions.md`).
 - **Vendor (`x-`)**: lives entirely in component-mgr; SOVDd carries no vendor name.
 - **Independent verification**: a consumer re-verifies `signature_b64` over
   `manifest_b64` with the **`ivd-signing` public key** (the key the device signs

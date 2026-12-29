@@ -74,7 +74,11 @@ what a consumer has to touch when it moves its pin.
     `x-update-state` does, not the files the last update delivered. It also carries `content`,
     `manifest` and, when that is `signed`, `held_manifest_b64`, the stored envelope. Its
     `manifest_b64` / `signature_b64` are still the unit's statement of the delivered files and do
-    not attest `files`;
+    not attest `files`. For a bank this unit never installed (written at the factory) it answers
+    with the component's report alone, not 404: `files`, `content: "component"`, `manifest`,
+    `version` when the stored manifest has a label and `held_manifest_b64` when it is `signed`,
+    with none of the unit's members (no `signature_b64`, `manifest_b64` or `identity`). When the
+    component does not answer: 503;
   - a factory reset removes the `held-<bank>` markers;
   - every call into the component is made on a thread of its own and waited for a limited time:
     `report` and `running` 10 s (`IvdBankProvider::with_held_query_limit`), `holds` 120 s per

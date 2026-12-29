@@ -1114,14 +1114,65 @@ async fn the_installed_manifest_names_the_held_parts_too() {
     let delivered: Vec<_> = own.files.iter().map(|f| f.relative_path.as_str()).collect();
     assert_eq!(delivered, ["rootfs"]);
 
-    // The bank it runs has no statement of the unit: 404, as for any other.
+    // The bank it runs has no statement of the unit: the component's own.
     device.run(Bank::A);
     b.bank_provider().rollback().unwrap();
-    let e = b
-        .read_data(&param)
-        .await
-        .expect_err("bank A was never installed");
-    assert!(matches!(e, BackendError::EntityNotFound(_)), "{e:?}");
+    let v = b.read_data(&param).await.unwrap().remove(0).value;
+    assert_eq!(
+        v,
+        serde_json::json!({ "files": [file(OLD)], "content": "component", "manifest": "none" })
+    );
+}
+
+/// A component that was never updated here, only written at the factory: the
+/// installed manifest is its own report, marked as that, with nothing in it
+/// that a signed one has. It is listed; no identity is.
+#[tokio::test]
+async fn a_factory_bank_is_reported_by_the_component_as_unsigned() {
+    let node = Node::new("own-installed-factory");
+    let device = Device::new(&[]);
+    let p = Arc::new(nad_provider(&node, &device));
+    let b = nad_with(&node, p.clone());
+    let param = [INSTALLED_MANIFEST_PARAM_ID.to_string()];
+    let files = serde_json::json!([
+        { "path": OLD.0, "sha256": hex::encode(Sha256::digest(OLD.1)) }
+    ]);
+    let unsigned = |version: Option<&str>| HeldManifest::Unsigned {
+        version: version.map(str::to_string),
+    };
+    for (stored, body) in [
+        (
+            unsigned(Some("factory-7")),
+            serde_json::json!({ "files": files, "content": "component", "manifest": "unsigned", "version": "factory-7" }),
+        ),
+        (
+            unsigned(None),
+            serde_json::json!({ "files": files, "content": "component", "manifest": "unsigned" }),
+        ),
+        // One that does not verify attests nothing.
+        (
+            HeldManifest::Signed(b"no envelope".to_vec()),
+            serde_json::json!({ "files": [], "content": "component", "manifest": "invalid" }),
+        ),
+    ] {
+        device.0.lock().unwrap().manifests[0] = stored;
+        p.banks().unwrap();
+        p.age_held_answer(Duration::from_secs(6));
+        let item = b.read_data(&param).await.unwrap().remove(0);
+        assert_eq!(item.value, body);
+        assert!(!item.name.contains("signed IVD"), "{}", item.name);
+    }
+    let listed = b.list_parameters().await.unwrap();
+    let item = listed.iter().find(|p| p.id == param[0]).expect("listed");
+    assert!(!item.name.contains("signed IVD"), "{}", item.name);
+    assert!(!listed.iter().any(|p| p.did.as_deref() == Some("F189")));
+
+    // It does not answer: not the same as nothing installed.
+    device.set_fails(Some(Fails::Running));
+    p.age_held_answer(Duration::from_secs(60));
+    let e = b.read_data(&param).await.expect_err("no answer");
+    assert!(matches!(e, BackendError::Transport(_)), "{e:?}");
+    assert!(e.to_string().contains("link down"), "{e}");
 }
 
 /// The node restarted between the upload and the execute.

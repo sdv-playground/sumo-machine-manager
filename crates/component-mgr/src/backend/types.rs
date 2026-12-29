@@ -9,8 +9,17 @@ use super::*;
 /// `files` is the content its active bank holds, and NOT what `manifest_b64` /
 /// `signature_b64` attest: those are the unit's statement of the last install,
 /// which covers the files delivered. Such a body also carries `content`,
-/// `manifest` and `held_manifest_b64`.
+/// `manifest` and `held_manifest_b64`. Without a last install (a bank written
+/// at the factory) the body is the component's report alone, with none of the
+/// unit's members.
 pub const INSTALLED_MANIFEST_PARAM_ID: &str = "x-ota-installed-manifest";
+
+/// The name of the [`INSTALLED_MANIFEST_PARAM_ID`] data item.
+pub(crate) const SIGNED_MANIFEST_NAME: &str = "Installed firmware manifest (signed IVD)";
+
+/// Its name when the component's report is all there is.
+pub(crate) const REPORTED_CONTENT_NAME: &str =
+    "Installed content (reported by the component, no signed manifest of this unit)";
 
 /// SOVD data-parameter id of the release version of the software in the bank a
 /// component serves (during a trial, the bank in trial): the label its

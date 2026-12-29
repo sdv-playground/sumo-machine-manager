@@ -794,6 +794,8 @@ then are its parts the bank's images, else the bank reads `invalid` without imag
 may carry an unsigned one, reported as such. None of this decides which payloads an update needs:
 `holds` does. `x-ota-installed-manifest` lists the active bank's images of the same answer as its
 `files`; its `manifest_b64` / `signature_b64` stay the unit's statement of the delivered files.
+Of a bank the unit never installed (written at the factory) it is the component's report alone,
+without any of the statement's members; 503 when the component does not answer.
 
 **A component that switches itself.** When that `HeldContent` also has a `switch()`
 (`OwnSwitch`), the component is configured with two banks and rollback, and is an A/B component

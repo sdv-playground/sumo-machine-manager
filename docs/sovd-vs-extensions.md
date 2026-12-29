@@ -236,6 +236,14 @@ new routes):
   `unsigned`, `none`, or `invalid`: `files` is empty), both as in `x-update-state`, and with
   `signed` also `held_manifest_b64`, the signed envelope stored with the content, which is what
   attests `files`. No other component's body has these members.
+  When this unit never installed what that bank holds (a bank written at the factory), there is no
+  statement of the unit, and the body is the component's report alone: `{"files", "content":
+  "component", "manifest", "version"?, "held_manifest_b64"?}` (`version`: the stored manifest's
+  label, when it has one). It has no `signature_b64`, `manifest_b64`, `identity`, `gen`,
+  `ivd_version` or `signed_at_unix`, and the item's `name` is `Installed content (reported by the
+  component, no signed manifest of this unit)`; `manifest: "unsigned"` or `"none"` means nobody
+  attests `files`. When the component does not answer there is nothing to report: 503, not 404. Any
+  other component without an installed manifest stays 404.
 - `x-ecu-id` (also the route above) — the ECU id (the thumbprint, or the host's injected id).
 
 Verbs baked into the STANDARD `/updates` router: `PUT /updates/{id}/x-ota-commit`,

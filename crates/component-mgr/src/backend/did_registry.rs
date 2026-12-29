@@ -380,6 +380,32 @@ struct HeldFiles {
     /// The envelope stored with the content; only when `manifest` is `signed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     held_manifest_b64: Option<String>,
+    /// The version label of the manifest stored with the content; only
+    /// without a statement of the unit, whose `identity` names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+impl From<HeldBank> for HeldFiles {
+    fn from(bank: HeldBank) -> Self {
+        use base64::Engine;
+        Self {
+            files: bank
+                .images
+                .into_iter()
+                .map(|(path, img)| HeldFile {
+                    path,
+                    sha256: hex::encode(img.sha256),
+                })
+                .collect(),
+            content: "component",
+            manifest: Some(bank.manifest),
+            held_manifest_b64: bank
+                .envelope
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+            version: bank.version,
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -394,28 +420,17 @@ pub(super) fn held_installed_manifest_json(
     fw: &InstalledFirmware,
     held: Result<HeldBanks, HeldContentError>,
 ) -> serde_json::Value {
-    use base64::Engine;
     let members = match held {
-        Ok(HeldBanks { active, .. }) => HeldFiles {
-            files: active
-                .images
-                .into_iter()
-                .map(|(path, img)| HeldFile {
-                    path,
-                    sha256: hex::encode(img.sha256),
-                })
-                .collect(),
-            content: "component",
-            manifest: Some(active.manifest),
-            held_manifest_b64: active
-                .envelope
-                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+        Ok(held) => HeldFiles {
+            version: None,
+            ..held.active.into()
         },
         Err(_) => HeldFiles {
             files: Vec::new(),
             content: "unavailable",
             manifest: None,
             held_manifest_b64: None,
+            version: None,
         },
     };
     let mut body = installed_manifest_json(fw);
@@ -424,6 +439,15 @@ pub(super) fn held_installed_manifest_json(
         body.extend(members);
     }
     body
+}
+
+/// The `x-ota-installed-manifest` body of a component that holds its content
+/// itself and whose active bank this unit has no statement of: the
+/// component's report alone. Nothing of the unit's statement is in it, no
+/// `signature_b64` / `manifest_b64` and no `identity`.
+pub(super) fn held_content_json(held: HeldBanks) -> serde_json::Value {
+    serde_json::to_value(HeldFiles::from(held.active))
+        .expect("HeldFiles is infallibly serializable")
 }
 
 // `bank_dir_is_payload_empty` + `bank_dir_name` moved to

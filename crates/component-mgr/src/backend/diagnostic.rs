@@ -133,19 +133,32 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // or a never-flashed bank, so we don't fabricate a parameter that would
         // 404 on read. Reuses the `serving` bank + `manifest_present` resolved
         // at the top (same authority gating the identity DIDs above), so this
-        // and the identity-DID gate can never disagree.
+        // and the identity-DID gate can never disagree. A component that holds
+        // its content itself reports it without one.
         tracing::info!(component = %self.entity_info.id, serving_bank = ?serving, running_bank = ?*self.running_bank.lock().unwrap(), "ivd-route: list_data picking bank for installed-manifest advertisement");
-        if manifest_present {
+        let installed_manifest = if manifest_present {
+            Some((
+                SIGNED_MANIFEST_NAME,
+                "Committed bank's signature-verified IVD manifest: \
+                 per-file name + sha256 inventory, firmware SW identity, \
+                 and the device signature + manifest bytes (base64) for \
+                 downstream re-verification.",
+            ))
+        } else if self.bank_provider.held_content().is_some() {
+            Some((
+                REPORTED_CONTENT_NAME,
+                "What the component reports its active bank holds: per-part \
+                 name + sha256 inventory. This unit has no signed manifest \
+                 of it.",
+            ))
+        } else {
+            None
+        };
+        if let Some((name, description)) = installed_manifest {
             params.push(ParameterInfo {
                 id: INSTALLED_MANIFEST_PARAM_ID.to_string(),
-                name: "Installed firmware manifest (signed IVD)".to_string(),
-                description: Some(
-                    "Committed bank's signature-verified IVD manifest: \
-                     per-file name + sha256 inventory, firmware SW identity, \
-                     and the device signature + manifest bytes (base64) for \
-                     downstream re-verification."
-                        .to_string(),
-                ),
+                name: name.to_string(),
+                description: Some(description.to_string()),
                 unit: None,
                 data_type: Some("object".to_string()),
                 read_only: true,
@@ -1058,17 +1071,31 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                     _ => self.serving_bank(),
                 };
                 tracing::info!(component = %self.entity_info.id, serving_bank = ?serving, running_bank = ?*self.running_bank.lock().unwrap(), "ivd-route: read_data x-ota-installed-manifest requested");
-                let vm = match self.verified_bank_manifest(serving) {
-                    Some(vm) => {
+                let held = report.and_then(|r| r.held);
+                let (name, value) = match (self.verified_bank_manifest(serving), held) {
+                    (Some(vm), held) => {
                         tracing::info!(
                             component = %self.entity_info.id,
                             bank = ?serving,
                             gen = vm.gen,
                             "ivd-route: read_data x-ota-installed-manifest served",
                         );
-                        vm
+                        let value = match held {
+                            Some(held) => held_installed_manifest_json(&vm, held),
+                            None => installed_manifest_json(&vm),
+                        };
+                        (SIGNED_MANIFEST_NAME, value)
                     }
-                    None => {
+                    // Never installed from here (a factory write): what the
+                    // component itself says it holds, marked as that.
+                    (None, Some(Ok(held))) => (REPORTED_CONTENT_NAME, held_content_json(held)),
+                    (None, Some(Err(e))) => {
+                        return Err(BackendError::Transport(format!(
+                            "{INSTALLED_MANIFEST_PARAM_ID}: '{}' does not say what it holds: {e}",
+                            self.entity_info.id
+                        )));
+                    }
+                    (None, None) => {
                         tracing::info!(
                             component = %self.entity_info.id,
                             bank = ?serving,
@@ -1082,11 +1109,8 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 };
                 values.push(DataValue {
                     id: param_id.clone(),
-                    name: "Installed firmware manifest (signed IVD)".to_string(),
-                    value: match report.and_then(|r| r.held) {
-                        Some(held) => held_installed_manifest_json(&vm, held),
-                        None => installed_manifest_json(&vm),
-                    },
+                    name: name.to_string(),
+                    value,
                     unit: None,
                     timestamp: Utc::now(),
                     raw: None,
