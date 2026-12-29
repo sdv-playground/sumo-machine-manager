@@ -94,16 +94,6 @@ pub(super) struct StoredPackage {
     pub(super) status: PackageStatus,
 }
 
-/// A validated manifest (uploaded separately from payloads).
-pub(super) struct StoredManifest {
-    pub(super) raw_bytes: Vec<u8>,
-}
-
-/// A raw payload saved to disk (uploaded separately from manifest).
-pub(super) struct StoredPayload {
-    pub(super) path: std::path::PathBuf,
-}
-
 /// SUIT-derived facts for one uploaded manifest, cached so the
 /// `GET /updates/{id}` detail body (ISO 17978-3 §7.18.3 Table 261) can be
 /// enriched without re-reading / re-parsing the envelope at describe time.

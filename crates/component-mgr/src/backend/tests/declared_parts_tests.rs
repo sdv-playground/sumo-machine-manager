@@ -272,20 +272,6 @@ fn assert_wrong_target(err: &BackendError) {
     );
 }
 
-#[test]
-fn receive_manifest_refuses_one_for_another_component() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (backend, [foreign, own]) = verifying_backend(tmp.path(), ["vm1", "host"]);
-
-    assert_wrong_target(&backend.receive_manifest(&foreign).unwrap_err());
-    assert!(backend.manifests.lock().unwrap().is_empty());
-
-    let id = backend
-        .receive_manifest(&own)
-        .expect("a manifest for this component is accepted");
-    assert!(backend.manifests.lock().unwrap().contains_key(&id));
-}
-
 #[tokio::test]
 async fn a_session_refuses_a_manifest_for_another_component() {
     let tmp = tempfile::tempdir().unwrap();

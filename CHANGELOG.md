@@ -108,7 +108,10 @@ what a consumer has to touch when it moves its pin.
   `staged_needs` and `owns_switch`), or the opt-in is lost. A `HeldReport` literal has two new
   fields, `active_manifest` and `inactive_manifest` (`..Default::default()`). A host that builds
   an `IvdBankProvider` for such a component itself gives it the trust anchors
-  (`with_manifest_provider`), or its signed manifests read `invalid`. The live bank of such
+  (`with_manifest_provider`), or its signed manifests read `invalid`. Removed, with no caller but
+  tests: `ComponentBackend::receive_manifest`, `receive_payload_stream` and `start_flash_multi`, and
+  `streaming::save_raw_payload`; a flash session (`start_flash`, `receive_package_stream`,
+  `receive_package_part`, `finalize_flash`) takes a manifest and its payloads. The live bank of such
   a component has no files to verify: do not run a launch verify on it. A boot stage that counts
   trial boots in NV (no boot vector) must leave the row of a component that switches itself alone.
 

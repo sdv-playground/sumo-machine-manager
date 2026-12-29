@@ -833,7 +833,7 @@ Entry points:
 
 | Entry point | Read-only component |
 |---|---|
-| `receive_package*`, `receive_manifest`, `receive_payload_stream`, `start_flash_multi` (uploads, incl. a disable manifest) | refused |
+| `receive_package*` (uploads, incl. a disable manifest) | refused |
 | `note_update_id`, `ensure_flash_can_start`, `start_flash`, `finalize_flash` | refused |
 | `validate` / `invalidate` / `activate`, `preflight_commit`, `commit_flash`, `rollback_flash` | refused |
 | `abort_flash` / `abort_session`, `delete_package` | refused |

@@ -121,17 +121,6 @@ async fn every_entry_point_is_refused<D: BlockDevice + Send + Sync + 'static>(
     );
 
     refused("ensure_flash_can_start", d.ensure_flash_can_start());
-    refused("receive_manifest", d.receive_manifest(manifest).map(drop));
-    refused(
-        "receive_payload_stream",
-        d.receive_payload_stream(stream_of(b"payload"), Some("rootfs.img"))
-            .await
-            .map(drop),
-    );
-    refused(
-        "start_flash_multi",
-        d.start_flash_multi("1", &HashMap::new()).map(drop),
-    );
     refused("abort_session", d.abort_session());
     refused("preflight_commit", d.preflight_commit());
 

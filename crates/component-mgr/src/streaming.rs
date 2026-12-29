@@ -1379,8 +1379,8 @@ pub async fn resolve_campaign_dependencies(
 /// Stream a payload from the network straight through decrypt →
 /// decompress → hash → write to disk in a single pass.
 ///
-/// Replaces the older `save_raw_payload` (ciphertext → .tmp) followed
-/// by `process_raw_payload` (.tmp → final) pair. That pattern wrote the
+/// Used instead of saving the ciphertext first and running
+/// `process_raw_payload` on it (.tmp → final). That pattern writes the
 /// payload to flash twice — once as the encrypted/compressed tmp and
 /// once as the unpacked final file — doubling the I/O cost on the
 /// device's flash storage for no benefit.
@@ -1505,42 +1505,6 @@ pub(crate) fn read_stream(mut reader: Box<dyn Read + Send>) -> PackageStream {
     Box::pin(futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|chunk| (chunk.map_err(Into::into), rx))
     }))
-}
-
-/// Stream a raw payload from an async stream to disk (no CBOR, no processing).
-/// Just write bytes + compute SHA256 for later verification.
-pub async fn save_raw_payload(
-    stream: PackageStream,
-    output_path: &Path,
-) -> Result<(u64, [u8; 32]), BackendError> {
-    let reader = StreamReader::new(stream.map(|r| r.map_err(io::Error::other)));
-    tokio::pin!(reader);
-
-    let mut file = tokio::fs::File::create(output_path)
-        .await
-        .map_err(|e| BackendError::Internal(format!("create {}: {e}", output_path.display())))?;
-
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
-    let mut buf = vec![0u8; 64 * 1024];
-
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| BackendError::Internal(format!("stream read: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        tokio::io::AsyncWriteExt::write_all(&mut file, &buf[..n])
-            .await
-            .map_err(|e| BackendError::Internal(format!("write: {e}")))?;
-        total += n as u64;
-    }
-
-    let hash: [u8; 32] = hasher.finalize().into();
-    Ok((total, hash))
 }
 
 /// Validate a manifest (small CBOR envelope, no payload).

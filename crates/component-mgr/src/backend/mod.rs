@@ -109,8 +109,6 @@ pub struct ComponentBackend<D: BlockDevice + Send + 'static> {
     node_coordinator: Option<Arc<machine_mgr::node_update::NodeCoordinator>>,
     manifest_provider: Arc<dyn ManifestProvider>,
     packages: Mutex<HashMap<String, StoredPackage>>,
-    manifests: Mutex<HashMap<String, StoredManifest>>,
-    payloads: Mutex<HashMap<String, StoredPayload>>,
     /// Records every uploaded file_id's storage location for later
     /// per-part re-verification (SOVDd `/executions{verify}`). Manifest
     /// uploads point at the in-memory `packages` entry; detached
@@ -442,8 +440,6 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             manifest_provider,
             packages: Mutex::new(HashMap::new()),
             uploaded_parts: Mutex::new(HashMap::new()),
-            manifests: Mutex::new(HashMap::new()),
-            payloads: Mutex::new(HashMap::new()),
             flash_session: Mutex::new(None),
             flash_transfer: Mutex::new(None),
             install_source: Mutex::new(None),
