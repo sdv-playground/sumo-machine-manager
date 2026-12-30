@@ -103,7 +103,8 @@ pub trait BankActivator: Send + Sync {
 
 /// How long the engine waits for a status question: [`HeldContent::running`],
 /// and [`HeldContent::report`] together with the `running` asked right before
-/// it, one after the other.
+/// it, one after the other. `running` is given the first third of it
+/// ([`HeldCallContext::for_running`]).
 pub const HELD_STATUS_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long the engine waits for [`HeldContent::holds`], per part: the
@@ -122,7 +123,8 @@ pub const HELD_STORE_MANIFEST_LIMIT: Duration = HELD_HOLDS_LIMIT;
 pub const HELD_OPERATION_LIMIT: Duration = Duration::from_secs(45 * 60);
 
 /// What a caller tells the component with each call of [`HeldContent`] and
-/// [`OwnSwitch`]: until when it waits for the answer.
+/// [`OwnSwitch`]: until when it waits for the answer; for `running`, until when
+/// the call may take ([`Self::for_running`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldCallContext {
     deadline: Option<Instant>,
@@ -149,6 +151,16 @@ impl HeldCallContext {
     pub fn remaining(&self) -> Option<Duration> {
         self.deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// What `running` gets of a status question: the first third of the time
+    /// left, whether or not a [`HeldContent::report`] comes after it. The rest
+    /// is the report's, so a component slow to say which bank it runs leaves
+    /// time for it, and one that is silent is found out early.
+    pub fn for_running(self) -> Self {
+        Self {
+            deadline: self.remaining().map(|left| Instant::now() + left / 3),
+        }
     }
 }
 
@@ -191,7 +203,8 @@ pub trait HeldContent: Send + Sync {
     /// not by reading the device, and says `Unavailable` promptly when the
     /// component cannot be asked, during an activation included. Limit:
     /// [`HELD_STATUS_LIMIT`], which of a two-bank component also covers the
-    /// [`Self::running`] asked right before it: both get the same deadline.
+    /// [`Self::running`] asked right before it: this gets what is left of it,
+    /// two thirds at least when `running` kept to its share.
     fn report(&self, ctx: HeldCallContext) -> Result<HeldReport, HeldContentError>;
 
     /// Store the signed manifest of the update just written (the envelope the
@@ -224,7 +237,7 @@ pub trait HeldContent: Send + Sync {
     /// The bank the component reports it runs; `None`: it does not say. Read
     /// by status polls (cached like [`Self::report`]), before an update is
     /// staged, executed or committed, and at start. Limit:
-    /// [`HELD_STATUS_LIMIT`].
+    /// [`HELD_STATUS_LIMIT`], of which `ctx` gives the first third.
     ///
     /// A manager-switched component with two banks answers it: an update is
     /// refused while it gives no answer, and a trial is committed only when it
@@ -249,7 +262,7 @@ pub trait OwnSwitch: Send + Sync {
     /// The bank the component runs now. Read by status polls (cached like
     /// [`HeldContent::report`]), before an update is staged or committed, and
     /// at start; when it cannot be asked at start, the first answer after it
-    /// settles the trial. Limit: [`HELD_STATUS_LIMIT`].
+    /// settles the trial. Limit: as for [`HeldContent::running`].
     fn running(&self, ctx: HeldCallContext) -> Result<Bank, HeldContentError>;
 
     /// Make the component run `to`. `Ok`: it runs `to` now. `Err`: it does

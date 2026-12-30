@@ -1976,7 +1976,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let (running, report) = query
             .ask(Call::Report, move |content, ctx| {
                 let running = if two_banks {
-                    content.running(ctx)?
+                    content.running(ctx.for_running())?
                 } else {
                     None
                 };

@@ -1668,7 +1668,7 @@ fn a_call_given_up_for_its_late_turn_does_not_refuse_the_next() {
 
 /// The component is told until when the engine waits: at most the call's limit
 /// from when the engine was asked, however late the call's turn came. A
-/// question of two calls gives both the same instant.
+/// question of two calls divides its time between them.
 #[test]
 fn each_call_is_given_the_instant_its_caller_stops_waiting() {
     let node = Node::new("own-deadlines");
@@ -1703,9 +1703,16 @@ fn each_call_is_given_the_instant_its_caller_stops_waiting() {
         assert!(left <= limit && left > limit / 2, "{call}: {left:?}");
     }
     p.held_report().unwrap().unwrap();
-    let ((_, running), (left, report)) = (last("running"), last("report"));
-    assert_eq!(running, report);
+    // Of the one question `running` has the first third, `report` the rest.
+    let share = |left: Duration| left <= limits.status / 3 && left > limits.status / 6;
+    let ((running, ends), (left, deadline)) = (last("running"), last("report"));
+    assert!(share(running), "{running:?}");
+    assert!(ends + limits.status / 2 < deadline);
     assert!(left <= limits.status && left > limits.status / 2);
+    // Asked alone it has no more.
+    p.own_running_bank().unwrap().unwrap();
+    let (running, _) = last("running");
+    assert!(share(running), "{running:?}");
 
     // Its turn came when half of its limit was over.
     const LIMIT: Duration = Duration::from_secs(2);

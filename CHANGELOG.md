@@ -116,7 +116,8 @@ what a consumer has to touch when it moves its pin.
     `store_manifest`, `switch`, `commit` and `rollback` do not wait for a `report` or `running`;
   - **BREAKING (implementors of `HeldContent` / `OwnSwitch`):** every call takes a
     `HeldCallContext` as its last argument: the instant the engine stops waiting, the time the call
-    waited for its turn included (`deadline()`, `remaining()`; `None`: no limit).
+    waited for its turn included (`deadline()`, `remaining()`; `None`: no limit). `running` gets
+    the first third of its question's time (`for_running()`); the rest is for the `report` after it.
     Migration: add `ctx: HeldCallContext` to `holds`, `report`, `store_manifest`, `running`,
     `switch(to)`, `commit` and `rollback`, and bound the call by `ctx.remaining()`, not by an own
     clock; a direct caller passes `HeldCallContext::UNLIMITED` or `HeldCallContext::until(instant)`;

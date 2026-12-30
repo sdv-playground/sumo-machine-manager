@@ -769,7 +769,9 @@ thread and waits a limited time: `running` and `report` 10 s, one after the othe
 (`with_held_query_limit`), `holds` 120 s per part, `store_manifest` 120 s, `switch`, `commit` and
 `rollback` 45 min. The defaults are constants of the contract (`machine_contract::HELD_*_LIMIT`).
 Each call gets the very instant the engine stops waiting (`HeldCallContext`), counted from when the
-call was queued, so that a component whose turn came late knows how little time is left. It derives
+call was queued, so that a component whose turn came late knows how little time is left; `running`
+gets the end of the first third of that time (`HeldCallContext::for_running`), so that it cannot
+use up what the `report` after it needs. The component derives
 its own bound from that and ends a call itself, before the engine gives it
 up, with `HeldContentError::NotInTime`, which the engine treats as its own overrun. An overrun fails
 what the engine was doing with an error that names the call and the limit; the call may still be

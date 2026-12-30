@@ -328,14 +328,16 @@ impl HeldContent for HeldQuery {
     }
 
     fn running(&self, _: HeldCallContext) -> Result<Option<Bank>, HeldContentError> {
-        self.ask(Call::Running, |c, ctx| c.running(ctx))
+        self.ask(Call::Running, |c, ctx| c.running(ctx.for_running()))
     }
 }
 
 /// As for [`HeldContent`].
 impl OwnSwitch for HeldQuery {
     fn running(&self, _: HeldCallContext) -> Result<Bank, HeldContentError> {
-        self.ask(Call::Running, |c, ctx| switch_of(c)?.running(ctx))
+        self.ask(Call::Running, |c, ctx| {
+            switch_of(c)?.running(ctx.for_running())
+        })
     }
 
     fn switch(&self, to: Bank, _: HeldCallContext) -> Result<(), HeldContentError> {
