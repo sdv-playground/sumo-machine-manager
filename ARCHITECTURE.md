@@ -844,26 +844,39 @@ content itself is an ordinary A/B member of the node: the same row, the same arm
 for all. The component does four things: its activator writes the bank it does not run,
 `store_manifest` stores the manifest there, `report` says what both banks hold, and `running()`
 says which bank it runs. It is never told to switch, commit or roll back. The activator's reset
-kind is `RequiresEcuReset`.
+kind must be `RequiresEcuReset`, since the node restart is the switch: `component-factory` refuses
+another one, as it refuses such a component without a boot selector or without rollback.
 
 | Step | What happens |
 |---|---|
-| First contact | No row in the vector: the bank `running()` names is adopted as NV's committed bank, with the first answer (`ota::adopt_reported_bank`). Nothing is staged, sealed or committed in the vector, and `seed_selector` passes the component over until it has a row. Not adopted: a bank this node installed an update into (a first trial that was rolled back and is still running) |
-| Manifest upload | `running()` is asked; no answer refuses the update (503). It must be NV's committed bank, else the update is refused with an error that names both (400): with a row, NV does not follow the component |
-| Execute | Part of the node arming. Refused when the component runs the target. NV install (in trial), activator on the bank dir, `store_manifest`, the row staged; then the one seal for all members, and only then do the payload files go. An error of any member arms nothing, and every update stays prepared. The transfer is `AwaitingReboot` |
+| First contact | No row in the vector: the bank `running()` names is adopted as NV's committed bank, with the first answer (`ota::adopt_reported_bank`). Nothing is staged, sealed or committed in the vector, and `seed_selector` passes the component over until it has a row. Adopted only while there is no row, NV is committed and no update is staged for that bank (the next upload forgets such an update, then adopts) |
+| Manifest upload | `running()` is asked; no answer refuses the update (503), and so does an answer that names no bank (400: it cannot be updated). With a row, NV does not follow the component: when it runs another bank than its row says, the update is refused (400) with an error that names both; a node restart starts the one its row says |
+| Execute, before the arming | Refused when the component runs the target. Without a committed row, one is written and committed at NV's committed bank (`BankProvider::ensure_committed_row`), the other rows unchanged, before the vector's seal is held and before any member is installed. When it cannot be (a trial stands, the vector cannot be written) the execute is refused, NV unchanged and nothing armed. The row stays when the execute fails later |
+| Execute | Part of the node arming. NV install (in trial), activator on the bank dir, `store_manifest`, the row staged; then the one seal for all members, and only then do the payload files go. An error of any member arms nothing, and every update stays prepared. The transfer is `AwaitingReboot` |
 | Node restart | The component starts on the bank its row names. The engine does not check that here: the trial stands until a verdict |
 | Commit | Before anything is committed, `running()` must be the trial bank. The other bank or no answer refuses the whole verdict (409) with an error that names the component, the trial bank and the bank reported (or "no answer"): no member is committed, the trial stays, nothing is rolled back by itself. Asked once for the verdict, so a component that goes silent after its answer does not split it |
-| Rollback | Never refused for the component's answer. The vector and NV go back with the other members; after its first update that is no row again, and NV on the adopted bank. The node restart makes it run that bank |
+| Rollback | Never refused for the component's answer. The vector and NV go back with the other members, after its first update too: that one's committed row names the bank it had. The node restart makes it run that bank |
 | Restart before the execute | As for a self-switching component: `needs` is `["manifest"]` |
 
 `banks` reports `running()` as the active bank, so between the execute and the restart `active` is
 still the old bank, `inactive` the one with the update, and `in_trial` and `pending_reset` are
 true. When the component does not say, or cannot be asked, `active` is the bank its row names. It is
-not updated in place, and no file is copied between its bank dirs.
+not updated in place, and no file is copied between its bank dirs. When it says which bank it runs
+and not what the banks hold, the armed bank is still `inactive`, with its update and no images.
 
-A rollback restores the vector's committed copy, so there must be one: the rows the seed commits
-for the node's other members give it. On a node whose vector has never been committed the first
-trial of a manager-switched component can be committed but not rolled back.
+Every trial has a committed row to end on, the first one and that of a node's only member included.
+What a cut leaves, by where it falls:
+
+| Cut | Next start |
+|---|---|
+| Between the seal and the commit of the first row | The row names NV's committed bank; the seed completes the commit |
+| After the NV install, before the arming's seal (content or manifest written or not) | The row is still the old bank's: `ota::settle_ended_trial` rolls NV back. The other bank's content is overwritten by the next update |
+| After the seal, before the restart is recorded as owed | In trial. When the boot stage ends it, the row is the old bank's again and NV is rolled back |
+| In a rollback, between the vector and NV | NV is rolled back |
+
+NV in trial with no row at all is not left by any of these. A record from before rows were committed
+first can hold it: the start rolls NV back (`ota::settle_trial_without_row`, only for a
+manager-switched component; for another one a missing row says nothing about its trial).
 
 **Read-only components.** A component spec with `updates: false` (default `true`) is listed and
 read as any other — its data, identity DIDs and `x-ota-installed-manifest` come from its bank

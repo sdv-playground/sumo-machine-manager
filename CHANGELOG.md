@@ -62,15 +62,22 @@ what a consumer has to touch when it moves its pin.
   row of the node's boot vector, armed, committed and rolled back with the other members; the
   switch is the node restart. It says which bank it runs with the new `HeldContent::running()`
   (default: the answer of `switch()`, `None` without one):
-  - an update is refused when it does not run the committed bank (the error names both) or gives no
-    answer. At the execute the signed manifest is stored before the row is sealed, and the payload
+  - an update is refused when it does not run the committed bank (the error names both), gives no
+    answer (503), or answers without naming a bank (400). At the execute the signed manifest is stored before the row is sealed, and the payload
     files go after the seal;
   - a node commit is refused (409) for every member unless it reports the trial bank; the trial
     stays until a verdict. A rollback is not refused for it;
   - without a row, the bank it reports is NV's committed one and nothing is written to the vector:
-    the start-up seed passes it over, its first update adds the row, and a rollback of that
-    removes it again;
-  - `component-factory` refuses it without a boot selector or without rollback.
+    the start-up seed passes it over. The execute of its first update commits a row naming that
+    bank before anything is installed, so a rollback, or a cut, ends there; it is refused when the
+    row cannot be committed;
+  - `component-factory` refuses it without a boot selector, without rollback, or when its
+    activator's reset kind is not `RequiresEcuReset`;
+  - a host that builds its components itself calls `ota::settle_trial_without_row` for such a
+    component after `ota::settle_ended_trial`. A `BankProvider` that wraps another forwards the new
+    `ensure_committed_row` (default: nothing to do), a `Component` that wraps another the new
+    `end_preflight` (default: nothing kept), and an `ArmingMember` built by hand has the new field
+    `ready`.
 - machine-contract / machine-mgr / component-mgr / component-factory: the signed manifest of an
   update of such a component is stored with its content, and is what the bank is reported by:
   - the uploaded envelope is kept beside the staging record (`<set>/staging-<bank>.suit`) and
