@@ -70,8 +70,9 @@ pub use bank_activator::{
     HeldManifest, HeldManifestState, HeldPart, HeldParts, HeldReport, OwnSwitch,
 };
 pub use bank_provider::{
-    BankContents, BankError, BankProvider, BanksReport, ComponentBanks, FirmwareIdentity,
-    InstalledFile, InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
+    BankContents, BankError, BankProvider, BankSelection, BanksReport, ComponentBanks,
+    FirmwareIdentity, InstalledFile, InstalledFirmware, RequiredPart, SelectorRow, StagedPart,
+    StagingHandle, StagingRecord,
 };
 pub use deactivator::{DeactivateError, DeactivateOutcome, Deactivator};
 pub use floor_sink::{FloorSink, NoopFloorSink};

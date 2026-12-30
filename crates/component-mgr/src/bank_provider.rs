@@ -30,8 +30,9 @@ use nv_store::store::NvStore;
 use nv_store::types::{Bank, BankSet};
 
 use machine_mgr::bank_provider::{
-    BankContents, BankError, BankProvider, BanksReport, ComponentBanks, FirmwareIdentity,
-    InstalledFile, InstalledFirmware, RequiredPart, StagedPart, StagingHandle, StagingRecord,
+    BankContents, BankError, BankProvider, BankSelection, BanksReport, ComponentBanks,
+    FirmwareIdentity, InstalledFile, InstalledFirmware, RequiredPart, SelectorRow, StagedPart,
+    StagingHandle, StagingRecord,
 };
 use machine_mgr::{
     HeldBank, HeldBanks, HeldContent, HeldContentError, HeldManifest, HeldManifestState, HeldParts,
@@ -1647,6 +1648,30 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         !self.single_bank && self.held.is_some() && self.own_switch().is_none()
     }
 
+    /// The boot vector's row of a component the manager switches, and the bank
+    /// it runs by its `answer`. A booted copy of the vector that failed its
+    /// check has no row; then it is the committed copy's, which starts next.
+    fn selection(&self, answer: &HeldAnswer) -> Option<BankSelection> {
+        let sel = self.selector.as_ref().filter(|_| self.manager_switched())?;
+        let selector = {
+            let sel = sel.read().expect("selector poisoned");
+            sel.entry(&self.component_id)
+                .or_else(|| sel.committed_entry(&self.component_id))
+                .map(|row| SelectorRow {
+                    bank: row.bank,
+                    trial: sel.component_in_trial(&self.component_id),
+                })
+        };
+        let running = match (answer.running, &answer.report) {
+            (Some(running), _) => Ok(running),
+            (None, Err(e)) => Err(e.clone()),
+            (None, Ok(_)) => Err(HeldContentError::Unavailable(
+                "it does not say which bank it runs".into(),
+            )),
+        };
+        Some(BankSelection { selector, running })
+    }
+
     /// First adoption of a component the manager switches, with any answer it
     /// gives: while neither copy of the boot vector has a row for it, the bank
     /// it reports it runs is NV's committed one
@@ -3010,6 +3035,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         let answer = self.held_answer();
         Some(BanksReport {
             held: answer.as_ref().map(|a| a.held.clone()),
+            selection: answer.as_ref().and_then(|a| self.selection(a)),
             banks: self.banks_with(self.reset_kind(), answer)?,
         })
     }

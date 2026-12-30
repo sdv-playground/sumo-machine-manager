@@ -59,6 +59,7 @@ pub trait Component: Send + Sync {
             held: self
                 .held_report()
                 .map(|report| report.map(|r| r.map_banks(HeldBank::unverified))),
+            selection: None,
         })
     }
 

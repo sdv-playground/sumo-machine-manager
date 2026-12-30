@@ -20,8 +20,8 @@ use machine_mgr::system_bank_state::{
     Outcome, Reason, Resolution, SelectorError, SharedSystemBankState,
 };
 use machine_mgr::{
-    BankContents, Component, FlashId, FlashState, HeldBank, HeldManifestState, ImageEntry, Machine,
-    MachineError,
+    BankContents, Component, FlashId, FlashState, HeldBank, HeldContentError, HeldManifestState,
+    ImageEntry, Machine, MachineError, SelectorRow,
 };
 use nv_store::types::Bank;
 use sovd_api::state::WaitingVerdict;
@@ -301,6 +301,57 @@ pub(crate) struct ComponentBanksResponse {
     /// refused. Only `/v1` carries it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<String>>,
+    /// Present for a component with two banks that holds its content itself
+    /// and is switched by the node: its row of the boot vector, `null` before
+    /// its first update. Only `/v1` carries it.
+    // `Some(None)` is the `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<SelectorRowResponse>)]
+    pub selector: Option<Option<SelectorRowResponse>>,
+    /// Present with `selector`: the bank the component itself says it runs,
+    /// `{"bank": "A"}`, or `{"unavailable": <why>}` when it does not say.
+    /// Only `/v1` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<RunningBankResponse>,
+}
+
+/// A component's row of the boot vector: the bank the next node restart
+/// starts it on.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct SelectorRowResponse {
+    #[schema(value_type = String)]
+    pub bank: Bank,
+    /// `trial` = it awaits the node verdict; `committed` = it does not.
+    #[schema(value_type = String)]
+    pub state: &'static str,
+}
+
+impl From<SelectorRow> for SelectorRowResponse {
+    fn from(row: SelectorRow) -> Self {
+        Self {
+            bank: row.bank,
+            state: if row.trial { "trial" } else { "committed" },
+        }
+    }
+}
+
+/// The bank a component says it runs, or why it does not say: one of the two.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct RunningBankResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub bank: Option<Bank>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+impl From<Result<Bank, HeldContentError>> for RunningBankResponse {
+    fn from(running: Result<Bank, HeldContentError>) -> Self {
+        Self {
+            bank: running.as_ref().ok().copied(),
+            unavailable: running.err().map(|e| e.to_string()),
+        }
+    }
 }
 
 /// What one bank holds, by part name: as its installed manifest records it,
@@ -468,9 +519,15 @@ fn component_banks(tree: Tree, machine: &dyn Machine) -> Vec<ComponentBanksRespo
                 pending_reset: b.pending_reset,
                 content: None,
                 needs: None,
+                selector: None,
+                running: None,
             };
             if tree == Tree::V1 {
                 entry.needs = c.staged_needs();
+                if let Some(selection) = report.selection {
+                    entry.selector = Some(selection.selector.map(Into::into));
+                    entry.running = Some(selection.running.into());
+                }
                 entry.content = report.held.map(|held| match held {
                     Ok(held) => {
                         entry.active.take_held(held.active);

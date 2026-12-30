@@ -71,6 +71,10 @@ what a consumer has to touch when it moves its pin.
     the start-up seed passes it over. The execute of its first update commits a row naming that
     bank before anything is installed, so a rollback, or a cut, ends there; it is refused when the
     row cannot be committed;
+  - on `/v1`, its `x-update-state` entry carries `selector`, its row of the boot vector (`bank`,
+    `state` `committed` or `trial`; `null` without a row), and `running`, the bank it reports it
+    runs or why it does not say. A `BanksReport` literal has the new field `selection` (`None` for
+    any other component);
   - `component-factory` refuses it without a boot selector, without rollback, or when its
     activator's reset kind is not `RequiresEcuReset`;
   - a host that builds its components itself calls `ota::settle_trial_without_row` for such a

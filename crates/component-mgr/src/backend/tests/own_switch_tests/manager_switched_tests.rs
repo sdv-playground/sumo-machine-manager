@@ -4,6 +4,7 @@
 // vector, sealed, committed and rolled back with the other members'; the
 // switch is the node restart.
 // ===========================================================================
+use super::super::single_bank_steps_tests::update_state_entry_of;
 use super::*;
 use machine_mgr::node_update::NodeCoordinator;
 use machine_mgr::system_bank_state::Reason;
@@ -865,8 +866,14 @@ async fn a_component_with_only_a_committed_row_is_not_adopted() {
     start_on_files(&mut node, &signer, "boot-2");
     assert_eq!(vector_row(&node), (None, Some(Bank::A)));
     let b = managed_nad(&node, &managed, "boot-2");
-    b.bank_provider().banks().unwrap();
+    let selection = b.bank_provider().banks_report().unwrap().selection.unwrap();
 
+    let committed = machine_mgr::SelectorRow {
+        bank: Bank::A,
+        trial: false,
+    };
+    assert_eq!(selection.selector, Some(committed), "the row that is left");
+    assert_eq!(selection.running, Ok(Bank::B));
     assert_eq!(row(&node), (Bank::A, true), "back, and B not adopted");
     let mut machine = machine_mgr::MachineRegistry::builder(b.entity_info.clone())
         .with_shared_selector(node.selector.clone())
@@ -968,6 +975,74 @@ async fn it_is_not_seeded_and_not_updated_in_place() {
         b.staged_needs(),
         Some(vec!["kernel".into(), "rootfs".into()])
     );
+}
+
+/// The status names the row and the bank it runs side by side, from its first
+/// contact to a rollback; no other component's status has these members.
+#[tokio::test]
+async fn the_status_names_the_row_and_the_bank_it_runs() {
+    let trial_b = serde_json::json!({ "bank": "B", "state": "trial" });
+    let committed_a = serde_json::json!({ "bank": "A", "state": "committed" });
+    let runs = |bank: &str| serde_json::json!({ "bank": bank });
+    let down = serde_json::json!({ "unavailable": "component unavailable: link down" });
+    let entry = |b: &Backend| update_state_entry_of(component(b));
+    let mut node = node("mgr-selector");
+    let managed = Managed::new(&[KERNEL]);
+
+    let b = managed_nad(&node, &managed, "boot-1");
+    let e = entry(&b).await;
+    assert!(e.as_object().unwrap().contains_key("selector"), "{e}");
+    assert_eq!((&e["selector"], &e["running"]), (&().into(), &runs("A")));
+
+    let vm1 = prepare_vm1(&node).await;
+    prepare(&b).await;
+    vm1.finalize_flash().await.unwrap();
+    let e = entry(&b).await;
+    assert_eq!((&e["selector"], &e["running"]), (&trial_b, &runs("A")));
+    let e = entry(&vm1).await;
+    let members = e.as_object().unwrap();
+    assert!(!members.contains_key("selector") && !members.contains_key("running"));
+    drop((b, vm1));
+
+    start(&mut node, "boot-2");
+    managed.device.run(Bank::B);
+    let p = Arc::new(provider(&node, &managed, "boot-2"));
+    let b = nad_with(&node, p.clone());
+    let e = entry(&b).await;
+    assert_eq!((&e["selector"], &e["running"]), (&trial_b, &runs("B")));
+
+    // It does not answer, or not which bank it runs.
+    managed.device.set_fails(Some(Fails::Running));
+    p.age_held_answer(Duration::from_secs(6));
+    let e = entry(&b).await;
+    assert_eq!((&e["selector"], &e["running"]), (&trial_b, &down));
+    managed.device.set_fails(None);
+    *managed.says.lock().unwrap() = Says::Nothing;
+    p.age_held_answer(Duration::from_secs(6));
+    let e = entry(&b).await;
+    assert_eq!(e["selector"], trial_b);
+    let why = e["running"]["unavailable"].as_str().unwrap();
+    assert!(why.contains("does not say which bank it runs"), "{why}");
+    *managed.says.lock().unwrap() = Says::Runs;
+    p.age_held_answer(Duration::from_secs(6));
+
+    let out = verdict(&node, &[component(&b)], Verdict::Rollback).await;
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let e = entry(&b).await;
+    assert_eq!((&e["selector"], &e["running"]), (&committed_a, &runs("B")));
+    drop(b);
+
+    start(&mut node, "boot-3");
+    managed.device.run(Bank::A);
+    let b = managed_nad(&node, &managed, "boot-3");
+    let e = entry(&b).await;
+    assert_eq!((&e["selector"], &e["running"]), (&committed_a, &runs("A")));
+
+    // One that switches itself has no row.
+    let own_node = Node::new("own-no-selector");
+    let e = entry(&nad(&own_node, &Device::new(&[KERNEL]))).await;
+    let members = e.as_object().unwrap();
+    assert!(!members.contains_key("selector") && !members.contains_key("running"));
 }
 
 /// What is installed is answered for the bank it runs, before and after the

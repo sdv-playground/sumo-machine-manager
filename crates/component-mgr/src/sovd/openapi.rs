@@ -84,6 +84,8 @@ there."
         super::routes::ComponentBanksResponse,
         super::routes::BankContentsResponse,
         super::routes::BankImageResponse,
+        super::routes::SelectorRowResponse,
+        super::routes::RunningBankResponse,
         super::routes::ResolutionResponse,
         super::routes::HsmKeyEntry,
         super::routes::HsmKeysResponse,

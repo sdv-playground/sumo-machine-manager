@@ -1068,6 +1068,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                     Some(BanksReport {
                         banks,
                         held: Some(Ok(_)),
+                        ..
                     }) => banks.active.bank,
                     _ => self.serving_bank(),
                 };

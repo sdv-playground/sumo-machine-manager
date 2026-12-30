@@ -864,6 +864,8 @@ still the old bank, `inactive` the one with the update, and `in_trial` and `pend
 true. When the component does not say, or cannot be asked, `active` is the bank its row names. It is
 not updated in place, and no file is copied between its bank dirs. When it says which bank it runs
 and not what the banks hold, the armed bank is still `inactive`, with its update and no images.
+On `/v1` the entry also names the row (`selector`) and the bank the component runs (`running`) side
+by side, so that a client sees there whether they agree (`docs/sovd-vs-extensions.md`).
 
 Every trial has a committed row to end on, the first one and that of a node's only member included.
 What a cut leaves, by where it falls:

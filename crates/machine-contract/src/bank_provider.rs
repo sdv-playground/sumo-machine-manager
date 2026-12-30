@@ -200,6 +200,27 @@ pub struct BanksReport {
     /// What the component holds by its own report; an error when it could not
     /// be asked, `None` for one that does not hold its content itself.
     pub held: Option<Result<HeldBanks, HeldContentError>>,
+    /// Of a component the manager switches, `None` for any other.
+    pub selection: Option<BankSelection>,
+}
+
+/// The bank the node's boot vector names for a component the manager switches,
+/// and the one the component says it runs. They differ until the node restart
+/// after an execute or a rollback, and when the component did not follow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankSelection {
+    /// Its row; `None` before its first update.
+    pub selector: Option<SelectorRow>,
+    /// Of the same answer as [`BanksReport::held`].
+    pub running: Result<Bank, HeldContentError>,
+}
+
+/// A component's row of the boot vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectorRow {
+    pub bank: Bank,
+    /// It awaits its verdict; else it is committed.
+    pub trial: bool,
 }
 
 /// Errors from [`BankProvider`] operations.
@@ -529,6 +550,7 @@ pub trait BankProvider: Send + Sync {
             held: self
                 .held_report()
                 .map(|report| report.map(|r| r.map_banks(HeldBank::unverified))),
+            selection: None,
         })
     }
 

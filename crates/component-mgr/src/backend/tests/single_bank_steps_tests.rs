@@ -638,6 +638,13 @@ fn transfer_state(b: &ComponentBackend<FlakyDev>) -> FlashState {
 /// The component's entry in `/v1`'s `x-update-state`.
 async fn update_state_entry(b: ComponentBackend<FlakyDev>) -> serde_json::Value {
     let component = crate::component_adapter::ComponentAdapter::new(Arc::new(b));
+    update_state_entry_of(Arc::new(component)).await
+}
+
+/// [`update_state_entry`] of any component.
+pub(super) async fn update_state_entry_of(
+    component: Arc<dyn machine_mgr::Component>,
+) -> serde_json::Value {
     let machine = machine_mgr::MachineRegistry::builder(EntityInfo {
         id: "node".into(),
         name: "node".into(),
@@ -646,7 +653,7 @@ async fn update_state_entry(b: ComponentBackend<FlakyDev>) -> serde_json::Value 
         href: "/v1".into(),
         status: None,
     })
-    .with_arc(Arc::new(component))
+    .with_arc(component)
     .build()
     .unwrap();
     let data = crate::sovd::routes::UpdateStateData::new(

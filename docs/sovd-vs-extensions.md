@@ -128,6 +128,24 @@ restart, and the node verdict settles it. One with two banks that the node switc
 the other members, and its `active` is the bank it reports it runs: the old one until the restart.
 The node commit is refused (409), for every member, unless it reports the trial bank then.
 
+The entry of such a component, and of no other, also carries on `/v1` what the boot vector says and
+what the component says, side by side. `selector` is its row, `{"bank": "A"|"B", "state":
+"committed"|"trial"}`, or `null` while it has none (before its first update: nothing selects its
+bank yet). `running` is `{"bank": "A"|"B"}`, the bank the component reports it runs, or
+`{"unavailable": <why, a text for people>}` when it does not say. They agree when both name the same
+bank; that is for the client to compare:
+
+| `selector` | `running` | |
+|---|---|---|
+| `null` | `{"bank": "B"}` | not updated yet; it runs B |
+| `{"bank": "A", "state": "trial"}` | `{"bank": "B"}` | in trial and not followed: before the node restart, or the component did not start on its trial bank. A commit is refused |
+| `{"bank": "A", "state": "trial"}` | `{"bank": "A"}` | in trial and followed: a commit can be taken |
+| `{"bank": "B", "state": "committed"}` | `{"bank": "A"}` | rolled back, and it runs the other bank until the next node restart; or it did not start on its committed bank |
+| any | `{"unavailable": "…"}` | it does not say; `selector` is still the node's own record |
+
+`running` is of the same answer as `active`, `inactive` and `content`, and as old: at most 5 s, or
+30 s while the component is being asked anew. Reading it asks the component nothing more.
+
 A client that names its parts (`PUT …/bulk-data/{part_id}`, SOVDd's `receive_package_part`)
 has them taken by name: the part id is a manifest component's payload `uri` (`#kernel`), its
 on-medium name, or that name behind a `#`. A part the bank already holds is accepted with

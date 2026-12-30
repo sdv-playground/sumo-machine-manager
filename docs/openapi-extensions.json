@@ -950,6 +950,28 @@
           "pending_reset": {
             "type": "boolean",
             "description": "The newly installed content needs a node reset that has not happened\nyet: the component needs a node reset to apply an install, and its\nactive bank was sealed in the node boot that is still running. `false`\nwhen either boot id is unknown."
+          },
+          "running": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunningBankResponse",
+                "description": "Present with `selector`: the bank the component itself says it runs,\n`{\"bank\": \"A\"}`, or `{\"unavailable\": <why>}` when it does not say.\nOnly `/v1` carries it."
+              }
+            ]
+          },
+          "selector": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SelectorRowResponse",
+                "description": "Present for a component with two banks that holds its content itself\nand is switched by the node: its row of the boot vector, `null` before\nits first update. Only `/v1` carries it."
+              }
+            ]
           }
         }
       },
@@ -1149,6 +1171,41 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "RunningBankResponse": {
+        "type": "object",
+        "description": "The bank a component says it runs, or why it does not say: one of the two.",
+        "properties": {
+          "bank": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unavailable": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SelectorRowResponse": {
+        "type": "object",
+        "description": "A component's row of the boot vector: the bank the next node restart\nstarts it on.",
+        "required": [
+          "bank",
+          "state"
+        ],
+        "properties": {
+          "bank": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`trial` = it awaits the node verdict; `committed` = it does not."
           }
         }
       },
