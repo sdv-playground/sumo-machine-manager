@@ -804,6 +804,17 @@ no security floor (0), and that the digests and sizes the component itself repor
 names. The unit measures nothing: a component that reports what the manifest says, whatever it
 holds, reads `signed`.
 
+**Two banks: who switches.** A component behind a link can also be configured with two banks and
+rollback. Its `HeldContent` then decides which of two kinds it is. Both are supported, and a node
+can have both:
+
+| | Self-switching | Manager-switched |
+|---|---|---|
+| Selected by | `switch()` returns an `OwnSwitch` | `switch()` is `None` (the default), and the component answers `running()` |
+| Its bank is | its own, not in the boot vector | a row of the node's boot vector, which must exist (`component-factory` refuses it without a boot selector) |
+| The switch is | its `switch(target)`, in the execute | the node restart: whatever starts the component gives it the bank its row names |
+| Commit, rollback | its `commit()`, `rollback()`, then NV | the node's transaction, with the other members |
+
 **A component that switches itself.** When that `HeldContent` also has a `switch()`
 (`OwnSwitch`), the component is configured with two banks and rollback, and is an A/B component
 whose switch, commit and rollback are its own work. NV records its trial (`committed`) as for
@@ -821,6 +832,38 @@ any A/B component; the boot vector has no row for it, and its provider is given 
 `banks` reports `running()` as the active bank, cached with the report; when the component cannot
 be asked, NV's active bank and `content: "unavailable"`. `run_verdict` holds the vector's commit
 only when a member is on the vector, and `seed_selector` passes such a component over.
+
+Known open: a bank nobody gave a verdict for can become the committed one. A component found on the
+other bank than NV's while NV is committed is followed at the next update, and nothing tells a bank
+put there on purpose from one whose trial NV has already ended (a `switch` that took effect after
+the engine had recorded it as failed). The fix is parked on branch
+`park/self-switch-unverdicted-bank`. A manager-switched component is not followed so.
+
+**A component the manager switches.** Without a `switch()` a two-bank component that holds its
+content itself is an ordinary A/B member of the node: the same row, the same arming, one verdict
+for all. The component does four things: its activator writes the bank it does not run,
+`store_manifest` stores the manifest there, `report` says what both banks hold, and `running()`
+says which bank it runs. It is never told to switch, commit or roll back. The activator's reset
+kind is `RequiresEcuReset`.
+
+| Step | What happens |
+|---|---|
+| First contact | No row in the vector: the bank `running()` names is adopted as NV's committed bank, with the first answer (`ota::adopt_reported_bank`). Nothing is staged, sealed or committed in the vector, and `seed_selector` passes the component over until it has a row. Not adopted: a bank this node installed an update into (a first trial that was rolled back and is still running) |
+| Manifest upload | `running()` is asked; no answer refuses the update (503). It must be NV's committed bank, else the update is refused with an error that names both (400): with a row, NV does not follow the component |
+| Execute | Part of the node arming. Refused when the component runs the target. NV install (in trial), activator on the bank dir, `store_manifest`, the row staged; then the one seal for all members, and only then do the payload files go. An error of any member arms nothing, and every update stays prepared. The transfer is `AwaitingReboot` |
+| Node restart | The component starts on the bank its row names. The engine does not check that here: the trial stands until a verdict |
+| Commit | Before anything is committed, `running()` must be the trial bank. The other bank or no answer refuses the whole verdict (409) with an error that names the component, the trial bank and the bank reported (or "no answer"): no member is committed, the trial stays, nothing is rolled back by itself. Asked once for the verdict, so a component that goes silent after its answer does not split it |
+| Rollback | Never refused for the component's answer. The vector and NV go back with the other members; after its first update that is no row again, and NV on the adopted bank. The node restart makes it run that bank |
+| Restart before the execute | As for a self-switching component: `needs` is `["manifest"]` |
+
+`banks` reports `running()` as the active bank, so between the execute and the restart `active` is
+still the old bank, `inactive` the one with the update, and `in_trial` and `pending_reset` are
+true. When the component does not say, or cannot be asked, `active` is the bank its row names. It is
+not updated in place, and no file is copied between its bank dirs.
+
+A rollback restores the vector's committed copy, so there must be one: the rows the seed commits
+for the node's other members give it. On a node whose vector has never been committed the first
+trial of a manager-switched component can be committed but not rolled back.
 
 **Read-only components.** A component spec with `updates: false` (default `true`) is listed and
 read as any other — its data, identity DIDs and `x-ota-installed-manifest` come from its bank

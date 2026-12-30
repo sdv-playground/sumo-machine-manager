@@ -55,8 +55,22 @@ what a consumer has to touch when it moves its pin.
     (no part that is there is sent again). A manifest with a part named `manifest` is refused for
     a component that holds its content itself.
 
-  Held content without a switch stays honoured on a single bank only. `component-factory` refuses
-  a component with a switch that is configured with one bank or without rollback.
+  `component-factory` refuses a component with a switch that is configured with one bank or
+  without rollback.
+- machine-contract / machine-mgr / component-mgr / component-factory: a component that holds its
+  content itself, has two banks and no switch of its own is switched by the manager. Its bank is a
+  row of the node's boot vector, armed, committed and rolled back with the other members; the
+  switch is the node restart. It says which bank it runs with the new `HeldContent::running()`
+  (default: the answer of `switch()`, `None` without one):
+  - an update is refused when it does not run the committed bank (the error names both) or gives no
+    answer. At the execute the signed manifest is stored before the row is sealed, and the payload
+    files go after the seal;
+  - a node commit is refused (409) for every member unless it reports the trial bank; the trial
+    stays until a verdict. A rollback is not refused for it;
+  - without a row, the bank it reports is NV's committed one and nothing is written to the vector:
+    the start-up seed passes it over, its first update adds the row, and a rollback of that
+    removes it again;
+  - `component-factory` refuses it without a boot selector or without rollback.
 - machine-contract / machine-mgr / component-mgr / component-factory: the signed manifest of an
   update of such a component is stored with its content, and is what the bank is reported by:
   - the uploaded envelope is kept beside the staging record (`<set>/staging-<bank>.suit`) and
@@ -105,7 +119,9 @@ what a consumer has to touch when it moves its pin.
   while empty, and a record without it reads as empty). A type wrapping a `BankActivator`, `BankProvider` or `Component`
   must forward the new defaulted methods (`held_content`; `held_content`, `held_report`,
   `banks_report`, `own_running_bank` and `keep_manifest`; `held_report`, `banks_report`,
-  `staged_needs` and `owns_switch`), or the opt-in is lost. A `HeldReport` literal has two new
+  `staged_needs`, `owns_switch` and `manager_switched`), or the opt-in is lost; one wrapping a
+  `HeldContent` forwards `switch` and `running`. `BankProvider::own_running_bank` answers for every
+  two-bank component that holds its content itself. A `HeldReport` literal has two new
   fields, `active_manifest` and `inactive_manifest` (`..Default::default()`). A host that builds
   an `IvdBankProvider` for such a component itself gives it the trust anchors
   (`with_manifest_provider`), or its signed manifests read `invalid`. Removed, with no caller but

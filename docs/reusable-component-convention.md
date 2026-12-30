@@ -56,8 +56,8 @@ Five synchronous traits plus the value types they name:
 |---|---|---|
 | `BankProvider` | `BankError`, `FirmwareIdentity`, `InstalledFile`, `InstalledFirmware` | Every bank touch: stage, seal, read-back, activate, commit, rollback |
 | `BankActivator` | `BankActivatorError` | The platform-specific "make this staged dir active" step |
-| `HeldContent` | `HeldContentError`, `HeldPart`, `HeldParts`, `HeldReport`, `HeldManifest`, `HeldBanks`, `HeldBank`, `HeldManifestState` | Optional, from `BankActivator::held_content`: a component that holds its content itself answers for it |
-| `OwnSwitch` | — | Optional, from `HeldContent::switch`: such a component also switches, commits and rolls back between its two banks itself |
+| `HeldContent` | `HeldContentError`, `HeldPart`, `HeldParts`, `HeldReport`, `HeldManifest`, `HeldBanks`, `HeldBank`, `HeldManifestState` | Optional, from `BankActivator::held_content`: a component that holds its content itself answers for it. With two banks and no `switch` it is manager-switched: a row of the node's boot vector, and it says which bank it runs (`running`) |
+| `OwnSwitch` | — | Optional, from `HeldContent::switch`: such a component is self-switching: it also switches, commits and rolls back between its two banks itself |
 | `Deactivator` | `DeactivateError`, `DeactivateOutcome` | Admin-state disable for components that support it |
 | `ResetKind` | — | What kind of reset makes the activated bank actually run |
 

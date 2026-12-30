@@ -109,8 +109,8 @@ still being staged) and, when the executor was told it, the client's `update_id`
 
 On `/v1` an entry can carry two more members. `needs` is present while an update is staged:
 the names of its parts still to be sent, empty when everything is there. It is absent after a
-restart in the middle of an upload; the client sends the manifest again. For a component that
-switches between its banks itself, `["manifest"]` says the same of a complete upload that was not
+restart in the middle of an upload; the client sends the manifest again. For a component with two
+banks that holds its content itself, `["manifest"]` says the same of a complete upload that was not
 executed before a restart; its execute is refused until then. The name is reserved: a manifest
 with a part `manifest` is refused for a component that holds its content itself. `content` is present
 for a component that holds its content itself: `component` means `active` and `inactive` are
@@ -124,7 +124,9 @@ those parts),
 names no part or does not match the bank; no images are listed),
 and with the first two `version`, its version label, when it has one. A component that
 also switches between its banks itself is in trial as soon as its update is executed: it owes no
-restart, and the node verdict settles it.
+restart, and the node verdict settles it. One with two banks that the node switches is armed with
+the other members, and its `active` is the bank it reports it runs: the old one until the restart.
+The node commit is refused (409), for every member, unless it reports the trial bank then.
 
 A client that names its parts (`PUT …/bulk-data/{part_id}`, SOVDd's `receive_package_part`)
 has them taken by name: the part id is a manifest component's payload `uri` (`#kernel`), its
