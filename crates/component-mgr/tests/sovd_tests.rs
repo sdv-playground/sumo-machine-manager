@@ -2568,6 +2568,7 @@ impl machine_mgr::Component for CountingMember {
 #[cfg(feature = "legacy-tree")]
 struct VerdictNode {
     router: axum::Router,
+    state: sovd_api::AppState,
     machine: Arc<dyn machine_mgr::Machine>,
     backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
     members: HashMap<String, Arc<CountingMember>>,
@@ -2652,10 +2653,11 @@ impl VerdictNode {
             component_mgr::sovd::routes::UpdateStateData::new(coord, machine.clone()),
         ));
         let router = sovd_api::create_router(state.clone()).merge(
-            component_mgr::sovd::routes::node_verdict_router(machine.clone(), state),
+            component_mgr::sovd::routes::node_verdict_router(machine.clone(), state.clone()),
         );
         Self {
             router,
+            state,
             machine,
             backends,
             members: counted,
@@ -2830,6 +2832,43 @@ async fn v1_node_rollback_settles_the_members_waiting_update() {
     node.assert_settled("vm1", &update_id, "ROLLED_BACK").await;
 }
 
+/// Armed, its execute not yet waiting for the verdict: that ends by itself, so
+/// the rollback is refused as busy, and is taken when given again.
+#[cfg(feature = "legacy-tree")]
+#[tokio::test]
+async fn v1_node_rollback_of_a_member_still_executing_is_refused_as_busy() {
+    let node = VerdictNode::new(&[("vm1", slots::VM1, true)]);
+    let update_id = node.stage("vm1", 2).await;
+    let set_substate = |substate| {
+        let mut updates = node.state.updates.0.lock();
+        updates.values_mut().next().unwrap().substate = substate;
+    };
+    let roll_back = || {
+        post_json(
+            &node.router,
+            "/v1/operations/x-update-rollback/executions",
+            serde_json::json!({}),
+        )
+    };
+
+    set_substate(None);
+    let (status, body) = roll_back().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["result"],
+        serde_json::json!({
+            "rolled_back": [],
+            "skipped": [],
+            "refused": [{ "id": "vm1", "reason": "busy" }],
+        })
+    );
+
+    set_substate(Some("awaiting-verdict"));
+    let (status, body) = roll_back().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    node.assert_settled("vm1", &update_id, "ROLLED_BACK").await;
+}
+
 #[cfg(feature = "legacy-tree")]
 #[tokio::test]
 async fn v1_node_rollback_covers_members_staged_but_not_restarted() {
@@ -2945,6 +2984,10 @@ async fn v1_node_commit_refuses_a_staged_member() {
         "{body}"
     );
     assert_eq!(body["result"]["committed"], serde_json::json!([]));
+    assert_eq!(
+        body["result"]["refused"],
+        serde_json::json!([{ "id": "vm1", "reason": "restart_required" }])
+    );
     assert_eq!(node.direct("vm1"), (0, 0));
     assert!(!bank_state(&node.nv, slots::VM1).committed);
     assert_eq!(node.store.write_count(), writes);

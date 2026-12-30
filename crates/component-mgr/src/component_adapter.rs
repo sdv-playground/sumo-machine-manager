@@ -22,7 +22,7 @@ use machine_mgr::{
     MachineError, MachineResult, RuntimeState, SlotKind,
 };
 
-use crate::backend::{ComponentBackend, DID_REGISTRY};
+use crate::backend::{CommitError, ComponentBackend, DID_REGISTRY};
 use crate::did;
 use crate::sovd::identity::EcuId;
 
@@ -357,7 +357,11 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
     }
 
     async fn preflight_commit(&self) -> MachineResult<()> {
-        self.inner.preflight_commit().map_err(map_backend_error)
+        self.inner.check_commit().map_err(|e| match e {
+            CommitError::RestartRequired(m) => MachineError::RestartRequired(m),
+            CommitError::Refused(m) => MachineError::Refused(m),
+            CommitError::Failed(e) => map_backend_error(e),
+        })
     }
 
     fn end_preflight(&self) {

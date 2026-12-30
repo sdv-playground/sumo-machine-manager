@@ -84,6 +84,34 @@ pub(crate) fn sink_error(context: &str, e: BankError) -> BackendError {
     }
 }
 
+/// Why a commit cannot run. On the SOVD wire each refusal is `Busy`; the node
+/// verdict tells them apart.
+#[derive(Debug)]
+pub(crate) enum CommitError {
+    /// Refused until the component's restart: asking again does not help.
+    RestartRequired(String),
+    /// Refused for an answer of the component that neither time nor a restart
+    /// is known to change.
+    Refused(String),
+    /// Any other error, `Busy` for a refusal that ends by itself.
+    Failed(BackendError),
+}
+
+impl From<BackendError> for CommitError {
+    fn from(e: BackendError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<CommitError> for BackendError {
+    fn from(e: CommitError) -> Self {
+        match e {
+            CommitError::RestartRequired(m) | CommitError::Refused(m) => Self::Busy(m),
+            CommitError::Failed(e) => e,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stored package (validated SUIT envelope)
 // ---------------------------------------------------------------------------

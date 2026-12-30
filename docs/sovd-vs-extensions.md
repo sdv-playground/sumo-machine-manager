@@ -126,7 +126,8 @@ and with the first two `version`, its version label, when it has one. A componen
 also switches between its banks itself is in trial as soon as its update is executed: it owes no
 restart, and the node verdict settles it. One with two banks that the node switches is armed with
 the other members, and its `active` is the bank it reports it runs: the old one until the restart.
-The node commit is refused (409), for every member, unless it reports the trial bank then.
+The node commit is refused (409), for every member, unless it reports the trial bank then; the
+answer's `refused` says why (below).
 
 The entry of such a component, and of no other, also carries on `/v1` what the boot vector says and
 what the component says, side by side. `selector` is its row, `{"bank": "A"|"B", "state":
@@ -234,6 +235,21 @@ and the update then reads `COMMITTED` / `ROLLED_BACK` and can be deleted, as aft
 per-update verdict. A member no update waits for (the process restarted since its execute) is
 committed or rolled back directly. A settled update that did not reach the verdict's state
 fails the member like a direct failure (500); a refused delivery counts as busy (409).
+A refused verdict (409), commit or rollback, says why per member: the execution record's `result`
+carries, beside `committed` / `rolled_back` (the members that took the verdict all the same) and
+`skipped`, `refused`, one `{"id", "reason"}` for every member that refused:
+
+| `reason` | Cause | The client |
+|---|---|---|
+| `busy` | The member cannot be judged right now and may be shortly: its update is still executing, or a component the manager switches does not answer which bank it runs | gives the verdict again |
+| `restart_required` | Commit only. Nothing changes until its restart: the member is armed and its restart has not been observed; the bank selected for it, or its trial bank, is not the one it runs; or a restart is owed | restarts it and gives the verdict again, or rolls back when it still says so after the restart |
+| `other` | Commit only. A component the manager switches answered, and the answer cannot be acted on: it does not say which bank it runs, or reports a failure. The entry has a `detail`, a text for people | does not repeat it: rolls back, or looks at the component |
+
+The set can grow; a client takes a reason it does not know as `other`. A commit asks the members in
+steps and stops after the first at which one refuses (armed members, then each member's own check,
+then the commits), so `refused` lists every member that refused at that step. A 409 always has it,
+and no other answer does: with a failure among the errors the answer is a 500, and `error` alone
+tells. `error` is as before, a text for people.
 On `/v1` the node rollback also covers the node-transaction members (verdict scope `node`)
 that are staged but not restarted — `AwaitingReboot` with their banks in trial — and support
 rollback: staging armed them, and the shared boot vector's rollback reverts them with the

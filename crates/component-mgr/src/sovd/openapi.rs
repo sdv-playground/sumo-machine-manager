@@ -98,6 +98,8 @@ there."
         sovd_core::OperationStatus,
         sovd_core::OperationExecution,
         super::routes::VerdictExecution,
+        super::routes::RefusedMember,
+        super::routes::RefusalReason,
     )),
     modifiers(&SecurityAddon)
 )]

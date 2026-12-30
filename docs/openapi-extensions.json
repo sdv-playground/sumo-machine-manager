@@ -413,7 +413,7 @@
             }
           },
           "409": {
-            "description": "Refused: a component's commit preflight reported Busy (awaiting reboot, selector/bank mismatch, provider pending reboot).",
+            "description": "Refused: a component's commit preflight reported Busy (awaiting reboot, selector/bank mismatch, provider pending reboot). `result.refused`: one `RefusedMember` per member that refused.",
             "content": {
               "application/json": {
                 "schema": {
@@ -591,7 +591,7 @@
             }
           },
           "409": {
-            "description": "Rollback was transiently refused by one or more components.",
+            "description": "Rollback was transiently refused by one or more components. `result.refused`: one `RefusedMember` per member that refused.",
             "content": {
               "application/json": {
                 "schema": {
@@ -643,7 +643,7 @@
             }
           },
           "409": {
-            "description": "Refused: every failure was a transient Busy refusal (e.g. a component's commit preflight).",
+            "description": "Refused: every failure was a refusal, not an error (e.g. a component's commit preflight). `result.refused`: one `RefusedMember` per member that refused.",
             "content": {
               "application/json": {
                 "schema": {
@@ -750,7 +750,7 @@
             }
           },
           "409": {
-            "description": "Refused: every failure was a transient Busy refusal.",
+            "description": "Refused: every failure was a refusal, not an error. `result.refused`: one `RefusedMember` per member that refused.",
             "content": {
               "application/json": {
                 "schema": {
@@ -802,7 +802,7 @@
             }
           },
           "409": {
-            "description": "Refused: every failure was a transient Busy refusal (e.g. a component's commit preflight).",
+            "description": "Refused: every failure was a refusal, not an error (e.g. a component's commit preflight). `result.refused`: one `RefusedMember` per member that refused.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1155,6 +1155,38 @@
           "l1_base64": {
             "type": "string",
             "description": "The T2-signed L1 campaign manifest envelope (base64 of the COSE bytes).\nIts dependency/payload URIs are content-addresses, so the device pins\nwhat it fetches to what the signed manifest commits to."
+          }
+        }
+      },
+      "RefusalReason": {
+        "type": "string",
+        "description": "Why a member refuses the node verdict: `busy`, it cannot be judged right now\nand may be shortly, so the same verdict can be given again;\n`restart_required`, nothing changes until it restarts; `other`, it answered\nand neither time nor a restart is known to change the answer. More can be\nadded: a client takes one it does not know as `other`.",
+        "enum": [
+          "busy",
+          "restart_required",
+          "other"
+        ]
+      },
+      "RefusedMember": {
+        "type": "object",
+        "description": "One entry of `result.refused` in a refused (409) node verdict.",
+        "required": [
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, a text for people; with `other` only."
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/RefusalReason"
           }
         }
       },

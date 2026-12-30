@@ -462,7 +462,9 @@ fn map_machine_error(e: MachineError) -> BackendError {
         MachineError::NotFound(s) => BackendError::EntityNotFound(s),
         MachineError::InvalidArgument(s) => BackendError::InvalidRequest(s),
         MachineError::PolicyRejected(s) => BackendError::InvalidRequest(s),
-        MachineError::Busy(s) => BackendError::Busy(s),
+        MachineError::Busy(s) | MachineError::RestartRequired(s) | MachineError::Refused(s) => {
+            BackendError::Busy(s)
+        }
         MachineError::ManifestInvalid(s) => BackendError::InvalidRequest(s),
         // F.D3 dispatcher: target mismatch maps to HTTP 415.
         MachineError::WrongTarget(s) => BackendError::UnsupportedMediaType(s),

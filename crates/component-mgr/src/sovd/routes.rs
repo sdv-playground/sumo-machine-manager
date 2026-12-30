@@ -939,8 +939,55 @@ pub(crate) struct VerdictOutcome {
     pub(crate) skipped: Vec<String>,
     /// Per-component failures, `"{id}: {err}"`.
     pub(crate) errors: Vec<String>,
-    /// Every failure was a transient Busy/precondition refusal.
+    /// Every failure was a refusal, busy or precondition: a 409.
     pub(crate) all_errors_busy: bool,
+    /// The members that refused the verdict, and why.
+    pub(crate) refused: Vec<RefusedMember>,
+}
+
+impl VerdictOutcome {
+    /// Component `id` did not take the verdict; `context` precedes the error's
+    /// text.
+    fn failed(&mut self, id: &str, context: &str, e: MachineError) {
+        self.errors.push(format!("{id}: {context}{e}"));
+        let (reason, detail) = match e {
+            MachineError::Busy(_) => (RefusalReason::Busy, None),
+            MachineError::RestartRequired(_) => (RefusalReason::RestartRequired, None),
+            MachineError::Refused(why) => (RefusalReason::Other, Some(why)),
+            _ => {
+                self.all_errors_busy = false;
+                return;
+            }
+        };
+        self.refused.push(RefusedMember {
+            id: id.to_string(),
+            reason,
+            detail,
+        });
+    }
+}
+
+/// One entry of `result.refused` in a refused (409) node verdict.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct RefusedMember {
+    pub(crate) id: String,
+    pub(crate) reason: RefusalReason,
+    /// Why, a text for people; with `other` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
+}
+
+/// Why a member refuses the node verdict: `busy`, it cannot be judged right now
+/// and may be shortly, so the same verdict can be given again;
+/// `restart_required`, nothing changes until it restarts; `other`, it answered
+/// and neither time nor a restart is known to change the answer. More can be
+/// added: a client takes one it does not know as `other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RefusalReason {
+    Busy,
+    RestartRequired,
+    Other,
 }
 
 /// Fan a commit/rollback verdict out across a node's components.
@@ -986,6 +1033,7 @@ pub(crate) async fn run_verdict(
         skipped: Vec::new(),
         errors: Vec::new(),
         all_errors_busy: true,
+        refused: Vec::new(),
     };
     let mut candidates = Vec::new();
     let mut refused = false;
@@ -997,9 +1045,7 @@ pub(crate) async fn run_verdict(
                 continue;
             }
             Err(e) => {
-                out.all_errors_busy &= matches!(e, MachineError::Busy(_));
-                out.errors
-                    .push(format!("{}: activation_state: {e}", comp.id()));
+                out.failed(comp.id(), "activation_state: ", e);
                 continue;
             }
         };
@@ -1022,6 +1068,11 @@ pub(crate) async fn run_verdict(
                 "{}: commit refused: armed, its restart has not been observed — restart it, or roll the node back",
                 comp.id()
             ));
+            out.refused.push(RefusedMember {
+                id: comp.id().to_string(),
+                reason: RefusalReason::RestartRequired,
+                detail: None,
+            });
             continue;
         }
         let staged = matches!(verdict, Verdict::Rollback) && armed;
@@ -1052,8 +1103,7 @@ pub(crate) async fn run_verdict(
         candidates.sort_by_key(|comp| comp.staged_in_place());
         for comp in &candidates {
             if let Err(e) = comp.preflight_commit().await {
-                out.all_errors_busy &= matches!(e, MachineError::Busy(_));
-                out.errors.push(format!("{}: {e}", comp.id()));
+                out.failed(comp.id(), "", e);
             }
         }
         if !out.errors.is_empty() {
@@ -1101,10 +1151,7 @@ pub(crate) async fn run_verdict(
         };
         match res {
             Ok(()) => out.acted.push(comp.id().to_string()),
-            Err(e) => {
-                out.all_errors_busy &= matches!(e, MachineError::Busy(_));
-                out.errors.push(format!("{}: {e}", comp.id()));
-            }
+            Err(e) => out.failed(comp.id(), "", e),
         }
     }
     if let Some(h) = held {
@@ -1231,7 +1278,8 @@ async fn settle_waiting(
 /// Render a [`VerdictOutcome`] as an ISO 17978-3 §7.14 operation execution.
 /// `execution_id` is freshly minted per POST (never the op id) and `nonce` is
 /// the client's echoed replay token. `operation_id` names the route the verdict
-/// came in on; the result key always follows `verdict`.
+/// came in on; the result key always follows `verdict`. `refused` is in a 409
+/// only: there it names every failure.
 fn verdict_response(
     verdict: Verdict,
     operation_id: &'static str,
@@ -1247,30 +1295,33 @@ fn verdict_response(
     } else {
         StatusCode::OK
     };
+    let mut result = serde_json::json!({
+        verdict.acted_key(): out.acted,
+        "skipped": out.skipped,
+    });
+    if code == StatusCode::CONFLICT {
+        result["refused"] = serde_json::json!(out.refused);
+    }
     execution_response(
         code,
         operation_id,
         execution_id,
         nonce,
-        [(verdict.acted_key(), out.acted), ("skipped", out.skipped)],
+        result,
         failed.then(|| out.errors.join("; ")),
     )
 }
 
-/// A node operation's execution, answered with `code`: `result` holds one
-/// list of component ids per key, `error` (if any) makes it a failed one.
-fn execution_response<const N: usize>(
+/// A node operation's execution, answered with `code`; `error` (if any) makes
+/// it a failed one.
+fn execution_response(
     code: StatusCode,
     operation_id: &'static str,
     execution_id: String,
     nonce: Option<String>,
-    result: [(&str, Vec<String>); N],
+    result: serde_json::Value,
     error: Option<String>,
 ) -> axum::response::Response {
-    let result = result
-        .into_iter()
-        .map(|(key, ids)| (key.to_string(), serde_json::json!(ids)))
-        .collect();
     let now = chrono::Utc::now();
     let execution = OperationExecution {
         execution_id,
@@ -1280,7 +1331,7 @@ fn execution_response<const N: usize>(
         } else {
             OperationStatus::Completed
         },
-        result: Some(serde_json::Value::Object(result)),
+        result: Some(result),
         error,
         started_at: now,
         completed_at: Some(now),
@@ -1360,7 +1411,7 @@ async fn handle_verdict(
     request_body(content = VerdictRequest, description = "Optional replay nonce; an absent or non-JSON body means no nonce (old-client shape)."),
     responses(
         (status = 200, description = "Verdict applied across the node's in-trial components (`result.committed` / `skipped`).", body = VerdictExecution),
-        (status = 409, description = "Refused: a component's commit preflight reported Busy (awaiting reboot, selector/bank mismatch, provider pending reboot).", body = VerdictExecution),
+        (status = 409, description = "Refused: a component's commit preflight reported Busy (awaiting reboot, selector/bank mismatch, provider pending reboot). `result.refused`: one `RefusedMember` per member that refused.", body = VerdictExecution),
         (status = 500, description = "One or more components failed to commit (failed execution).", body = VerdictExecution),
     ),
 )]
@@ -1392,7 +1443,7 @@ pub(crate) async fn commit_trials(
     request_body(content = VerdictRequest, description = "Optional replay nonce; an absent or non-JSON body means no nonce (old-client shape)."),
     responses(
         (status = 200, description = "Verdict applied across the node's in-trial components (`result.rolled_back` / `skipped`).", body = VerdictExecution),
-        (status = 409, description = "Rollback was transiently refused by one or more components.", body = VerdictExecution),
+        (status = 409, description = "Rollback was transiently refused by one or more components. `result.refused`: one `RefusedMember` per member that refused.", body = VerdictExecution),
         (status = 500, description = "One or more components failed to roll back (failed execution).", body = VerdictExecution),
     ),
 )]
@@ -1427,7 +1478,7 @@ pub(crate) async fn rollback_trials(
     request_body(content = NodeVerdictRequest, description = "Required JSON body: `verdict` (`commit` | `rollback`) plus an optional replay `nonce`. A missing or unknown `verdict` word is rejected with 422 (400 for malformed JSON, 415 without `Content-Type: application/json`)."),
     responses(
         (status = 200, description = "Verdict applied across the node's in-trial components (`result.committed` or `result.rolled_back`, following the verdict, plus `skipped`).", body = VerdictExecution),
-        (status = 409, description = "Refused: every failure was a transient Busy refusal (e.g. a component's commit preflight).", body = VerdictExecution),
+        (status = 409, description = "Refused: every failure was a refusal, not an error (e.g. a component's commit preflight). `result.refused`: one `RefusedMember` per member that refused.", body = VerdictExecution),
         (status = 500, description = "One or more components failed to commit / roll back (failed execution).", body = VerdictExecution),
     ),
 )]
@@ -1463,7 +1514,7 @@ pub(crate) async fn x_update_verdict(
     request_body(content = VerdictRequest, description = "Optional JSON body: a replay `nonce` echoed in the execution."),
     responses(
         (status = 200, description = "Verdict applied across the node's in-trial components (`result.committed` / `skipped`).", body = VerdictExecution),
-        (status = 409, description = "Refused: every failure was a transient Busy refusal (e.g. a component's commit preflight).", body = VerdictExecution),
+        (status = 409, description = "Refused: every failure was a refusal, not an error (e.g. a component's commit preflight). `result.refused`: one `RefusedMember` per member that refused.", body = VerdictExecution),
         (status = 500, description = "One or more components failed to commit (failed execution).", body = VerdictExecution),
     ),
 )]
@@ -1495,7 +1546,7 @@ pub(crate) async fn x_update_commit(
     request_body(content = VerdictRequest, description = "Optional JSON body: a replay `nonce` echoed in the execution."),
     responses(
         (status = 200, description = "Verdict applied across the node's in-trial components (`result.rolled_back` / `skipped`).", body = VerdictExecution),
-        (status = 409, description = "Refused: every failure was a transient Busy refusal.", body = VerdictExecution),
+        (status = 409, description = "Refused: every failure was a refusal, not an error. `result.refused`: one `RefusedMember` per member that refused.", body = VerdictExecution),
         (status = 500, description = "One or more components failed to roll back (failed execution).", body = VerdictExecution),
     ),
 )]
@@ -1615,7 +1666,7 @@ pub(crate) async fn x_update_execute(
             OP,
             execution_id,
             nonce,
-            [("armed", Vec::new()), ("skipped", Vec::new())],
+            serde_json::json!({ "armed": [], "skipped": [] }),
             Some(not_ready.join("; ")),
         );
     }
@@ -1646,7 +1697,7 @@ pub(crate) async fn x_update_execute(
                 OP,
                 execution_id,
                 nonce,
-                [("armed", armed), ("skipped", skipped)],
+                serde_json::json!({ "armed": armed, "skipped": skipped }),
                 Some(format!("{id}: {e:?}")),
             );
         }
@@ -1658,7 +1709,7 @@ pub(crate) async fn x_update_execute(
         OP,
         execution_id,
         nonce,
-        [("armed", armed), ("skipped", skipped)],
+        serde_json::json!({ "armed": armed, "skipped": skipped }),
         None,
     )
 }
@@ -1797,6 +1848,8 @@ mod tests {
         preflights: AtomicUsize,
         refuse_preflight: bool,
         fail_preflight_internal: bool,
+        /// What a commit or rollback answers, its preflight passed.
+        refusal: Option<MachineError>,
         commits: AtomicUsize,
         rollbacks: AtomicUsize,
         refuse_rollback: bool,
@@ -1820,6 +1873,7 @@ mod tests {
                 preflights: AtomicUsize::new(0),
                 refuse_preflight: false,
                 fail_preflight_internal: false,
+                refusal: None,
                 commits: AtomicUsize::new(0),
                 rollbacks: AtomicUsize::new(0),
                 refuse_rollback: false,
@@ -1916,11 +1970,17 @@ mod tests {
         }
         async fn commit_install(&self, _id: &FlashId) -> MachineResult<()> {
             self.record_verdict().await;
+            if let Some(e) = &self.refusal {
+                return Err(e.clone());
+            }
             self.commits.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         async fn rollback_install(&self, _id: &FlashId) -> MachineResult<()> {
             self.record_verdict().await;
+            if let Some(e) = &self.refusal {
+                return Err(e.clone());
+            }
             if self.refuse_rollback {
                 return Err(MachineError::Busy("rollback temporarily blocked".into()));
             }
@@ -2271,6 +2331,71 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("rollback temporarily blocked"));
+    }
+
+    /// Both verdicts, in the execution record that answers the request: the
+    /// members that took it, and why each of the others did not. An answer that
+    /// is no refusal has no `refused`.
+    #[cfg(feature = "legacy-tree")]
+    #[tokio::test]
+    async fn a_refused_verdict_names_each_member_that_refused_and_why() {
+        for (uri, acted) in [
+            ("/v1/operations/x-update-commit/executions", "committed"),
+            ("/v1/operations/x-update-rollback/executions", "rolled_back"),
+        ] {
+            let answer = |refusals: Vec<(&'static str, Option<MachineError>)>| {
+                let stubs: Vec<_> = refusals
+                    .into_iter()
+                    .map(|(id, refusal)| {
+                        let mut stub = VerdictStub::new(id, true, Some(FlashState::Activated));
+                        stub.refusal = refusal;
+                        Arc::new(stub)
+                    })
+                    .collect();
+                let router = node_verdict_router(machine_with(&stubs), no_state());
+                async move {
+                    let resp = router.oneshot(post(uri, Some("n-1"))).await.unwrap();
+                    (resp.status(), body_json(resp).await)
+                }
+            };
+            let busy = || MachineError::Busy("no answer".into());
+            let restart = || MachineError::RestartRequired("other bank".into());
+
+            let (status, body) = answer(vec![
+                ("vm1", None),
+                ("vm2", Some(busy())),
+                ("vm3", Some(restart())),
+                ("vm4", Some(MachineError::Refused("does not say".into()))),
+            ])
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["nonce"], "n-1");
+            assert_eq!(
+                body["result"],
+                serde_json::json!({
+                    acted: ["vm1"],
+                    "skipped": [],
+                    "refused": [
+                        { "id": "vm2", "reason": "busy" },
+                        { "id": "vm3", "reason": "restart_required" },
+                        { "id": "vm4", "reason": "other", "detail": "does not say" },
+                    ],
+                })
+            );
+            assert_eq!(
+                body["error"],
+                "vm2: busy: no answer; vm3: busy: other bank; vm4: busy: does not say"
+            );
+
+            let (status, body) = answer(vec![("vm1", None)]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body["result"].get("refused").is_none(), "{body}");
+
+            let failed = MachineError::Internal("nv".into());
+            let (status, body) = answer(vec![("vm1", Some(busy())), ("vm2", Some(failed))]).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(body["result"].get("refused").is_none(), "{body}");
+        }
     }
 
     #[cfg(feature = "legacy-tree")]

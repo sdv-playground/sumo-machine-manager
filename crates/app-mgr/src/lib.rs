@@ -232,7 +232,7 @@ impl<D: BlockDevice + Send + 'static> Component for AppComponent<D> {
             .ok_or_else(|| MachineError::Internal("no boot state".into()))?;
         let bank = &state.banks[self.config.slot.as_index()];
         if !bank.committed && bank.active_bank != self.active_bank() {
-            return Err(MachineError::Busy(format!(
+            return Err(MachineError::RestartRequired(format!(
                 "commit refused: selected bank {:?} does not match running bank {:?}",
                 bank.active_bank,
                 self.active_bank()

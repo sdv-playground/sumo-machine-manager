@@ -110,7 +110,7 @@ async fn app_preflight_needs_no_boot_witness_but_refuses_a_bank_mismatch() {
     }
     assert!(matches!(
         app.preflight_commit().await,
-        Err(MachineError::Busy(_))
+        Err(MachineError::RestartRequired(_))
     ));
 }
 

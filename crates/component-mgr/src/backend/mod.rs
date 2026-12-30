@@ -74,7 +74,7 @@ mod types;
 
 pub(crate) use did_registry::{did_value_to_json, is_identity_did, resolve_param, DID_REGISTRY};
 pub use health::{GuestHealth, HealthProbe};
-pub(crate) use types::sink_error;
+pub(crate) use types::{sink_error, CommitError};
 pub use types::{
     ComponentConfig, LogSource, ATTEST_TIME_OP_ID, INSTALLED_MANIFEST_PARAM_ID, KEYS_PARAM_ID,
     SW_VERSION_PARAM_ID, UPDATE_MODE_PARAM_ID,

@@ -727,6 +727,11 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// bank it runs, and that must be the trial bank
     /// (`ensure_runs_trial`).
     pub fn preflight_commit(&self) -> BackendResult<()> {
+        Ok(self.check_commit()?)
+    }
+
+    /// [`Self::preflight_commit`], a refusal with what ends it.
+    pub(crate) fn check_commit(&self) -> Result<(), CommitError> {
         self.runs_trial.store(false, Ordering::SeqCst);
         self.preflight_commit_local()?;
         self.ensure_runs_trial()
@@ -739,9 +744,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     }
 
     /// A component the manager switches and in trial must report that it runs
-    /// the trial bank: `Busy` when it reports the other or gives no answer —
-    /// the trial stays, until a verdict. Any other component: nothing.
-    fn ensure_runs_trial(&self) -> BackendResult<()> {
+    /// the trial bank: refused when it reports the other (a restart may change
+    /// that) or gives no answer (it may later) — the trial stays, until a
+    /// verdict. Any other component: nothing.
+    fn ensure_runs_trial(&self) -> Result<(), CommitError> {
         if !self.manager_switched() {
             return Ok(());
         }
@@ -759,23 +765,40 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             }
             row.active_bank
         };
-        let reported = match self.bank_provider.own_running_bank() {
-            Some(Ok(running)) if running == trial => {
-                self.runs_trial.store(true, Ordering::SeqCst);
-                return Ok(());
-            }
-            Some(Ok(running)) => format!("it reports bank {running:?}"),
-            Some(Err(e)) => format!("no answer which bank it runs: {e}"),
-            None => "no answer which bank it runs".to_string(),
-        };
-        Err(BackendError::Busy(format!(
+        let busy = |why| CommitError::Failed(BackendError::Busy(why));
+        let (refused, reported): (fn(String) -> CommitError, _) =
+            match self.bank_provider.own_running_bank() {
+                Some(Ok(running)) if running == trial => {
+                    self.runs_trial.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                Some(Ok(running)) => (
+                    CommitError::RestartRequired,
+                    format!("it reports bank {running:?}"),
+                ),
+                Some(Err(e)) => (
+                    match e {
+                        HeldContentError::Unavailable(_) | HeldContentError::NotInTime(_) => busy,
+                        // It answered, and the answer cannot be acted on.
+                        HeldContentError::Failed(_) => CommitError::Refused,
+                    },
+                    format!("no answer which bank it runs: {e}"),
+                ),
+                // It answered that it does not know: asking again does not
+                // help.
+                None => (
+                    CommitError::Refused,
+                    "no answer which bank it runs".to_string(),
+                ),
+            };
+        Err(refused(format!(
             "commit refused: '{}' must run its trial bank {trial:?}, {reported} — still in trial",
             self.entity_info.id
         )))
     }
 
     /// What [`Self::preflight_commit`] refuses without asking the component.
-    pub(super) fn preflight_commit_local(&self) -> BackendResult<()> {
+    pub(super) fn preflight_commit_local(&self) -> Result<(), CommitError> {
         self.ensure_updatable()?;
         if self.config.single_bank {
             return Ok(());
@@ -788,7 +811,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             .as_ref()
             .is_some_and(|transfer| transfer.state == FlashState::AwaitingReboot)
         {
-            return Err(BackendError::Busy(
+            return Err(CommitError::RestartRequired(
                 "commit refused: component is awaiting reboot".into(),
             ));
         }
@@ -811,12 +834,12 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
         let running = *self.running_bank.lock().unwrap();
         if selected != running {
-            return Err(BackendError::Busy(format!(
+            return Err(CommitError::RestartRequired(format!(
                 "commit refused: selected bank {selected:?} does not match running bank {running:?}"
             )));
         }
         if self.bank_provider.pending_reboot() {
-            return Err(BackendError::Busy(
+            return Err(CommitError::RestartRequired(
                 "commit refused: bank provider reports a pending reboot".into(),
             ));
         }

@@ -17,6 +17,14 @@ pub enum MachineError {
     /// because the underlying condition is transient — the caller can
     /// commit/rollback and retry.
     Busy(String),
+    /// The state machine refuses the op, as for [`Self::Busy`], and nothing
+    /// changes until the node restarts: the update is armed and not booted, or
+    /// the component runs another bank than the one selected. Asking again
+    /// before that does not help.
+    RestartRequired(String),
+    /// The state machine refuses the op, as for [`Self::Busy`], for a cause
+    /// neither time nor a restart is known to end; the text says which.
+    Refused(String),
     /// Manifest validation failed (signature, hash, sequence number, ...).
     ManifestInvalid(String),
     /// Manifest is well-formed but addressed at a different target than
@@ -39,7 +47,7 @@ impl fmt::Display for MachineError {
             Self::NotFound(id) => write!(f, "component not found: {id}"),
             Self::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             Self::PolicyRejected(m) => write!(f, "policy rejected: {m}"),
-            Self::Busy(m) => write!(f, "busy: {m}"),
+            Self::Busy(m) | Self::RestartRequired(m) | Self::Refused(m) => write!(f, "busy: {m}"),
             Self::ManifestInvalid(m) => write!(f, "manifest invalid: {m}"),
             Self::WrongTarget(m) => write!(f, "wrong target: {m}"),
             Self::UnknownFlashSession(id) => write!(f, "unknown flash session: {id}"),

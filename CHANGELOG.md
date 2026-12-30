@@ -121,6 +121,14 @@ what a consumer has to touch when it moves its pin.
     `switch(to)`, `commit` and `rollback`, and bound the call by `ctx.remaining()`, not by an own
     clock; a direct caller passes `HeldCallContext::UNLIMITED` or `HeldCallContext::until(instant)`;
   - one read of `x-update-state` is built from one answer of the component.
+- component-mgr / machine-mgr / app-mgr: a refused (409) node commit or rollback says why per member:
+  `result.refused`, a list of `{"id", "reason"}`, `reason` one of `busy` (give the verdict again),
+  `restart_required` (nothing changes until the member restarts) and `other` (with a `detail`; do
+  not repeat it). See docs/sovd-vs-extensions.md. `committed` / `rolled_back`, `skipped`, `error`
+  and the status codes are as before. **Host-facing:** `MachineError` has two new variants for a
+  `Component`'s commit and rollback, `RestartRequired` and `Refused`, both a 409 like `Busy`, whose
+  text they share: an exhaustive `match` adds them. `Component::preflight_commit` now answers
+  `RestartRequired` where it answered `Busy` for a member that owes a restart.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
   carries `needs`: the names of the parts still to be sent (empty when everything is there).
 - component-mgr: a manifest uploaded on its own (its payloads sent separately) that targets another

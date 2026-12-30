@@ -6,6 +6,7 @@
 // ===========================================================================
 use super::super::single_bank_steps_tests::update_state_entry_of;
 use super::*;
+use crate::sovd::routes::RefusalReason;
 use machine_mgr::node_update::NodeCoordinator;
 use machine_mgr::system_bank_state::Reason;
 use machine_mgr::{
@@ -398,10 +399,14 @@ async fn one_verdict_commits_it_with_an_ordinary_member() {
 /// member, the trial stays, and a rollback is not refused for it.
 #[tokio::test]
 async fn a_commit_is_refused_for_all_unless_it_reports_the_trial_bank() {
-    for (tag, wants) in [
-        ("mgr-veto-old", "it reports bank A"),
-        ("mgr-veto-down", "no answer"),
-        ("mgr-veto-silent", "no answer"),
+    for (tag, wants, reason) in [
+        (
+            "mgr-veto-old",
+            "it reports bank A",
+            RefusalReason::RestartRequired,
+        ),
+        ("mgr-veto-down", "no answer", RefusalReason::Busy),
+        ("mgr-veto-silent", "no answer", RefusalReason::Other),
     ] {
         let (node, managed, vm1, b) = both_in_trial(tag).await;
         match tag {
@@ -421,6 +426,11 @@ async fn a_commit_is_refused_for_all_unless_it_reports_the_trial_bank() {
             "{e}"
         );
         assert!(out.all_errors_busy, "a conflict, not a failure");
+        let [refused] = &out.refused[..] else {
+            panic!("{:?}", out.refused);
+        };
+        assert_eq!((refused.id.as_str(), refused.reason), ("nad", reason));
+        assert_eq!(refused.detail.is_some(), reason == RefusalReason::Other);
         assert!(out.acted.is_empty());
         assert_eq!(node.selector_state(), vector, "vector untouched");
         assert_eq!(node.nv_bytes(), nv, "NV untouched");
@@ -470,6 +480,8 @@ async fn the_answer_to_a_refused_verdict_does_not_count_for_a_later_commit() {
 
     assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
     assert!(out.errors[0].starts_with("vm1: "), "{:?}", out.errors);
+    // Its selected bank is not the one it runs.
+    assert_eq!(out.refused[0].reason, RefusalReason::RestartRequired);
     managed.device.set_fails(Some(Fails::Running));
     let e = b.commit_flash().await.expect_err("asked again");
     assert!(e.to_string().contains("no answer"), "{e}");
