@@ -782,7 +782,9 @@ the NV install or the activator (`ensure_still_held`): the component's bank may 
 since. A part no longer held (409), an error, or no answer in time (503) refuses the execute with an
 error that names the part; nothing is activated, NV is unchanged and the update stays staged. The
 client sends the update again, whose `needs` then names what the component lacks. Staged parts are
-not asked about.
+not asked about. It is a check, then a use: a write to the component's bank from outside between the
+answer and the activator is not seen. It runs under the node's execute lock, up to 120 s for each
+held part, and every other execute on the node waits meanwhile.
 
 The signed manifest lives with the content. The uploaded envelope is kept, byte for byte, in
 `<set>/staging-<bank>.suit` (written after the staging record, removed before it or its parts) and
@@ -796,6 +798,11 @@ may carry an unsigned one, reported as such. None of this decides which payloads
 `files`; its `manifest_b64` / `signature_b64` stay the unit's statement of the delivered files.
 Of a bank the unit never installed (written at the factory) it is the component's report alone,
 without any of the statement's members; 503 when the component does not answer.
+
+`"manifest": "signed"` says that the stored envelope verifies against the unit's trust anchors, with
+no security floor (0), and that the digests and sizes the component itself reports equal the ones it
+names. The unit measures nothing: a component that reports what the manifest says, whatever it
+holds, reads `signed`.
 
 **A component that switches itself.** When that `HeldContent` also has a `switch()`
 (`OwnSwitch`), the component is configured with two banks and rollback, and is an A/B component

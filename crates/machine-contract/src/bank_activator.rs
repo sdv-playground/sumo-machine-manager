@@ -280,8 +280,8 @@ impl HeldBank {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeldManifestState {
-    /// Its signature verifies, it is for this component, and the bank holds
-    /// every part it names.
+    /// Its signature verifies, it is for this component, and the component
+    /// reports every part it names. The node measures none of them.
     Signed,
     /// A factory one, not signed.
     Unsigned,
