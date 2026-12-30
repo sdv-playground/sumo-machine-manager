@@ -67,7 +67,7 @@ what a consumer has to touch when it moves its pin.
     files go after the seal;
   - a node commit is refused (409) for every member unless it reports the trial bank; the trial
     stays until a verdict. A rollback is not refused for it;
-  - without a row, the bank it reports is NV's committed one and nothing is written to the vector:
+  - without a row in either copy of the vector, the bank it reports is NV's committed one and nothing is written to the vector:
     the start-up seed passes it over. The execute of its first update commits a row naming that
     bank before anything is installed, so a rollback, or a cut, ends there; it is refused when the
     row cannot be committed;

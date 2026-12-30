@@ -849,9 +849,9 @@ another one, as it refuses such a component without a boot selector or without r
 
 | Step | What happens |
 |---|---|
-| First contact | No row in the vector: the bank `running()` names is adopted as NV's committed bank, with the first answer (`ota::adopt_reported_bank`). Nothing is staged, sealed or committed in the vector, and `seed_selector` passes the component over until it has a row. Adopted only while there is no row, NV is committed and no update is staged for that bank (the next upload forgets such an update, then adopts) |
+| First contact | No row in the vector: the bank `running()` names is adopted as NV's committed bank, with the first answer (`ota::adopt_reported_bank`). Nothing is staged, sealed or committed in the vector, and `seed_selector` passes the component over until it has a row. Adopted only while neither copy of the vector has a row for it, NV is committed and no update is staged for that bank (the next upload forgets such an update, then adopts) |
 | Manifest upload | `running()` is asked; no answer refuses the update (503), and so does an answer that names no bank (400: it cannot be updated). With a row, NV does not follow the component: when it runs another bank than its row says, the update is refused (400) with an error that names both; a node restart starts the one its row says |
-| Execute, before the arming | Refused when the component runs the target. Without a committed row, one is written and committed at NV's committed bank (`BankProvider::ensure_committed_row`), the other rows unchanged, before the vector's seal is held and before any member is installed. When it cannot be (a trial stands, the vector cannot be written) the execute is refused, NV unchanged and nothing armed. The row stays when the execute fails later |
+| Execute, before the arming | Refused when the component runs the target. Without a committed row, one is written and committed at NV's committed bank (`BankProvider::ensure_committed_row`), the other rows unchanged, before the vector's seal is held and before any member is installed. When it cannot be (a trial stands, the vector cannot be written) the execute is refused, NV unchanged and nothing armed. A row sealed by an execute whose commit then failed is committed by the next execute. The row stays when the execute fails later |
 | Execute | Part of the node arming. NV install (in trial), activator on the bank dir, `store_manifest`, the row staged; then the one seal for all members, and only then do the payload files go. An error of any member arms nothing, and every update stays prepared. The transfer is `AwaitingReboot` |
 | Node restart | The component starts on the bank its row names. The engine does not check that here: the trial stands until a verdict |
 | Commit | Before anything is committed, `running()` must be the trial bank. The other bank or no answer refuses the whole verdict (409) with an error that names the component, the trial bank and the bank reported (or "no answer"): no member is committed, the trial stays, nothing is rolled back by itself. Asked once for the verdict, so a component that goes silent after its answer does not split it |
@@ -876,7 +876,23 @@ What a cut leaves, by where it falls:
 
 NV in trial with no row at all is not left by any of these. A record from before rows were committed
 first can hold it: the start rolls NV back (`ota::settle_trial_without_row`, only for a
-manager-switched component; for another one a missing row says nothing about its trial).
+manager-switched component; for another one a missing row says nothing about its trial). The same
+step ends a trial whose booted copy of the vector failed its check and reads as absent: NV returns
+to the bank of the committed row, the component's report is not adopted, and the seed puts the row
+back.
+
+Known limits:
+
+- A verdict rollback leaves the restart owed once the node has booted into the trial, also when the
+  component never switched to the trial bank. As for an ordinary component.
+- A cut in a node arming after the restart was recorded as owed and before the seal leaves the
+  reboot-owed bit set. As for an ordinary component.
+- The first row's seal restates the transaction header of the update before it. A cut between that
+  seal and its commit shows a trial under the old boot id until the seed completes the commit.
+- When that commit fails, the vector reads as in trial and new sessions are refused. Executing the
+  update that is still prepared completes it, else the next start does.
+- A component that has a row and answers `running()` without a bank has the images it reports as
+  active listed under the bank its row names, whichever it runs.
 
 **Read-only components.** A component spec with `updates: false` (default `true`) is listed and
 read as any other — its data, identity DIDs and `x-ota-installed-manifest` come from its bank
