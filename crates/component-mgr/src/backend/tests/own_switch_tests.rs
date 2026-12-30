@@ -1470,6 +1470,40 @@ fn a_call_that_does_not_return_is_given_up_and_not_made_twice() {
     }
 }
 
+/// The component is free, but the caller's time is up, as when the call before
+/// it returns just as the wait for it ends: the call is not made, since its
+/// caller is told that it failed. With no time at all it is so every time.
+#[test]
+fn a_call_whose_turn_comes_too_late_is_not_made() {
+    let node = Node::new("own-late-turn");
+    let device = Device::new(&[KERNEL]);
+    let limits = Limits {
+        operation: Duration::ZERO,
+        ..Limits::default()
+    };
+    let p = nad_provider(&node, &device).with_held_limits(limits);
+    let switch = || HeldContent::switch(p.held_content().unwrap()).unwrap();
+
+    for (name, given) in [
+        ("switch", switch().switch(Bank::B)),
+        ("commit", switch().commit()),
+        ("rollback", switch().rollback(Bank::A)),
+    ] {
+        let e = given.expect_err(name);
+        assert!(matches!(e, HeldContentError::NotInTime(_)), "{e:?}");
+        let e = e.to_string();
+        assert!(e.contains(&format!("`{name}` not called")), "{e}");
+    }
+
+    // The next call has its turn at once, and is the only one made.
+    let before = device.times("running");
+    assert_eq!(p.own_running_bank().unwrap(), Ok(Bank::A));
+    assert_eq!(device.times("running"), before + 1);
+    for name in ["switch", "commit", "rollback"] {
+        assert_eq!(device.times(name), 0, "{name}");
+    }
+}
+
 /// While the component switches, commits or rolls back it is asked nothing,
 /// by any provider, and a caller is told so at once. A part being hashed keeps
 /// an operation out; a status question does not.

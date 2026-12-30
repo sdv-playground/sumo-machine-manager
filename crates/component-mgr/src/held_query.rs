@@ -202,7 +202,8 @@ impl HeldQuery {
     /// Make `call`, which is `question`, waiting at most its limit, its turn
     /// included. Not returned by then is `NotInTime`. A call that has to
     /// come after it waits until it has returned or has had its whole limit in
-    /// the component; from then on it is `NotInTime` at once.
+    /// the component; from then on it is `NotInTime` at once. One whose turn
+    /// comes after its own limit is not made.
     pub(crate) fn ask<T: Send + 'static>(
         &self,
         call: Call,
@@ -241,6 +242,12 @@ impl HeldQuery {
                     .wait_timeout(calls, wait)
                     .expect("held calls poisoned")
                     .0;
+            }
+            // The call before it can return just as this one's wait times out.
+            if left().is_zero() {
+                return Err(HeldContentError::NotInTime(format!(
+                    "`{name}` not called, its turn came after {limit:?}"
+                )));
             }
             *calls.slot(call) = Some(Outstanding {
                 call,
