@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_store::selector::ImageEntry;
 use nv_store::types::Bank;
@@ -121,6 +121,37 @@ pub const HELD_STORE_MANIFEST_LIMIT: Duration = HELD_HOLDS_LIMIT;
 /// half an hour.
 pub const HELD_OPERATION_LIMIT: Duration = Duration::from_secs(45 * 60);
 
+/// What a caller tells the component with each call of [`HeldContent`] and
+/// [`OwnSwitch`]: until when it waits for the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldCallContext {
+    deadline: Option<Instant>,
+}
+
+impl HeldCallContext {
+    /// The caller waits until the call returns.
+    pub const UNLIMITED: Self = Self { deadline: None };
+
+    /// The caller waits until `deadline`.
+    pub const fn until(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+        }
+    }
+
+    /// When the caller stops waiting; `None`: it has no limit.
+    pub const fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// How long the caller still waits, zero once its deadline has passed;
+    /// `None`: it has no limit.
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+}
+
 /// Answers for the content of a component that holds it itself. See
 /// [`BankActivator::held_content`].
 ///
@@ -134,10 +165,13 @@ pub const HELD_OPERATION_LIMIT: Duration = Duration::from_secs(45 * 60);
 ///   ([`Self::running`]). Its activator's reset kind is `RequiresEcuReset`.
 ///
 /// The engine makes every call of this trait and of [`OwnSwitch`] on a thread
-/// of its own and waits a limited time, stated at each. A call not back by
-/// then has failed for the engine, and may still be running: nothing stops
-/// it. A component that bounds its calls takes its bounds from these constants
-/// and stays below them: it then ends a call itself, with
+/// of its own and waits a limited time, stated at each. The time the call
+/// waited for its turn is part of it: the call gets the instant at which the
+/// engine stops waiting ([`HeldCallContext`]), which can be much sooner than
+/// the whole limit. A call not back by then has failed for the engine, and may
+/// still be running: nothing stops it. A component that bounds its calls takes
+/// its bound from that instant, not from a clock of its own, and stays below
+/// it: it then ends a call itself, with
 /// [`HeldContentError::NotInTime`]. Until a call has returned no other is
 /// made, except that `store_manifest`, `switch`, `commit` and `rollback` may
 /// come while a `running` or `report` is out. A late answer is dropped.
@@ -150,15 +184,15 @@ pub trait HeldContent: Send + Sync {
     ///
     /// Asked again for each such part at the execute, before anything is
     /// written: `false` or any error refuses the execute then.
-    fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError>;
+    fn holds(&self, part: &HeldPart, ctx: HeldCallContext) -> Result<bool, HeldContentError>;
 
     /// What the component holds now, per bank. Read by status polls (the
     /// engine caches the answer for a few seconds): it answers from records,
     /// not by reading the device, and says `Unavailable` promptly when the
     /// component cannot be asked, during an activation included. Limit:
     /// [`HELD_STATUS_LIMIT`], which of a two-bank component also covers the
-    /// [`Self::running`] asked right before it.
-    fn report(&self) -> Result<HeldReport, HeldContentError>;
+    /// [`Self::running`] asked right before it: both get the same deadline.
+    fn report(&self, ctx: HeldCallContext) -> Result<HeldReport, HeldContentError>;
 
     /// Store the signed manifest of the update just written (the envelope the
     /// client uploaded, byte for byte) with the content it describes: in the
@@ -168,8 +202,12 @@ pub trait HeldContent: Send + Sync {
     /// fails the activation. Repeatable, as the activation is. Limit:
     /// [`HELD_STORE_MANIFEST_LIMIT`].
     /// Default: not stored.
-    fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
-        let _ = manifest;
+    fn store_manifest(
+        &self,
+        manifest: &[u8],
+        ctx: HeldCallContext,
+    ) -> Result<(), HeldContentError> {
+        let _ = (manifest, ctx);
         Ok(())
     }
 
@@ -193,8 +231,8 @@ pub trait HeldContent: Send + Sync {
     /// reports the trial bank. Not asked of a single-bank component. Default:
     /// the answer of [`Self::switch`], which a self-switching component
     /// leaves as it is; `None` without one.
-    fn running(&self) -> Result<Option<Bank>, HeldContentError> {
-        self.switch().map(|s| s.running()).transpose()
+    fn running(&self, ctx: HeldCallContext) -> Result<Option<Bank>, HeldContentError> {
+        self.switch().map(|s| s.running(ctx)).transpose()
     }
 }
 
@@ -212,18 +250,18 @@ pub trait OwnSwitch: Send + Sync {
     /// [`HeldContent::report`]), before an update is staged or committed, and
     /// at start; when it cannot be asked at start, the first answer after it
     /// settles the trial. Limit: [`HELD_STATUS_LIMIT`].
-    fn running(&self) -> Result<Bank, HeldContentError>;
+    fn running(&self, ctx: HeldCallContext) -> Result<Bank, HeldContentError>;
 
     /// Make the component run `to`. `Ok`: it runs `to` now. `Err`: it does
     /// not, and the component has put the previous bank back as far as it
     /// could.
-    fn switch(&self, to: Bank) -> Result<(), HeldContentError>;
+    fn switch(&self, to: Bank, ctx: HeldCallContext) -> Result<(), HeldContentError>;
 
     /// Keep the running bank: the trial is over.
-    fn commit(&self) -> Result<(), HeldContentError>;
+    fn commit(&self, ctx: HeldCallContext) -> Result<(), HeldContentError>;
 
     /// Make the component run `to` again, the bank it ran before the trial.
-    fn rollback(&self, to: Bank) -> Result<(), HeldContentError>;
+    fn rollback(&self, to: Bank, ctx: HeldCallContext) -> Result<(), HeldContentError>;
 }
 
 /// One part of a manifest, as [`HeldContent::holds`] is asked about it.

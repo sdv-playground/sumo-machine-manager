@@ -10,7 +10,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use machine_mgr::{
-    BankActivator, HeldContent, HeldContentError, HeldPart, HeldReport, OwnSwitch,
+    BankActivator, HeldCallContext, HeldContent, HeldContentError, HeldPart, HeldReport, OwnSwitch,
     HELD_HOLDS_LIMIT, HELD_OPERATION_LIMIT, HELD_STATUS_LIMIT, HELD_STORE_MANIFEST_LIMIT,
 };
 use nv_store::types::Bank;
@@ -200,14 +200,17 @@ impl HeldQuery {
     }
 
     /// Make `call`, which is `question`, waiting at most its limit, its turn
-    /// included. Not returned by then is `NotInTime`. A call that has to
+    /// included; `question` passes on to the component the deadline this makes.
+    /// Not returned by then is `NotInTime`. A call that has to
     /// come after it waits until it has returned or has had its whole limit in
     /// the component; from then on it is `NotInTime` at once. One whose turn
     /// comes after its own limit is not made.
     pub(crate) fn ask<T: Send + 'static>(
         &self,
         call: Call,
-        question: impl FnOnce(&dyn HeldContent) -> Result<T, HeldContentError> + Send + 'static,
+        question: impl FnOnce(&dyn HeldContent, HeldCallContext) -> Result<T, HeldContentError>
+            + Send
+            + 'static,
     ) -> Result<T, HeldContentError> {
         off_worker(|| self.ask_blocking(call, question))
     }
@@ -215,7 +218,9 @@ impl HeldQuery {
     fn ask_blocking<T: Send + 'static>(
         &self,
         call: Call,
-        question: impl FnOnce(&dyn HeldContent) -> Result<T, HeldContentError> + Send + 'static,
+        question: impl FnOnce(&dyn HeldContent, HeldCallContext) -> Result<T, HeldContentError>
+            + Send
+            + 'static,
     ) -> Result<T, HeldContentError> {
         let name = call.name();
         let limit = self.limits.of(call);
@@ -269,7 +274,7 @@ impl HeldQuery {
             .spawn(move || {
                 let mut returned = returned;
                 let given = match activator.held_content() {
-                    Some(content) => question(content),
+                    Some(content) => question(content, HeldCallContext::until(deadline)),
                     None => Err(HeldContentError::Unavailable("no held content".into())),
                 };
                 returned.given = Some(given);
@@ -299,19 +304,22 @@ fn switch_of(content: &dyn HeldContent) -> Result<&dyn OwnSwitch, HeldContentErr
         .ok_or_else(|| HeldContentError::Unavailable("no switch".into()))
 }
 
+/// The engine's own calls come in without a limit: each gets its limit here.
 impl HeldContent for HeldQuery {
-    fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError> {
+    fn holds(&self, part: &HeldPart, _: HeldCallContext) -> Result<bool, HeldContentError> {
         let part = part.clone();
-        self.ask(Call::Holds, move |c| c.holds(&part))
+        self.ask(Call::Holds, move |c, ctx| c.holds(&part, ctx))
     }
 
-    fn report(&self) -> Result<HeldReport, HeldContentError> {
-        self.ask(Call::Report, |c| c.report())
+    fn report(&self, _: HeldCallContext) -> Result<HeldReport, HeldContentError> {
+        self.ask(Call::Report, |c, ctx| c.report(ctx))
     }
 
-    fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
+    fn store_manifest(&self, manifest: &[u8], _: HeldCallContext) -> Result<(), HeldContentError> {
         let manifest = manifest.to_vec();
-        self.ask(Call::StoreManifest, move |c| c.store_manifest(&manifest))
+        self.ask(Call::StoreManifest, move |c, ctx| {
+            c.store_manifest(&manifest, ctx)
+        })
     }
 
     fn switch(&self) -> Option<&dyn OwnSwitch> {
@@ -319,25 +327,28 @@ impl HeldContent for HeldQuery {
         Some(self)
     }
 
-    fn running(&self) -> Result<Option<Bank>, HeldContentError> {
-        self.ask(Call::Running, |c| c.running())
+    fn running(&self, _: HeldCallContext) -> Result<Option<Bank>, HeldContentError> {
+        self.ask(Call::Running, |c, ctx| c.running(ctx))
     }
 }
 
+/// As for [`HeldContent`].
 impl OwnSwitch for HeldQuery {
-    fn running(&self) -> Result<Bank, HeldContentError> {
-        self.ask(Call::Running, |c| switch_of(c)?.running())
+    fn running(&self, _: HeldCallContext) -> Result<Bank, HeldContentError> {
+        self.ask(Call::Running, |c, ctx| switch_of(c)?.running(ctx))
     }
 
-    fn switch(&self, to: Bank) -> Result<(), HeldContentError> {
-        self.ask(Call::Switch, move |c| switch_of(c)?.switch(to))
+    fn switch(&self, to: Bank, _: HeldCallContext) -> Result<(), HeldContentError> {
+        self.ask(Call::Switch, move |c, ctx| switch_of(c)?.switch(to, ctx))
     }
 
-    fn commit(&self) -> Result<(), HeldContentError> {
-        self.ask(Call::Commit, |c| switch_of(c)?.commit())
+    fn commit(&self, _: HeldCallContext) -> Result<(), HeldContentError> {
+        self.ask(Call::Commit, |c, ctx| switch_of(c)?.commit(ctx))
     }
 
-    fn rollback(&self, to: Bank) -> Result<(), HeldContentError> {
-        self.ask(Call::Rollback, move |c| switch_of(c)?.rollback(to))
+    fn rollback(&self, to: Bank, _: HeldCallContext) -> Result<(), HeldContentError> {
+        self.ask(Call::Rollback, move |c, ctx| {
+            switch_of(c)?.rollback(to, ctx)
+        })
     }
 }

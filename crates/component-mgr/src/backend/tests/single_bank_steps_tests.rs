@@ -11,8 +11,8 @@ use crate::manifest_provider::{ManifestError, ManifestType};
 use crate::ota::ImageMeta;
 use machine_mgr::bank_provider::BankProvider;
 use machine_mgr::{
-    BankActivator, BankActivatorError, HeldContent, HeldContentError, HeldManifest, HeldParts,
-    HeldReport, ImageEntry,
+    BankActivator, BankActivatorError, HeldCallContext, HeldContent, HeldContentError,
+    HeldManifest, HeldParts, HeldReport, ImageEntry,
 };
 use nv_store::block::{BlockError, MemBlockDevice};
 use nv_store::slots;
@@ -115,18 +115,22 @@ impl FakeDevice {
 }
 
 impl HeldContent for FakeDevice {
-    fn holds(&self, part: &machine_mgr::HeldPart) -> Result<bool, HeldContentError> {
+    fn holds(
+        &self,
+        part: &machine_mgr::HeldPart,
+        _: HeldCallContext,
+    ) -> Result<bool, HeldContentError> {
         self.answer()?;
         let asked = (part.name.clone(), part.size);
         self.asked_for.lock().unwrap().push(asked);
         Ok(self.idle.lock().unwrap().contains(&part.sha256))
     }
-    fn report(&self) -> Result<HeldReport, HeldContentError> {
+    fn report(&self, _: HeldCallContext) -> Result<HeldReport, HeldContentError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.answer()?;
         Ok(self.report.lock().unwrap().clone())
     }
-    fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
+    fn store_manifest(&self, manifest: &[u8], _: HeldCallContext) -> Result<(), HeldContentError> {
         if self.store_fails.load(Ordering::SeqCst) {
             return Err(HeldContentError::Failed("store fails".into()));
         }

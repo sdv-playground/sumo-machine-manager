@@ -767,8 +767,10 @@ or rollback drops the last answer without waiting, and an answer under way acros
 Every call of the engine into the component goes through `HeldQuery`, which makes it on a helper
 thread and waits a limited time: `running` and `report` 10 s, one after the other in one question
 (`with_held_query_limit`), `holds` 120 s per part, `store_manifest` 120 s, `switch`, `commit` and
-`rollback` 45 min. The defaults are constants of the contract (`machine_contract::HELD_*_LIMIT`), so
-that a component derives its own bounds from them and ends a call itself, before the engine gives it
+`rollback` 45 min. The defaults are constants of the contract (`machine_contract::HELD_*_LIMIT`).
+Each call gets the very instant the engine stops waiting (`HeldCallContext`), counted from when the
+call was queued, so that a component whose turn came late knows how little time is left. It derives
+its own bound from that and ends a call itself, before the engine gives it
 up, with `HeldContentError::NotInTime`, which the engine treats as its own overrun. An overrun fails
 what the engine was doing with an error that names the call and the limit; the call may still be
 running, and its late answer is dropped. The wait itself is under `block_in_place`, so the other

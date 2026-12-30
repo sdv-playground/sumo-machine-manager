@@ -25,7 +25,9 @@ use std::collections::BTreeMap;
 use nv_store::selector::ImageEntry;
 use nv_store::types::Bank;
 
-use crate::{HeldBank, HeldBanks, HeldContent, HeldContentError, HeldReport, ResetKind};
+use crate::{
+    HeldBank, HeldBanks, HeldCallContext, HeldContent, HeldContentError, HeldReport, ResetKind,
+};
 
 /// Firmware SW-identity, decoupled from any single on-disk encoding: the IVD
 /// CBOR carries all ten fields, a raw-partition kind may fill only a couple.
@@ -559,7 +561,9 @@ pub trait BankProvider: Send + Sync {
     /// when it does not say. A provider may limit how long it waits for the
     /// answer.
     fn own_running_bank(&self) -> Option<Result<Bank, HeldContentError>> {
-        self.held_content()?.running().transpose()
+        self.held_content()?
+            .running(HeldCallContext::UNLIMITED)
+            .transpose()
     }
 
     /// Keep the uploaded manifest of the update being staged for `bank`,

@@ -105,29 +105,33 @@ impl BankActivator for Managed {
 }
 
 impl HeldContent for Managed {
-    fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError> {
-        self.device.holds(part)
+    fn holds(&self, part: &HeldPart, ctx: HeldCallContext) -> Result<bool, HeldContentError> {
+        self.device.holds(part, ctx)
     }
-    fn report(&self) -> Result<HeldReport, HeldContentError> {
+    fn report(&self, ctx: HeldCallContext) -> Result<HeldReport, HeldContentError> {
         if *self.says.lock().unwrap() == Says::BankOnly {
             return Err(HeldContentError::Unavailable("no report".into()));
         }
-        self.device.report()
+        self.device.report(ctx)
     }
-    fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
+    fn store_manifest(
+        &self,
+        manifest: &[u8],
+        ctx: HeldCallContext,
+    ) -> Result<(), HeldContentError> {
         if let Some(vector) = &*self.vector.lock().unwrap() {
             let row = vector.read().unwrap().active_bank("nad");
             self.row_at_store.lock().unwrap().push(row);
         }
-        self.device.store_manifest(manifest)?;
+        self.device.store_manifest(manifest, ctx)?;
         if let Some(signer) = &*self.signer.lock().unwrap() {
             signer.set(SignerMode::Unavailable);
         }
         self.at(Cut::Stored);
         Ok(())
     }
-    fn running(&self) -> Result<Option<Bank>, HeldContentError> {
-        let running = OwnSwitch::running(&*self.device)?;
+    fn running(&self, ctx: HeldCallContext) -> Result<Option<Bank>, HeldContentError> {
+        let running = OwnSwitch::running(&*self.device, ctx)?;
         Ok((*self.says.lock().unwrap() != Says::Nothing).then_some(running))
     }
 }

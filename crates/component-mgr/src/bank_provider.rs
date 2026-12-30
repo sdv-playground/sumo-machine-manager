@@ -35,8 +35,8 @@ use machine_mgr::bank_provider::{
     StagingHandle, StagingRecord,
 };
 use machine_mgr::{
-    HeldBank, HeldBanks, HeldContent, HeldContentError, HeldManifest, HeldManifestState, HeldParts,
-    HeldReport, ImageEntry, OwnSwitch, ResetKind, SealOutcome,
+    HeldBank, HeldBanks, HeldCallContext, HeldContent, HeldContentError, HeldManifest,
+    HeldManifestState, HeldParts, HeldReport, ImageEntry, OwnSwitch, ResetKind, SealOutcome,
 };
 
 use crate::held_query::{Call, HeldQuery};
@@ -962,7 +962,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         activator.activate(dir).map_err(|e| e.to_string())?;
         match (manifest, self.held_content()) {
             (Some(manifest), Some(content)) => content
-                .store_manifest(manifest)
+                .store_manifest(manifest, HeldCallContext::UNLIMITED)
                 .map_err(|e| format!("manifest not stored: {e}")),
             _ => Ok(()),
         }
@@ -1781,7 +1781,11 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             Some(dir) => self.write_content(&dir, manifest.as_deref()),
             None => Ok(()),
         };
-        let switched = written.and_then(|()| switch.switch(bank).map_err(|e| e.to_string()));
+        let switched = written.and_then(|()| {
+            switch
+                .switch(bank, HeldCallContext::UNLIMITED)
+                .map_err(|e| e.to_string())
+        });
         // Whatever it did, what the component holds and runs may have changed.
         self.forget_held_answer();
         switched.map_err(BankError::Failed)?;
@@ -1810,7 +1814,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                 "commit refused: the component runs bank {running:?}, the trial is bank {active:?}"
             )));
         }
-        let kept = switch.commit();
+        let kept = switch.commit(HeldCallContext::UNLIMITED);
         self.forget_held_answer();
         kept.map_err(failed)?;
         let mut nv = self
@@ -1836,7 +1840,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let owed = std::mem::take(&mut *unsettled());
         let back = self.rollback_target().and_then(|previous| {
             switch
-                .rollback(previous)
+                .rollback(previous, HeldCallContext::UNLIMITED)
                 .map_err(|e| BankError::Failed(format!("rollback failed, still in trial: {e}")))
         });
         self.forget_held_answer();
@@ -1857,7 +1861,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     /// The bank a component that switches itself runs, asked now. `Failed`
     /// also when it answers and NV cannot record what that means for its trial.
     fn ask_running(&self, switch: &dyn OwnSwitch) -> Result<Bank, HeldContentError> {
-        let running = switch.running()?;
+        let running = switch.running(HeldCallContext::UNLIMITED)?;
         self.settle_own_trial(running)
             .map_err(HeldContentError::Failed)?;
         Ok(running)
@@ -1970,9 +1974,13 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         let asking = Asking(&self.held_report);
         let two_banks = !self.single_bank;
         let (running, report) = query
-            .ask(Call::Report, move |content| {
-                let running = if two_banks { content.running()? } else { None };
-                Ok((running, content.report()))
+            .ask(Call::Report, move |content, ctx| {
+                let running = if two_banks {
+                    content.running(ctx)?
+                } else {
+                    None
+                };
+                Ok((running, content.report(ctx)))
             })
             .unwrap_or_else(|e| (None, Err(e)));
         let answer = HeldAnswer {
@@ -3048,7 +3056,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             return Some(self.ask_running(switch));
         }
         let content = self.held_content().filter(|_| !self.single_bank)?;
-        let running = content.running().transpose()?;
+        let running = content.running(HeldCallContext::UNLIMITED).transpose()?;
         Some(running.and_then(|running| {
             self.adopt_running(running)
                 .map_err(HeldContentError::Failed)?;

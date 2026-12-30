@@ -420,7 +420,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             let Some(part) = part_of(i) else {
                 continue;
             };
-            match content.holds(&part) {
+            match content.holds(&part, machine_mgr::HeldCallContext::UNLIMITED) {
                 Ok(true) => {
                     tracing::info!(component = i, part = %part.name, "part held by the component — no payload needed");
                     held.push((
@@ -476,7 +476,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                 sha256,
                 size: part.size,
             };
-            match content.holds(&asked) {
+            match content.holds(&asked, machine_mgr::HeldCallContext::UNLIMITED) {
                 Ok(true) => {}
                 Ok(false) => gone.push(format!("'{}'", asked.name)),
                 Err(e) => {

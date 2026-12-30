@@ -109,11 +109,17 @@ what a consumer has to touch when it moves its pin.
     `report` and `running` 10 s (`IvdBankProvider::with_held_query_limit`), `holds` 120 s per
     part, `store_manifest` 120 s, `switch`, `commit` and `rollback` 45 min
     (`machine_contract::HELD_STATUS_LIMIT`, `HELD_HOLDS_LIMIT`, `HELD_STORE_MANIFEST_LIMIT`,
-    `HELD_OPERATION_LIMIT`, from which a component derives its own bounds). Then the operation
+    `HELD_OPERATION_LIMIT`). Then the operation
     fails, naming the call and the limit; the call may still be running. A manifest upload whose
     `holds` is not answered in time is refused, also when the component says so itself
     (`HeldContentError::NotInTime`). A component is called once at a time, except that
     `store_manifest`, `switch`, `commit` and `rollback` do not wait for a `report` or `running`;
+  - **BREAKING (implementors of `HeldContent` / `OwnSwitch`):** every call takes a
+    `HeldCallContext` as its last argument: the instant the engine stops waiting, the time the call
+    waited for its turn included (`deadline()`, `remaining()`; `None`: no limit).
+    Migration: add `ctx: HeldCallContext` to `holds`, `report`, `store_manifest`, `running`,
+    `switch(to)`, `commit` and `rollback`, and bound the call by `ctx.remaining()`, not by an own
+    clock; a direct caller passes `HeldCallContext::UNLIMITED` or `HeldCallContext::until(instant)`;
   - one read of `x-update-state` is built from one answer of the component.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update
   carries `needs`: the names of the parts still to be sent (empty when everything is there).

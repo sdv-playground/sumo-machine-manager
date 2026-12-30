@@ -1193,6 +1193,7 @@ pub fn default_slog2_live_dir() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use machine_mgr::HeldCallContext;
     use nv_store::block::MemBlockDevice;
     use nv_store::store::nv_device_size;
     use nv_store::types::Bank;
@@ -1400,10 +1401,17 @@ mod tests {
     }
 
     impl machine_mgr::HeldContent for OwnSwitched {
-        fn holds(&self, _: &machine_mgr::HeldPart) -> Result<bool, machine_mgr::HeldContentError> {
+        fn holds(
+            &self,
+            _: &machine_mgr::HeldPart,
+            _: HeldCallContext,
+        ) -> Result<bool, machine_mgr::HeldContentError> {
             Ok(false)
         }
-        fn report(&self) -> Result<machine_mgr::HeldReport, machine_mgr::HeldContentError> {
+        fn report(
+            &self,
+            _: HeldCallContext,
+        ) -> Result<machine_mgr::HeldReport, machine_mgr::HeldContentError> {
             Ok(Default::default())
         }
         fn switch(&self) -> Option<&dyn machine_mgr::OwnSwitch> {
@@ -1412,16 +1420,20 @@ mod tests {
     }
 
     impl machine_mgr::OwnSwitch for OwnSwitched {
-        fn running(&self) -> Result<Bank, machine_mgr::HeldContentError> {
+        fn running(&self, _: HeldCallContext) -> Result<Bank, machine_mgr::HeldContentError> {
             Ok(self.0)
         }
-        fn switch(&self, _: Bank) -> Result<(), machine_mgr::HeldContentError> {
+        fn switch(&self, _: Bank, _: HeldCallContext) -> Result<(), machine_mgr::HeldContentError> {
             Ok(())
         }
-        fn commit(&self) -> Result<(), machine_mgr::HeldContentError> {
+        fn commit(&self, _: HeldCallContext) -> Result<(), machine_mgr::HeldContentError> {
             Ok(())
         }
-        fn rollback(&self, _: Bank) -> Result<(), machine_mgr::HeldContentError> {
+        fn rollback(
+            &self,
+            _: Bank,
+            _: HeldCallContext,
+        ) -> Result<(), machine_mgr::HeldContentError> {
             Ok(())
         }
     }
@@ -1459,13 +1471,23 @@ mod tests {
     }
 
     impl machine_mgr::HeldContent for ManagerSwitched {
-        fn holds(&self, _: &machine_mgr::HeldPart) -> Result<bool, machine_mgr::HeldContentError> {
+        fn holds(
+            &self,
+            _: &machine_mgr::HeldPart,
+            _: HeldCallContext,
+        ) -> Result<bool, machine_mgr::HeldContentError> {
             Ok(false)
         }
-        fn report(&self) -> Result<machine_mgr::HeldReport, machine_mgr::HeldContentError> {
+        fn report(
+            &self,
+            _: HeldCallContext,
+        ) -> Result<machine_mgr::HeldReport, machine_mgr::HeldContentError> {
             Ok(Default::default())
         }
-        fn running(&self) -> Result<Option<Bank>, machine_mgr::HeldContentError> {
+        fn running(
+            &self,
+            _: HeldCallContext,
+        ) -> Result<Option<Bank>, machine_mgr::HeldContentError> {
             Ok(Some(self.0))
         }
     }

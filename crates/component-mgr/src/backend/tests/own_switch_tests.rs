@@ -14,8 +14,9 @@ use crate::sovd::routes::{run_verdict, Verdict, VerdictOutcome};
 use crate::suit_provider::SuitProvider;
 use machine_mgr::node_update::{MemberState, NodePhase};
 use machine_mgr::{
-    BankActivator, BankActivatorError, HeldBanks, HeldContent, HeldContentError, HeldManifest,
-    HeldManifestState, HeldPart, HeldParts, HeldReport, ImageEntry, OwnSwitch, ResetKind,
+    BankActivator, BankActivatorError, HeldBanks, HeldCallContext, HeldContent, HeldContentError,
+    HeldManifest, HeldManifestState, HeldPart, HeldParts, HeldReport, ImageEntry, OwnSwitch,
+    ResetKind,
 };
 use nv_store::block::MemBlockDevice;
 use nv_store::slots;
@@ -69,6 +70,9 @@ struct State {
     hangs: Option<(&'static str, mpsc::Receiver<()>)>,
     /// Every call as it came in, with the name of the thread it is on.
     entered: Vec<(&'static str, Option<String>)>,
+    /// Per call of `entered`: how long its caller still waited when it came
+    /// in, and until when.
+    waits: Vec<(Duration, Instant)>,
     /// The parts `holds` was asked about.
     asked_for: Vec<String>,
 }
@@ -120,6 +124,7 @@ impl Device {
             reports: 0,
             hangs: None,
             entered: Vec::new(),
+            waits: Vec::new(),
             asked_for: Vec::new(),
         })))
     }
@@ -131,11 +136,13 @@ impl Device {
         release
     }
 
-    /// `call` came in.
-    fn enter(&self, call: &'static str) {
+    /// `call` came in with `ctx`: the engine limits every one.
+    fn enter(&self, call: &'static str, ctx: HeldCallContext) {
         let thread = std::thread::current().name().map(str::to_string);
         let mut s = self.0.lock().unwrap();
         s.entered.push((call, thread));
+        s.waits
+            .push((ctx.remaining().expect(call), ctx.deadline().expect(call)));
         let hang = s.hangs.take_if(|(name, _)| *name == call);
         drop(s);
         if let Some((_, released)) = hang {
@@ -217,8 +224,8 @@ impl BankActivator for Device {
 }
 
 impl HeldContent for Device {
-    fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError> {
-        self.enter("holds");
+    fn holds(&self, part: &HeldPart, ctx: HeldCallContext) -> Result<bool, HeldContentError> {
+        self.enter("holds", ctx);
         let mut s = self.0.lock().unwrap();
         s.asked_for.push(part.name.clone());
         if s.fails == Some(Fails::HoldsInTime) {
@@ -229,8 +236,8 @@ impl HeldContent for Device {
             .is_some_and(|img| img.is_some_and(|i| i.sha256 == part.sha256)))
     }
 
-    fn report(&self) -> Result<HeldReport, HeldContentError> {
-        self.enter("report");
+    fn report(&self, ctx: HeldCallContext) -> Result<HeldReport, HeldContentError> {
+        self.enter("report", ctx);
         let mut s = self.0.lock().unwrap();
         s.reports += 1;
         let report = HeldReport {
@@ -248,8 +255,12 @@ impl HeldContent for Device {
         Ok(report)
     }
 
-    fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
-        self.enter("store_manifest");
+    fn store_manifest(
+        &self,
+        manifest: &[u8],
+        ctx: HeldCallContext,
+    ) -> Result<(), HeldContentError> {
+        self.enter("store_manifest", ctx);
         let mut s = self.0.lock().unwrap();
         s.steps.push("store");
         if s.fails == Some(Fails::Store) {
@@ -266,8 +277,8 @@ impl HeldContent for Device {
 }
 
 impl OwnSwitch for Device {
-    fn running(&self) -> Result<Bank, HeldContentError> {
-        self.enter("running");
+    fn running(&self, ctx: HeldCallContext) -> Result<Bank, HeldContentError> {
+        self.enter("running", ctx);
         let gate = self.0.lock().unwrap().running_gate.take();
         if let Some(gate) = gate {
             let _ = gate.recv();
@@ -278,19 +289,19 @@ impl OwnSwitch for Device {
         }
         Ok(s.running)
     }
-    fn switch(&self, to: Bank) -> Result<(), HeldContentError> {
-        self.enter("switch");
+    fn switch(&self, to: Bank, ctx: HeldCallContext) -> Result<(), HeldContentError> {
+        self.enter("switch", ctx);
         self.0.lock().unwrap().steps.push("switch");
         self.call(Fails::Switch, format!("switch {to:?}"))?;
         self.run(to);
         Ok(())
     }
-    fn commit(&self) -> Result<(), HeldContentError> {
-        self.enter("commit");
+    fn commit(&self, ctx: HeldCallContext) -> Result<(), HeldContentError> {
+        self.enter("commit", ctx);
         self.call(Fails::Commit, "commit".into())
     }
-    fn rollback(&self, to: Bank) -> Result<(), HeldContentError> {
-        self.enter("rollback");
+    fn rollback(&self, to: Bank, ctx: HeldCallContext) -> Result<(), HeldContentError> {
+        self.enter("rollback", ctx);
         self.call(Fails::Rollback, format!("rollback {to:?}"))?;
         self.run(to);
         Ok(())
@@ -1370,6 +1381,9 @@ fn a_single_bank_provider_does_not_use_the_switch() {
 
 const SHORT: Duration = Duration::from_millis(300);
 
+/// As the engine calls its own query, which sets the limit.
+const NO_LIMIT: HeldCallContext = HeldCallContext::UNLIMITED;
+
 /// Every call is given up after [`SHORT`].
 fn short_limits() -> Limits {
     Limits {
@@ -1421,13 +1435,13 @@ fn a_call_that_does_not_return_is_given_up_and_not_made_twice() {
             size: entry(KERNEL.1).size,
         };
         match name {
-            "holds" => content.holds(&part).map(|held| assert!(held)),
-            "report" => content.report().map(drop),
-            "store_manifest" => content.store_manifest(b"manifest"),
+            "holds" => content.holds(&part, NO_LIMIT).map(|held| assert!(held)),
+            "report" => content.report(NO_LIMIT).map(drop),
+            "store_manifest" => content.store_manifest(b"manifest", NO_LIMIT),
             "running" => p.own_running_bank().unwrap().map(drop),
-            "switch" => switch.switch(Bank::A),
-            "commit" => switch.commit(),
-            _ => switch.rollback(Bank::A),
+            "switch" => switch.switch(Bank::A, NO_LIMIT),
+            "commit" => switch.commit(NO_LIMIT),
+            _ => switch.rollback(Bank::A, NO_LIMIT),
         }
     }
     let node = Node::new("own-call-limits");
@@ -1475,7 +1489,7 @@ fn a_call_that_does_not_return_is_given_up_and_not_made_twice() {
 /// caller is told that it failed. With no time at all it is so every time.
 #[test]
 fn a_call_whose_turn_comes_too_late_is_not_made() {
-    let node = Node::new("own-late-turn");
+    let node = Node::new("own-too-late");
     let device = Device::new(&[KERNEL]);
     let limits = Limits {
         operation: Duration::ZERO,
@@ -1485,9 +1499,9 @@ fn a_call_whose_turn_comes_too_late_is_not_made() {
     let switch = || HeldContent::switch(p.held_content().unwrap()).unwrap();
 
     for (name, given) in [
-        ("switch", switch().switch(Bank::B)),
-        ("commit", switch().commit()),
-        ("rollback", switch().rollback(Bank::A)),
+        ("switch", switch().switch(Bank::B, NO_LIMIT)),
+        ("commit", switch().commit(NO_LIMIT)),
+        ("rollback", switch().rollback(Bank::A, NO_LIMIT)),
     ] {
         let e = given.expect_err(name);
         assert!(matches!(e, HeldContentError::NotInTime(_)), "{e:?}");
@@ -1522,7 +1536,7 @@ fn an_operation_and_a_question_do_not_meet_in_the_component() {
     let switch = || HeldContent::switch(content()).unwrap();
 
     let release = device.hang("commit");
-    switch().commit().expect_err("given up");
+    switch().commit(NO_LIMIT).expect_err("given up");
     let made = device.entered();
     let start = Instant::now();
     assert!(unavailable(other.own_running_bank().unwrap()));
@@ -1533,16 +1547,16 @@ fn an_operation_and_a_question_do_not_meet_in_the_component() {
     until_ok(|| other.own_running_bank().unwrap());
 
     let release = device.hang("holds");
-    content().holds(&part).expect_err("given up");
+    content().holds(&part, NO_LIMIT).expect_err("given up");
     let made = device.entered();
-    switch().commit().expect_err("still hashing");
+    switch().commit(NO_LIMIT).expect_err("still hashing");
     assert_eq!(device.entered(), made);
     drop(release);
-    until_ok(|| content().holds(&part));
+    until_ok(|| content().holds(&part, NO_LIMIT));
 
     let release = device.hang("running");
     assert!(unavailable(p.own_running_bank().unwrap()));
-    switch().commit().unwrap();
+    switch().commit(NO_LIMIT).unwrap();
     drop(release);
 }
 
@@ -1559,7 +1573,7 @@ fn a_question_does_not_wait_for_an_operation() {
         move || {
             HeldContent::switch(p.held_content().unwrap())
                 .unwrap()
-                .commit()
+                .commit(NO_LIMIT)
         }
     });
     until_ok(|| (device.times("commit") == 1).then_some(()).ok_or("commit"));
@@ -1581,6 +1595,7 @@ fn a_question_does_not_wait_for_an_operation() {
 /// is not answered yet and its caller has given up.
 struct LateReport {
     _node: Node,
+    device: Arc<Device>,
     p: Arc<IvdBankProvider<MemBlockDevice>>,
     /// Before the report's turn came.
     turn: Instant,
@@ -1591,11 +1606,12 @@ struct LateReport {
 }
 
 fn ask_holds(p: &IvdBankProvider<MemBlockDevice>) -> Result<bool, HeldContentError> {
-    p.held_content().unwrap().holds(&HeldPart {
+    let part = HeldPart {
         name: KERNEL.0.into(),
         sha256: entry(KERNEL.1).sha256,
         size: entry(KERNEL.1).size,
-    })
+    };
+    p.held_content().unwrap().holds(&part, NO_LIMIT)
 }
 
 fn late_report(tag: &str, limit: Duration) -> LateReport {
@@ -1611,7 +1627,7 @@ fn late_report(tag: &str, limit: Duration) -> LateReport {
     until_ok(|| (device.times("holds") == 1).then_some(()).ok_or("holds"));
     let report = std::thread::spawn({
         let p = p.clone();
-        move || p.held_content().unwrap().report()
+        move || p.held_content().unwrap().report(NO_LIMIT)
     });
     std::thread::sleep(limit / 2);
     let turn = Instant::now();
@@ -1630,6 +1646,7 @@ fn late_report(tag: &str, limit: Duration) -> LateReport {
     assert!(e.contains("no answer to `report`"), "{e}");
     LateReport {
         _node: node,
+        device,
         p,
         turn,
         answer,
@@ -1647,6 +1664,56 @@ fn a_call_given_up_for_its_late_turn_does_not_refuse_the_next() {
     late.answer.send(()).unwrap();
     let next = late.next.recv_timeout(Duration::from_secs(20)).unwrap();
     assert_eq!(next, Ok(true));
+}
+
+/// The component is told until when the engine waits: at most the call's limit
+/// from when the engine was asked, however late the call's turn came. A
+/// question of two calls gives both the same instant.
+#[test]
+fn each_call_is_given_the_instant_its_caller_stops_waiting() {
+    let node = Node::new("own-deadlines");
+    let device = Device::new(&[KERNEL]);
+    let p = nad_provider(&node, &device);
+    let limits = Limits::default();
+    let last = |call: &str| {
+        let s = device.0.lock().unwrap();
+        let at = s.entered.iter().rposition(|(name, _)| *name == call);
+        s.waits[at.expect("called")]
+    };
+    let switch = || HeldContent::switch(p.held_content().unwrap()).unwrap();
+    let store = || p.held_content().unwrap().store_manifest(b"m", NO_LIMIT);
+
+    for (call, limit, given) in [
+        ("holds", limits.holds, ask_holds(&p).map(drop)),
+        ("store_manifest", limits.store_manifest, store()),
+        (
+            "switch",
+            limits.operation,
+            switch().switch(Bank::A, NO_LIMIT),
+        ),
+        ("commit", limits.operation, switch().commit(NO_LIMIT)),
+        (
+            "rollback",
+            limits.operation,
+            switch().rollback(Bank::A, NO_LIMIT),
+        ),
+    ] {
+        given.unwrap();
+        let (left, _) = last(call);
+        assert!(left <= limit && left > limit / 2, "{call}: {left:?}");
+    }
+    p.held_report().unwrap().unwrap();
+    let ((_, running), (left, report)) = (last("running"), last("report"));
+    assert_eq!(running, report);
+    assert!(left <= limits.status && left > limits.status / 2);
+
+    // Its turn came when half of its limit was over.
+    const LIMIT: Duration = Duration::from_secs(2);
+    let late = late_report("own-late-deadline", LIMIT);
+    let s = late.device.0.lock().unwrap();
+    let at = s.entered.iter().rposition(|(name, _)| *name == "report");
+    let (left, _) = s.waits[at.unwrap()];
+    assert!(left <= LIMIT / 2, "{left:?}");
 }
 
 /// A call that does not return: the one waiting for it is refused when it has
