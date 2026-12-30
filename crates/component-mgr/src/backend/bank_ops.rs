@@ -329,11 +329,15 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         }
         let target = self.bank_provider.target_bank();
         if running == target {
+            let recorded = match self.bank_provider.selected_bank() {
+                Some(row) if row != running => format!(
+                    "the node's row for it says bank {row:?} — a node restart starts bank {row:?}"
+                ),
+                _ => format!("the node records bank {:?}", target.other()),
+            };
             return Err(BackendError::InvalidRequest(format!(
-                "update refused: '{}' runs bank {running:?}, the node's row for it says bank \
-                 {row:?} — a node restart starts bank {row:?}",
-                self.entity_info.id,
-                row = target.other()
+                "update refused: '{}' runs bank {running:?}, {recorded}",
+                self.entity_info.id
             )));
         }
         Ok(())

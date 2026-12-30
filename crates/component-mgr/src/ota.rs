@@ -450,7 +450,10 @@ pub fn adopt_reported_bank<D: BlockDevice>(
 /// row while NV holds a trial of it: the NV row is rolled back
 /// ([`rollback`]), and the restart it may owe with it. An update commits a row
 /// before it puts NV in trial, so no trial of this version leaves that state;
-/// a record written before it did can, and nothing else would end it. Never
+/// a record written before it did can, and nothing else would end it. So can a
+/// trial whose booted copy of the vector failed the store's check and reads as
+/// absent: the trial went with that copy, and what is left is the committed
+/// row, the bank this returns to. Hence only the booted copy is asked. Never
 /// for any other component: a missing row says nothing about its trial
 /// ([`settle_ended_trial`]).
 ///

@@ -179,8 +179,9 @@ impl MachineRegistry {
     /// The entry of a registered component that switches itself
     /// ([`Component::owns_switch`]) is passed over: it has no row. So is one
     /// that holds its content and is switched by the manager
-    /// ([`Component::manager_switched`]) while it has no row yet: its bank is
-    /// its own report's, and its first update adds the row.
+    /// ([`Component::manager_switched`]) while it has no row yet, in neither
+    /// copy: its bank is its own report's, and its first update adds the row.
+    /// With a committed row it is seeded as any other component.
     ///
     /// A failed selector write is returned as `Err`; the in-memory selector
     /// then holds whatever the last successful write left.
@@ -196,9 +197,9 @@ impl MachineRegistry {
         let mut entries: Vec<(&str, &BankBootState)> = entries
             .into_iter()
             .filter(|(id, _)| {
-                !self.component(id).is_some_and(|c| {
-                    c.owns_switch() || (c.manager_switched() && sb.active_bank(id).is_none())
-                })
+                !self
+                    .component(id)
+                    .is_some_and(|c| c.owns_switch() || (c.manager_switched() && !sb.has_row(id)))
             })
             .collect();
         // No committed copy: not a trial the node can resolve by rollback.

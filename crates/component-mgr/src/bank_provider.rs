@@ -1648,17 +1648,20 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// First adoption of a component the manager switches, with any answer it
-    /// gives: while the boot vector has no row for it, the bank it reports it
-    /// runs is NV's committed one ([`ota::adopt_reported_bank`]). Nothing is
-    /// written to the vector: the first update adds the row. Not while an
-    /// update is staged for that bank — its execute is refused, and the next
-    /// upload asks again.
+    /// gives: while neither copy of the boot vector has a row for it, the bank
+    /// it reports it runs is NV's committed one
+    /// ([`ota::adopt_reported_bank`]). Nothing is written to the vector: the
+    /// first update adds the row. Not while an update is staged for that bank
+    /// — its execute is refused, and the next upload asks again.
     fn adopt_running(&self, running: Bank) -> Result<(), String> {
-        if !self.manager_switched()
-            || self.selector.is_none()
-            || self.selected_bank().is_some()
-            || self.read_staging_record(running).is_some()
-        {
+        let Some(sel) = self.selector.as_ref().filter(|_| self.manager_switched()) else {
+            return Ok(());
+        };
+        let has_row = sel
+            .read()
+            .expect("selector poisoned")
+            .has_row(&self.component_id);
+        if has_row || self.read_staging_record(running).is_some() {
             return Ok(());
         }
         let adopted = match self.nv.lock() {
@@ -2758,6 +2761,19 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
             Some((_, false)) => return Err(BankError::Failed("NV holds a trial of it".into())),
             None => return Err(BankError::Failed(ota::OtaError::NoBootState.to_string())),
         };
+        // Sealed by an earlier execute whose commit failed: that row is the
+        // vector's only trial, on the bank NV has committed. Only the commit
+        // is left to do.
+        {
+            let mut g = sel.write().expect("selector poisoned");
+            if g.active_bank(&self.component_id) == Some(bank)
+                && g.trial_only_in(&[&self.component_id])
+            {
+                return g.commit().map_err(|e| {
+                    BankError::Failed(format!("its sealed row is still not committed: {e}"))
+                });
+            }
+        }
         // No images, as in a row the seed writes: what that bank holds was not
         // delivered by an update this vector armed.
         match self.pin_row(bank, BTreeMap::new())? {

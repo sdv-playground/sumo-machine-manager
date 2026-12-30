@@ -134,6 +134,29 @@ impl HeldContent for Managed {
 /// The node (re)starts in boot `boot`, as the factory starts it.
 fn start(node: &mut Node, boot: &str) {
     node.start(boot);
+    settle(node, boot);
+}
+
+/// [`start`] over a boot vector in files, signed by `signer`.
+fn start_on_files(node: &mut Node, signer: &SwitchableSigner, boot: &str) {
+    let store = FileSelectorStore::new(vector_dir(node), Box::new(signer.clone()));
+    let mut vector = SystemBankManager::load(Box::new(store)).unwrap();
+    vector.observe_node_boot(boot).unwrap();
+    node.selector = Arc::new(std::sync::RwLock::new(vector));
+    node.coord = Arc::new(
+        NodeCoordinator::new()
+            .with_node_boot_id(boot)
+            .with_system_bank(node.selector.clone()),
+    );
+    settle(node, boot);
+}
+
+fn vector_dir(node: &Node) -> PathBuf {
+    node.images().join("vector")
+}
+
+/// The start-up steps of the component's NV row.
+fn settle(node: &Node, boot: &str) {
     let mut nv = node.nv.lock().unwrap();
     let vector = node.selector.read().unwrap();
     crate::ota::settle_ended_trial(&mut nv, SET, &vector, "nad").unwrap();
@@ -763,14 +786,7 @@ async fn an_update_without_a_row_to_return_to_is_refused_before_anything_is_writ
 async fn a_seal_that_fails_after_the_manifest_is_stored_leaves_the_update_prepared() {
     let mut node = node("mgr-seal-fails");
     let signer = SwitchableSigner::new();
-    let store = FileSelectorStore::new(node.images().join("vector"), Box::new(signer.clone()));
-    let vector = SystemBankManager::load(Box::new(store)).unwrap();
-    node.selector = Arc::new(std::sync::RwLock::new(vector));
-    node.coord = Arc::new(
-        NodeCoordinator::new()
-            .with_node_boot_id("boot-1")
-            .with_system_bank(node.selector.clone()),
-    );
+    start_on_files(&mut node, &signer, "boot-1");
     let managed = Managed::new(&[KERNEL]);
     let b = managed_nad(&node, &managed, "boot-1");
     prepare(&b).await;
@@ -794,6 +810,103 @@ async fn a_seal_that_fails_after_the_manifest_is_stored_leaves_the_update_prepar
     b.finalize_flash().await.unwrap();
     assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
     assert_eq!(bank_files(&node, "bank_b"), PAIR);
+}
+
+/// The row its first update commits is sealed and its commit fails: the execute
+/// is refused, and the next one does the commit that is left.
+#[tokio::test]
+async fn a_first_row_whose_commit_failed_is_committed_by_the_next_execute() {
+    let mut node = node("mgr-floor-commit");
+    let signer = SwitchableSigner::new();
+    start_on_files(&mut node, &signer, "boot-1");
+    let managed = Managed::new(&[KERNEL]);
+    let b = managed_nad(&node, &managed, "boot-1");
+    prepare(&b).await;
+
+    // The signer goes away one call later each time, until the seal is
+    // written and the commit is not.
+    let mut calls = 0;
+    while vector_row(&node) == (None, None) {
+        assert!(calls < 50, "never sealed without its commit");
+        signer.unavailable_after(calls);
+        b.finalize_flash().await.expect_err("not committed");
+        assert_eq!(row(&node), (Bank::A, true));
+        calls += 1;
+    }
+    assert_eq!(vector_row(&node), (Some(Bank::A), None));
+    let e = b.finalize_flash().await.expect_err("still no signer");
+    assert!(e.to_string().contains("still not committed"), "{e}");
+    assert_eq!(b.member_state(), MemberState::Prepared);
+
+    signer.set(SignerMode::Ok);
+    b.finalize_flash().await.unwrap();
+
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
+    assert_eq!(row(&node), (Bank::B, false));
+}
+
+/// In trial on bank B, which it runs, and the vector's booted copy fails its
+/// check: it still has its committed row, so its report is not adopted, and
+/// the seed puts that row back.
+#[tokio::test]
+async fn a_component_with_only_a_committed_row_is_not_adopted() {
+    let mut node = node("mgr-primary-lost");
+    let signer = SwitchableSigner::new();
+    start_on_files(&mut node, &signer, "boot-1");
+    let managed = Managed::new(&[KERNEL]);
+    let b = managed_nad(&node, &managed, "boot-1");
+    prepare(&b).await;
+    b.finalize_flash().await.unwrap();
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
+    drop(b);
+    managed.device.run(Bank::B);
+    std::fs::write(vector_dir(&node).join("primary"), b"torn").unwrap();
+
+    start_on_files(&mut node, &signer, "boot-2");
+    assert_eq!(vector_row(&node), (None, Some(Bank::A)));
+    let b = managed_nad(&node, &managed, "boot-2");
+    b.bank_provider().banks().unwrap();
+
+    assert_eq!(row(&node), (Bank::A, true), "back, and B not adopted");
+    let mut machine = machine_mgr::MachineRegistry::builder(b.entity_info.clone())
+        .with_shared_selector(node.selector.clone())
+        .with_arc(component(&b))
+        .build()
+        .unwrap();
+    let nv = node.nv.lock().unwrap().read_boot_state().unwrap();
+    machine
+        .seed_selector([("nad", &nv.banks[SET.as_index()])])
+        .unwrap();
+    assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::A)));
+    let e = b.start_flash().await.expect_err("runs B").to_string();
+    assert!(e.contains("restart starts bank A"), "{e}");
+}
+
+/// Without a boot vector there is no row to name.
+#[tokio::test]
+async fn an_update_refused_without_a_row_names_the_recorded_bank() {
+    let node = node("mgr-no-vector");
+    let managed = Managed::new(&[KERNEL]);
+    managed.device.run(Bank::B);
+    let p = IvdBankProvider::new(
+        node.nv.clone(),
+        SET,
+        false,
+        Some(node.images()),
+        "nad".into(),
+        None,
+        Some(managed.clone()),
+        None,
+    );
+    let b = nad_with(&node, p);
+
+    let e = b.start_flash().await.expect_err("runs B").to_string();
+
+    assert!(
+        e.contains("'nad' runs bank B, the node records bank A"),
+        "{e}"
+    );
+    assert!(!e.contains("row"), "{e}");
 }
 
 /// Armed and not restarted, it says which bank it runs and not what the banks

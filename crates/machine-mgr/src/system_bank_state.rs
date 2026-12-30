@@ -665,6 +665,13 @@ impl SystemBankManager {
         self.committed.get(component_id)
     }
 
+    /// Whether the vector holds an entry for `component_id` in either copy. A
+    /// PRIMARY that failed the store's check reads as absent while the
+    /// committed floor still names the component's bank.
+    pub fn has_row(&self, component_id: &str) -> bool {
+        self.entry(component_id).is_some() || self.committed_entry(component_id).is_some()
+    }
+
     /// Whether `component_id` is in a trial: its booted entry (PRIMARY) differs
     /// from its committed-floor entry (SECONDARY). An absent floor entry counts
     /// as different; a component with no booted entry is never in a trial.
@@ -683,7 +690,7 @@ impl SystemBankManager {
 
     /// Whether every component whose booted entry differs from its committed
     /// one (either side absent counts) is among `ids`.
-    pub(crate) fn trial_only_in(&self, ids: &[&str]) -> bool {
+    pub fn trial_only_in(&self, ids: &[&str]) -> bool {
         self.current
             .keys()
             .chain(self.committed.keys())
