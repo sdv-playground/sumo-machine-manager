@@ -70,6 +70,14 @@ pub trait Component: Send + Sync {
         false
     }
 
+    /// Whether the component holds the content of its two banks itself and the
+    /// manager switches it (see [`HeldContent`](crate::HeldContent)): its bank
+    /// is a row of the node's boot vector, which only its first update adds —
+    /// the start-up seed does not. Default `false`.
+    fn manager_switched(&self) -> bool {
+        false
+    }
+
     /// The parts of the staged update's manifest that are neither staged nor
     /// held by the component, by part name: what the client still has to send.
     /// Empty when everything is there, `None` when no update is staged.

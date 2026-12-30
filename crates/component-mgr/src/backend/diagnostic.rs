@@ -1042,8 +1042,9 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
         // contention that turned the campaign-viewer's poll cycle into
         // a 10-15 s blocked dance during flash on QNX/eMMC.
         // One exception, which does not wait for it either: a component that
-        // switches itself may have had its trial settled since.
-        if self.owns_switch() {
+        // switches itself may have had its trial settled since, one the
+        // manager switches may have been adopted.
+        if self.reports_its_bank() {
             if let Ok(nv) = self.nv.try_lock() {
                 self.follow_settled_trial_locked(&nv);
             }
@@ -2868,7 +2869,13 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             } else {
                 None
             };
-            let active = banks.active;
+            // The armed bank. A component the manager switches reports the one
+            // it still runs as `active` until the restart.
+            let armed = self.bank_provider.active_bank();
+            let active = match banks.inactive {
+                Some(other) if self.manager_switched() && other.bank == armed => other,
+                _ => banks.active,
+            };
             if let (Some(state), Some(id)) = (state, active.update_id) {
                 held.push(HeldUpdate {
                     id,
@@ -2891,7 +2898,15 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
 
     async fn commit_flash(&self) -> BackendResult<()> {
         self.ensure_updatable()?;
-        self.preflight_commit()?;
+        // A node verdict has asked the component already, before it committed
+        // any member: a component that stops answering since must not leave
+        // the other members committed without it.
+        if self.runs_trial.swap(false, Ordering::SeqCst) {
+            self.preflight_commit_local()?;
+        } else {
+            self.preflight_commit()?;
+            self.runs_trial.store(false, Ordering::SeqCst);
+        }
         // An update staged in place is committed in place: its staged
         // manifest becomes the live one. No bank flips, nothing in NV moves,
         // and no guest boots new content, so there is no enrolment to arm.
@@ -2961,6 +2976,7 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 "rollback not supported for this component".into(),
             ));
         }
+        self.runs_trial.store(false, Ordering::SeqCst);
         // An update staged in place is dropped in place: the staged manifest
         // goes, the bank's content and live manifest stay — no bank is wiped.
         if self.staged_in_place()? {

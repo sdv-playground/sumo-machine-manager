@@ -229,7 +229,7 @@ impl Node {
     /// and counts the boot, the coordinator reads it and the boot id, and
     /// each set's start-up release of a rollback's restart runs, as the
     /// factory runs it. The same `boot` again is a process restart.
-    fn start(&mut self, boot: &str) {
+    pub(super) fn start(&mut self, boot: &str) {
         self.restart();
         self.boot = Some(boot.into());
         self.selector

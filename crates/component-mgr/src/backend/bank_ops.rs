@@ -211,16 +211,30 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             .is_some_and(|content| content.switch().is_some())
     }
 
-    /// The bank a component that switches itself runs, asked now; `None` for
-    /// any other component.
+    /// Whether this two-bank component holds its content itself, of either
+    /// kind: it says which bank it runs
+    /// ([`HeldContent::running`](machine_mgr::HeldContent::running)).
+    pub(super) fn reports_its_bank(&self) -> bool {
+        !self.config.single_bank && self.bank_provider.held_content().is_some()
+    }
+
+    /// Whether this two-bank component holds its content itself and the
+    /// manager switches it: its bank is a row of the boot vector, armed,
+    /// committed and rolled back there like any A/B component's.
+    pub(crate) fn manager_switched(&self) -> bool {
+        self.reports_its_bank() && !self.owns_switch()
+    }
+
+    /// The bank a two-bank component that holds its content itself runs, asked
+    /// now; one that does not say is an error. `None` for any other component.
     pub(super) fn own_running_bank(&self) -> BackendResult<Option<Bank>> {
-        if !self.owns_switch() {
+        if !self.reports_its_bank() {
             return Ok(None);
         }
         let running = self
             .bank_provider
             .own_running_bank()
-            .transpose()
+            .unwrap_or_else(|| Err(HeldContentError::Unavailable("it does not say".into())))
             .map_err(|e| {
                 let id = &self.entity_info.id;
                 BackendError::Transport(match e {
@@ -234,17 +248,20 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         if let Ok(nv) = self.nv.lock() {
             self.follow_settled_trial_locked(&nv);
         }
-        Ok(running)
+        Ok(Some(running))
     }
 
     /// The bank provider settles the trial of a component that switches
-    /// itself with the first answer the component gives, which may be long
+    /// itself, and adopts one the manager switches that has no boot-vector
+    /// row, with the first answer the component gives, which may be long
     /// after this backend was built: when NV's committed bank is then another
     /// one than what is served, serve that. Not in trial, where NV names the
     /// new bank before the component has switched to it. Any other component:
     /// nothing.
     pub(super) fn follow_settled_trial_locked(&self, nv: &NvStore<D>) {
-        if !self.owns_switch() {
+        let follows = self.owns_switch()
+            || self.manager_switched() && self.bank_provider.selected_bank().is_none();
+        if !follows {
             return;
         }
         let Some(state) = nv.read_boot_state() else {
@@ -262,12 +279,17 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// target is the sibling of the bank the component runs, so NV's
     /// committed bank, which every step derives the target from, is set to
     /// that one when the component was found on the other. A component that
-    /// does not say refuses the update, nothing written. Any other component:
-    /// nothing.
+    /// does not say refuses the update, nothing written. One the manager
+    /// switches runs the bank the node committed, or its update is refused:
+    /// NV does not follow it ([`Self::ensure_runs_committed`]). Any other
+    /// component: nothing.
     pub(super) fn settle_running_bank(&self) -> BackendResult<()> {
         let Some(running) = self.own_running_bank()? else {
             return Ok(());
         };
+        if self.manager_switched() {
+            return self.ensure_runs_committed(running);
+        }
         let moved = {
             let mut nv = self
                 .nv
@@ -286,10 +308,36 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         Ok(())
     }
 
-    /// Before the staged update of a component that switches itself is
+    /// Before an update of a component the manager switches is staged, which
+    /// reports it runs `running`: that must be the bank the node committed,
+    /// whose sibling the update is written to. Without a boot-vector row it is
+    /// adopted instead; an older update staged for the bank it runs, which is
+    /// what kept the provider from doing that, is forgotten.
+    fn ensure_runs_committed(&self, running: Bank) -> BackendResult<()> {
+        if running == self.bank_provider.target_bank()
+            && self.bank_provider.selected_bank().is_none()
+        {
+            self.bank_provider
+                .write_staging_record(running, None)
+                .map_err(|e| BackendError::Internal(format!("write staging record: {e}")))?;
+            self.own_running_bank()?;
+        }
+        let target = self.bank_provider.target_bank();
+        if running == target {
+            return Err(BackendError::InvalidRequest(format!(
+                "update refused: '{}' reports it runs bank {running:?}, the node committed bank \
+                 {:?} — restart the node so that it runs that one, then send the update",
+                self.entity_info.id,
+                target.other()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Before the staged update of a component that holds its content itself is
     /// installed: the bank it was staged for must still be the idle one.
     pub(super) fn ensure_target_is_idle(&self) -> BackendResult<()> {
-        if !self.owns_switch() {
+        if !self.reports_its_bank() {
             return Ok(());
         }
         let target = self.determine_target_bank()?;
@@ -665,7 +713,54 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// fall-back is invisible to this process (`running_bank` is seeded from NV
     /// `active_bank`), so that too is the orchestrator's call. Read-only so a node
     /// verdict can preflight every candidate before any mutates durable state.
+    ///
+    /// One more fact for a component the manager switches: it reports which
+    /// bank it runs, and that must be the trial bank
+    /// (`ensure_runs_trial`).
     pub fn preflight_commit(&self) -> BackendResult<()> {
+        self.runs_trial.store(false, Ordering::SeqCst);
+        self.preflight_commit_local()?;
+        self.ensure_runs_trial()
+    }
+
+    /// A component the manager switches and in trial must report that it runs
+    /// the trial bank: `Busy` when it reports the other or gives no answer —
+    /// the trial stays, until a verdict. Any other component: nothing.
+    fn ensure_runs_trial(&self) -> BackendResult<()> {
+        if !self.manager_switched() {
+            return Ok(());
+        }
+        let trial = {
+            let nv = self
+                .nv
+                .lock()
+                .map_err(|_| BackendError::Internal("nv lock".into()))?;
+            let state = nv
+                .read_boot_state()
+                .ok_or_else(|| BackendError::Internal("no boot state".into()))?;
+            let row = &state.banks[self.bank_set.as_index()];
+            if row.committed {
+                return Ok(());
+            }
+            row.active_bank
+        };
+        let reported = match self.bank_provider.own_running_bank() {
+            Some(Ok(running)) if running == trial => {
+                self.runs_trial.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            Some(Ok(running)) => format!("it reports bank {running:?}"),
+            Some(Err(e)) => format!("no answer which bank it runs: {e}"),
+            None => "no answer which bank it runs".to_string(),
+        };
+        Err(BackendError::Busy(format!(
+            "commit refused: '{}' must run its trial bank {trial:?}, {reported} — still in trial",
+            self.entity_info.id
+        )))
+    }
+
+    /// What [`Self::preflight_commit`] refuses without asking the component.
+    pub(super) fn preflight_commit_local(&self) -> BackendResult<()> {
         self.ensure_updatable()?;
         if self.config.single_bank {
             return Ok(());

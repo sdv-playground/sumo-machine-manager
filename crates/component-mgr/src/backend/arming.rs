@@ -96,6 +96,14 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             FlashSessionState::Complete if transfer == Some(FlashState::AwaitingActivation) => {
                 MemberState::Prepared
             }
+            // Complete with parts the component holds itself, whose payloads it
+            // still takes until an execute.
+            FlashSessionState::AwaitingPayload { parts, present, .. }
+                if transfer == Some(FlashState::AwaitingActivation)
+                    && absent_parts(parts, present).is_empty() =>
+            {
+                MemberState::Prepared
+            }
             // Staged in place, or settled.
             FlashSessionState::Complete => MemberState::Other,
             FlashSessionState::AwaitingManifest | FlashSessionState::AwaitingPayload { .. } => {
@@ -521,7 +529,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             };
             // Without the install in NV that is the bank the component runs,
             // with no trial to roll back: it is not switched.
-            if self.owns_switch() && !self.arm_installed.load(Ordering::SeqCst) {
+            if self.reports_its_bank() && !self.arm_installed.load(Ordering::SeqCst) {
                 return Err(BackendError::Internal(
                     "bank activation failed: the install is not recorded in NV — nothing \
                      activated; send the manifest again"

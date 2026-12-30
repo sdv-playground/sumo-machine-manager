@@ -91,9 +91,10 @@ pub trait BankActivator: Send + Sync {
     ///
     /// Honoured for a single-bank component (the node switches it in one
     /// activation, however many banks the component itself has), and for a
-    /// two-bank one that also switches itself ([`HeldContent::switch`]). An
-    /// activator that wraps another forwards it. Default `None`: the bank
-    /// directory is the component's content.
+    /// two-bank one of either kind: self-switching or manager-switched
+    /// ([`HeldContent::switch`] tells which). An activator that wraps another
+    /// forwards it. Default `None`: the bank directory is the component's
+    /// content.
     fn held_content(&self) -> Option<&dyn HeldContent> {
         None
     }
@@ -101,6 +102,15 @@ pub trait BankActivator: Send + Sync {
 
 /// Answers for the content of a component that holds it itself. See
 /// [`BankActivator::held_content`].
+///
+/// One with two banks is of one of two kinds, and [`Self::switch`] says which:
+/// - self-switching (`Some`): it switches, commits and rolls back itself, and
+///   has no row in the node's boot vector ([`OwnSwitch`]);
+/// - manager-switched (`None`): its bank is a row of the node's boot vector,
+///   sealed, committed and rolled back in the node's transaction, and the
+///   switch is the node restart. The component writes its idle bank, stores
+///   the manifest, says what it holds and which bank it runs
+///   ([`Self::running`]). Its activator's reset kind is `RequiresEcuReset`.
 ///
 /// The engine makes every call of this trait and of [`OwnSwitch`] on a thread
 /// of its own and waits a limited time, stated at each. A call not back by
@@ -145,11 +155,25 @@ pub trait HeldContent: Send + Sync {
     fn switch(&self) -> Option<&dyn OwnSwitch> {
         None
     }
+
+    /// The bank the component reports it runs; `None`: it does not say. Read
+    /// by status polls (cached like [`Self::report`]), before an update is
+    /// staged, executed or committed, and at start. Limit: 10 s.
+    ///
+    /// A manager-switched component with two banks answers it: an update is
+    /// refused while it gives no answer, and a trial is committed only when it
+    /// reports the trial bank. Not asked of a single-bank component. Default:
+    /// the answer of [`Self::switch`], which a self-switching component
+    /// leaves as it is; `None` without one.
+    fn running(&self) -> Result<Option<Bank>, HeldContentError> {
+        self.switch().map(|s| s.running()).transpose()
+    }
 }
 
-/// The switch of a component that changes between its banks itself. Every call
-/// is repeatable: it may have been cut, or have succeeded without the node
-/// recording it. See [`HeldContent::switch`].
+/// The switch of a self-switching component, one that changes between its banks
+/// itself. Every call is repeatable: it may have been cut, or have succeeded
+/// without the node recording it. See [`HeldContent::switch`]. A
+/// manager-switched component has none.
 ///
 /// `switch`, `commit` and `rollback` are waited for 45 min each. That is an
 /// upper guard, not how long they should take: keep a tighter limit of your

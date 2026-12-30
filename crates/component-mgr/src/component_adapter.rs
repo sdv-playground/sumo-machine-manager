@@ -197,6 +197,10 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
         self.inner.owns_switch()
     }
 
+    fn manager_switched(&self) -> bool {
+        self.inner.manager_switched()
+    }
+
     fn staged_needs(&self) -> Option<Vec<String>> {
         self.inner.staged_needs()
     }

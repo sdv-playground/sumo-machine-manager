@@ -316,6 +316,10 @@ impl HeldContent for HeldQuery {
         self.activator.held_content()?.switch()?;
         Some(self)
     }
+
+    fn running(&self) -> Result<Option<Bank>, HeldContentError> {
+        self.ask(Call::Running, |c| c.running())
+    }
 }
 
 impl OwnSwitch for HeldQuery {

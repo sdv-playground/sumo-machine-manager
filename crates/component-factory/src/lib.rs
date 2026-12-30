@@ -927,14 +927,27 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
         // provisioning).
         "bank" | "hpc" | "hsm" => {
             // A component that switches between its banks itself is an A/B
-            // component with rollback, or misconfigured.
-            let owns_switch = spec.updates
-                && !deps.partition_parts.contains_key(&spec.id)
-                && deps
-                    .bank_activators
-                    .get(&spec.id)
-                    .and_then(|a| a.held_content())
-                    .is_some_and(|content| content.switch().is_some());
+            // component with rollback, or misconfigured. One with two banks
+            // that holds its content and does not is switched by its row of
+            // the boot vector.
+            let switches = deps
+                .bank_activators
+                .get(&spec.id)
+                .filter(|_| spec.updates && !deps.partition_parts.contains_key(&spec.id))
+                .and_then(|a| a.held_content())
+                .map(|content| content.switch().is_some());
+            let owns_switch = switches == Some(true);
+            if switches == Some(false)
+                && !spec.single_bank
+                && (!spec.rollback || deps.boot_selector.is_none())
+            {
+                return Err(format!(
+                    "component '{}' holds its content itself and is switched by the manager (its \
+                     activator's held content has no switch) — with two banks it needs a boot \
+                     selector and rollback (rollback: true)",
+                    spec.id
+                ));
+            }
             if owns_switch && (spec.single_bank || !spec.rollback) {
                 return Err(format!(
                     "component '{}' switches between its banks itself (its activator's held \
@@ -1404,6 +1417,56 @@ mod tests {
             };
             assert!(e.contains("'nad'") && e.contains("two banks"), "{e}");
         }
+    }
+
+    /// A component that holds its content and is switched by the manager; it
+    /// runs the bank given.
+    struct ManagerSwitched(Bank);
+
+    impl machine_mgr::BankActivator for ManagerSwitched {
+        fn activate(&self, _: &std::path::Path) -> Result<(), machine_mgr::BankActivatorError> {
+            Ok(())
+        }
+        fn held_content(&self) -> Option<&dyn machine_mgr::HeldContent> {
+            Some(self)
+        }
+    }
+
+    impl machine_mgr::HeldContent for ManagerSwitched {
+        fn holds(&self, _: &machine_mgr::HeldPart) -> Result<bool, machine_mgr::HeldContentError> {
+            Ok(false)
+        }
+        fn report(&self) -> Result<machine_mgr::HeldReport, machine_mgr::HeldContentError> {
+            Ok(Default::default())
+        }
+        fn running(&self) -> Result<Option<Bank>, machine_mgr::HeldContentError> {
+            Ok(Some(self.0))
+        }
+    }
+
+    #[test]
+    fn a_component_the_manager_switches_needs_a_boot_selector_and_rollback() {
+        let mut deps = ended_trial_deps();
+        deps.bank_activators
+            .insert("nad".into(), Arc::new(ManagerSwitched(Bank::B)));
+        let built = build_component(&spec_on_slot("nad", 5), &deps).unwrap();
+        assert!(built.component.manager_switched() && !built.component.owns_switch());
+        assert_eq!(built.component.banks().unwrap().active.bank, Bank::B);
+
+        let mut spec = spec_on_slot("nad", 5);
+        spec.rollback = false;
+        let no_rollback = build_component(&spec, &deps);
+        deps.boot_selector = None;
+        for built in [no_rollback, build_component(&spec_on_slot("nad", 5), &deps)] {
+            let Err(e) = built else {
+                panic!("built");
+            };
+            assert!(e.contains("'nad'") && e.contains("boot selector"), "{e}");
+        }
+        // With one bank it is activated, not switched.
+        let mut spec = spec_on_slot("nad", 5);
+        spec.single_bank = true;
+        assert!(build_component(&spec, &deps).is_ok());
     }
 
     /// The boot vector says the trial ended; the component runs its trial

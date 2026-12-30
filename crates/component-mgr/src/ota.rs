@@ -430,6 +430,26 @@ pub fn follow_running_bank<D: BlockDevice>(
     Ok(true)
 }
 
+/// First adoption of a component the manager switches that holds its content
+/// itself and has no boot-vector row yet: the bank it reports it runs becomes
+/// NV's committed bank ([`follow_running_bank`]). `Ok(false)`, nothing
+/// written, when NV names it already, in trial, and when an update of this
+/// node was installed into that bank (its fw meta has a `gen`): without a row
+/// that is a first trial that was rolled back, which the component still runs.
+pub fn adopt_reported_bank<D: BlockDevice>(
+    nv: &mut NvStore<D>,
+    set: BankSet,
+    running: Bank,
+) -> Result<bool, OtaError> {
+    let state = nv.read_boot_state().ok_or(OtaError::NoBootState)?;
+    if !state.banks[set.as_index()].committed
+        || nv.read_fw_meta(set, running).is_some_and(|m| m.gen > 0)
+    {
+        return Ok(false);
+    }
+    follow_running_bank(nv, set, running)
+}
+
 /// Start-up repair of an NV row whose trial ended outside this provider.
 ///
 /// The row is in trial on bank X while the boot selector holds this component

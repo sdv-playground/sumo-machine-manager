@@ -1861,53 +1861,8 @@ async fn a_manifest_does_not_settle_the_running_bank_in_trial() {
     assert!(!node.images().join("nad").exists(), "nothing staged");
 }
 
-/// [`Device`] without its switch.
-struct NoSwitch(Arc<Device>);
-impl BankActivator for NoSwitch {
-    fn activate(&self, dir: &Path) -> Result<(), BankActivatorError> {
-        self.0.activate(dir)
-    }
-    fn held_content(&self) -> Option<&dyn HeldContent> {
-        Some(self)
-    }
-}
-impl HeldContent for NoSwitch {
-    fn holds(&self, part: &HeldPart) -> Result<bool, HeldContentError> {
-        self.0.holds(part)
-    }
-    fn report(&self) -> Result<HeldReport, HeldContentError> {
-        self.0.report()
-    }
-}
-
-/// Held content on two banks without a switch of its own is ignored: the
-/// component is an ordinary A/B one and is never asked.
-#[tokio::test]
-async fn held_content_on_two_banks_without_a_switch_is_ignored() {
-    let node = Node::new("own-no-switch");
-    let device = Device::new(&[KERNEL]);
-    let p = IvdBankProvider::new(
-        node.nv.clone(),
-        SET,
-        false,
-        Some(node.images()),
-        "nad".into(),
-        Some(node.hsm.clone()),
-        Some(Arc::new(NoSwitch(device.clone()))),
-        Some(node.selector.clone()),
-    )
-    .with_hsm_crypto(node.crypto.clone());
-    assert!(p.held_content().is_none());
-    let b = nad_with(&node, p);
-
-    push_manifest(&b, "u-nad", manifest_for("nad", &[KERNEL])).await;
-
-    assert_eq!(b.staged_needs(), Some(vec!["kernel".into()]));
-    assert!(!kept_manifest(&node).exists());
-    let report = b.bank_provider().banks_report().unwrap();
-    assert!(report.held.is_none());
-    assert_eq!(device.entered(), 0, "never asked");
-}
+/// The same device without a switch of its own: the manager switches it.
+mod manager_switched_tests;
 
 /// A verdict over the component alone neither proves nor holds the vector's
 /// commit: a vector that cannot commit does not fail it.

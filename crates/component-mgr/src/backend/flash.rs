@@ -560,7 +560,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// staged nor held by the component. Empty when the update is complete;
     /// `None` when nothing is staged — also after a restart in the middle of
     /// an upload, whose manifest is gone: the client sends it again. A
-    /// component that switches itself needs its manifest again
+    /// two-bank component that holds its content itself needs its manifest again
     /// (`["manifest"]`) for a complete update too when the process restarted
     /// since: the execute records the install from it, and refuses without.
     pub(crate) fn staged_needs(&self) -> Option<Vec<String>> {
@@ -604,7 +604,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             .flatten()
             .filter(|r| r.sealed && (complete || r.update_id.is_some()))
             .map(|_| {
-                if !complete && self.owns_switch() {
+                if !complete && self.reports_its_bank() {
                     vec![MANIFEST_PART_ID.to_string()]
                 } else {
                     Vec::new()
@@ -847,7 +847,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             || !self.config.single_bank && self.bank_provider.banks().is_some_and(|b| b.in_trial);
         // Whether the trial of a component that switches itself still stands
         // is the component's to say: NV's is settled with its first answer.
-        if in_trial() && (self.own_running_bank()?.is_none() || in_trial()) {
+        if in_trial() && (!self.owns_switch() || self.own_running_bank()?.is_none() || in_trial()) {
             return Err(BackendError::Busy(format!(
                 "bank set {:?} is in trial mode (active={:?}, uncommitted) — \
                  commit or rollback the pending upgrade before starting a new one",

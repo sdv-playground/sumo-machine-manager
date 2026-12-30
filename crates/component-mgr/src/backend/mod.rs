@@ -301,6 +301,10 @@ pub struct ComponentBackend<D: BlockDevice + Send + 'static> {
     /// the staging record's `activating` marker is its own, not a failed or
     /// cut one.
     activation_running: AtomicBool,
+    /// The last [`Self::preflight_commit`] had a component the manager
+    /// switches report that it runs its trial bank; the commit that follows
+    /// does not ask again. Cleared by it and by a rollback.
+    runs_trial: AtomicBool,
 }
 
 impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
@@ -474,6 +478,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             script_exec_seq: AtomicU64::new(1),
             arm_installed: AtomicBool::new(false),
             activation_running: AtomicBool::new(false),
+            runs_trial: AtomicBool::new(false),
         };
         // Populate DID cache from NV once at construction time. After this,
         // SOVD reads of NV-backed DIDs hit RAM only — see refresh_did_cache.
@@ -708,8 +713,19 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     pub fn with_bank_provider(mut self, provider: Arc<dyn BankProvider>) -> Self {
         self.bank_provider = provider;
         self.bank_provider_override = true;
+        if self.manager_switched() {
+            // A cut after the seal of its row left its staged files.
+            if self.bank_provider.selected_bank() == Some(self.bank_provider.target_bank().other())
+            {
+                self.settle_local();
+            }
+            // Asked once at start: without a row its report is adopted.
+            if let Some(Err(e)) = self.bank_provider.own_running_bank() {
+                tracing::warn!(component = %self.entity_info.id, error = %e, "the component does not say which bank it runs — asked again later");
+            }
+        }
         // Building it may have recorded a trial the component ended itself.
-        if self.owns_switch() {
+        if self.reports_its_bank() {
             self.reread_running_bank();
         }
         // The DID cache holds the identity the replaced provider read; re-read

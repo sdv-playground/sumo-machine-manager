@@ -534,6 +534,58 @@ fn seed_gives_a_component_that_switches_itself_no_row() {
     assert!(!m.boot_selector().is_trial());
 }
 
+/// A component that holds its content itself and is switched by the manager.
+struct ManagerSwitchedComponent(BareComponent);
+
+impl Component for ManagerSwitchedComponent {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn capabilities(&self) -> &Capabilities {
+        self.0.capabilities()
+    }
+    fn manager_switched(&self) -> bool {
+        true
+    }
+}
+
+/// Without a row it gets none from the seed, whatever NV says; once it has one
+/// it is seeded like any other component: here the commit its NV has and the
+/// vector lacks is completed.
+#[test]
+fn seed_adds_no_row_for_a_component_the_manager_switches() {
+    use crate::system_bank_state::InMemorySelectorStore;
+    use nv_store::types::Bank;
+
+    let mut m = MachineRegistry::builder(entity("veh"))
+        .with_selector_store(Box::new(InMemorySelectorStore::new()))
+        .with_arc(std::sync::Arc::new(ManagerSwitchedComponent(bare("nad"))))
+        .with_arc(std::sync::Arc::new(bare("vm1")))
+        .build()
+        .unwrap();
+    let vm1 = nv_boot(Bank::A, true);
+    for nad in [nv_boot(Bank::B, true), nv_boot(Bank::B, false)] {
+        m.seed_selector([("nad", &nad), ("vm1", &vm1)]).unwrap();
+        assert_eq!(m.boot_selector().active_bank("nad"), None);
+        assert_eq!(m.boot_selector().active_bank("vm1"), Some(Bank::A));
+        assert!(!m.boot_selector().is_trial());
+    }
+
+    {
+        let shared = m.system_bank();
+        let mut sb = shared.write().unwrap();
+        sb.stage("nad", Bank::B, Default::default());
+        sb.seal(None).unwrap();
+    }
+    m.seed_selector([("nad", &nv_boot(Bank::B, false)), ("vm1", &vm1)])
+        .unwrap();
+    assert!(m.boot_selector().is_trial(), "its trial stands");
+    m.seed_selector([("nad", &nv_boot(Bank::B, true)), ("vm1", &vm1)])
+        .unwrap();
+    assert!(!m.boot_selector().is_trial());
+    assert_eq!(m.boot_selector().active_bank("nad"), Some(Bank::B));
+}
+
 #[test]
 fn seed_anchors_a_vector_with_no_committed_copy() {
     use crate::system_bank_state::{InMemorySelectorStore, SelectorStore, Transaction};

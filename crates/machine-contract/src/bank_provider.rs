@@ -521,11 +521,12 @@ pub trait BankProvider: Send + Sync {
         })
     }
 
-    /// The bank a component that switches itself
-    /// ([`HeldContent::switch`]) runs, asked now; `None` for any other. A
-    /// provider may limit how long it waits for the answer.
+    /// The bank a two-bank component that holds its content itself reports it
+    /// runs ([`HeldContent::running`]), asked now; `None` for any other, and
+    /// when it does not say. A provider may limit how long it waits for the
+    /// answer.
     fn own_running_bank(&self) -> Option<Result<Bank, HeldContentError>> {
-        self.held_content()?.switch().map(|s| s.running())
+        self.held_content()?.running().transpose()
     }
 
     /// Keep the uploaded manifest of the update being staged for `bank`,

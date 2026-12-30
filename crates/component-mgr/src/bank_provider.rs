@@ -51,8 +51,8 @@ const HELD_REPORT_TTL: Duration = Duration::from_secs(5);
 const HELD_REPORT_STALE: Duration = Duration::from_secs(30);
 
 /// A component's last answer: what it reports it holds, what that amounts to
-/// with its stored manifests verified and, of one that switches itself, the
-/// bank it runs (`None`: any other, or it could not say).
+/// with its stored manifests verified and, of one with two banks, the bank it
+/// runs (`None`: any other, or it could not say).
 #[derive(Clone)]
 struct HeldAnswer {
     report: Result<HeldReport, HeldContentError>,
@@ -229,11 +229,6 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .and_then(|a| a.held_content())
             .map(|c| c.switch().is_some());
         match switches {
-            Some(false) if !single_bank => tracing::warn!(
-                component = %provider.component_id,
-                "the activator holds its content itself, which is honoured for a single-bank \
-                 component, or one that also switches itself, only — ignored"
-            ),
             // The component factory refuses this configuration; here there is
             // no error to return.
             Some(true) if single_bank => tracing::error!(
@@ -437,8 +432,20 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             Some(answer) if self.own_switch().is_some() => answer
                 .running
                 .unwrap_or_else(|| self.fallback_target_active()),
+            Some(HeldAnswer {
+                running: Some(running),
+                ..
+            }) => *running,
             _ => self.active_bank(),
         });
+        // The boot the armed bank was sealed in: for one the manager switches,
+        // which still runs the other until the restart, the bank its row names.
+        let armed_boot = if self.manager_switched() {
+            self.selected_bank()
+                .and_then(|bank| self.read_bank(bank).install_boot_id)
+        } else {
+            active.install_boot_id.clone()
+        };
         let inactive = if let Some(held) = held.map(|answer| answer.held) {
             // The component answers for its content, both of its banks; the
             // manifest here only for what the engine knows. No answer: no
@@ -451,18 +458,17 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             let other = active.bank.other();
             // The other bank's manifest says which update it holds, unless
             // one is staged there now, which the component does not hold yet.
-            let recorded =
-                if self.own_switch().is_some() && self.read_staging_record(other).is_none() {
-                    self.read_bank(other)
-                } else {
-                    BankContents {
-                        bank: other,
-                        images: BTreeMap::new(),
-                        install_boot_id: None,
-                        update_id: None,
-                        sealed: false,
-                    }
-                };
+            let recorded = if !self.single_bank && self.read_staging_record(other).is_none() {
+                self.read_bank(other)
+            } else {
+                BankContents {
+                    bank: other,
+                    images: BTreeMap::new(),
+                    install_boot_id: None,
+                    update_id: None,
+                    sealed: false,
+                }
+            };
             idle.map(|bank| BankContents {
                 images: bank.images,
                 ..recorded
@@ -499,8 +505,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         // Or a verdict rollback discarded a trial the node still runs.
         let pending_reset = (!staged_in_place
             && reset_kind == ResetKind::RequiresEcuReset
-            && active.install_boot_id.is_some()
-            && active.install_boot_id.as_deref() == self.node_boot_id.as_deref())
+            && armed_boot.is_some()
+            && armed_boot == self.node_boot_id)
             || self.rollback_restart_owed();
         Some(ComponentBanks {
             active,
@@ -1327,7 +1333,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         required: &[String],
     ) -> Result<(), BankError> {
         // A component that holds its content itself has no files here to copy.
-        if self.single_bank || self.own_switch().is_some() {
+        if self.single_bank || self.held_content().is_some() {
             return Ok(());
         }
         let Some(images_dir) = self.images_dir.as_ref() else {
@@ -1632,6 +1638,48 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             .and_then(|content| content.switch())
     }
 
+    /// Whether this is a two-bank component that holds its content itself and
+    /// has no switch of its own: the boot vector's row for it says which bank
+    /// it runs after the next node restart.
+    fn manager_switched(&self) -> bool {
+        !self.single_bank && self.held.is_some() && self.own_switch().is_none()
+    }
+
+    /// First adoption of a component the manager switches, with any answer it
+    /// gives: while the boot vector has no row for it, the bank it reports it
+    /// runs is NV's committed one ([`ota::adopt_reported_bank`]). Nothing is
+    /// written to the vector: the first update adds the row. Not while an
+    /// update is staged for that bank — its execute is refused, and the next
+    /// upload asks again.
+    fn adopt_running(&self, running: Bank) -> Result<(), String> {
+        if !self.manager_switched()
+            || self.selector.is_none()
+            || self.selected_bank().is_some()
+            || self.read_staging_record(running).is_some()
+        {
+            return Ok(());
+        }
+        let adopted = match self.nv.lock() {
+            Ok(mut nv) => {
+                ota::adopt_reported_bank(&mut nv, self.bank_set, running).map_err(|e| e.to_string())
+            }
+            Err(_) => Err("nv lock poisoned".to_string()),
+        };
+        match adopted {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                tracing::warn!(component = %self.component_id, running = ?running, "no boot-vector row yet — the bank the component reports it runs is NV's committed one now");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!(component = %self.component_id, running = ?running, error = %e, "the bank the component runs could not be recorded in NV — tried again at its next answer");
+                Err(format!(
+                    "it runs bank {running:?} and NV could not record it: {e}"
+                ))
+            }
+        }
+    }
+
     /// NV's row of this set: the active bank and whether it is committed.
     fn nv_row(&self) -> Option<(Bank, bool)> {
         let state = self.nv.lock().ok()?.read_boot_state()?;
@@ -1851,8 +1899,8 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
 
     /// The component's last answer, asked anew once it is older than
     /// [`HELD_REPORT_TTL`]. `None` for a component without held content. One
-    /// that switches itself and does not say which bank it runs reports
-    /// nothing: its report could not be put to a bank.
+    /// with two banks that cannot be asked which bank it runs reports nothing:
+    /// its report could not be put to a bank.
     ///
     /// One caller asks at a time, with nothing locked. Any other meanwhile
     /// gets the last answer up to [`HELD_REPORT_STALE`], else `Unavailable`,
@@ -1887,14 +1935,10 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             cache.forgotten
         };
         let asking = Asking(&self.held_report);
-        let switches = self.own_switch().is_some();
+        let two_banks = !self.single_bank;
         let (running, report) = query
             .ask(Call::Report, move |content| {
-                let running = content
-                    .switch()
-                    .filter(|_| switches)
-                    .map(|s| s.running())
-                    .transpose()?;
+                let running = if two_banks { content.running()? } else { None };
                 Ok((running, content.report()))
             })
             .unwrap_or_else(|e| (None, Err(e)));
@@ -1918,6 +1962,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
         if let Some(running) = running {
             // An error is logged there, and refuses an update, not a report.
             let _ = self.settle_own_trial(running);
+            let _ = self.adopt_running(running);
         }
         Some(answer)
     }
@@ -2260,9 +2305,10 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // fallback would — behaviour-preserving. An absent selection for this
         // set (e.g. selector not yet seeded for it) falls through to NV too.
         // A component that switches itself says which bank it runs; when it
-        // cannot be asked, NV's active bank.
+        // cannot be asked, NV's active bank. So for one the manager switches
+        // that has no row yet: NV follows its report then.
         self.selected_bank().unwrap_or_else(|| {
-            if self.own_switch().is_some() {
+            if self.own_switch().is_some() || self.manager_switched() {
                 self.fallback_target_active()
             } else {
                 self.fallback_active_bank()
@@ -2638,21 +2684,22 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         // read and verify, what it writes can be signed): a vector that
         // cannot seal fails the activation with nothing activated.
         self.check_activate(bank)?;
+        let manifest = self.manifest_to_store(bank)?;
         // Run the activator (IFS write, partition swap, RT launcher …) before
         // the seal so a failure short-circuits with `?` BEFORE the selector
         // below is sealed: the engine can then roll NV back without the boot
-        // selector pointing at a half-activated bank.
+        // selector pointing at a half-activated bank. A component that holds
+        // its content itself stores the manifest with it here too, so the row
+        // never names a bank without its manifest.
         //
-        // For VMs (`bank_activator == None`) the block is skipped — VMs have no
-        // activator; their qvm/process cycle is the activation. This matches the
-        // finalize block that is skipped when no activator is configured.
-        if let (Some(activator), Some(images_dir)) =
-            (self.bank_activator.as_ref(), self.images_dir.as_ref())
-        {
-            let bank_dir = images_dir.join(&self.dir_name).join(bank_dir_name(bank));
-            activator
-                .activate(&bank_dir)
-                .map_err(|e| BankError::Failed(format!("bank activation failed: {e}")))?;
+        // For VMs (`bank_activator == None`) the block does nothing — VMs have
+        // no activator; their qvm/process cycle is the activation. This matches
+        // the finalize block that is skipped when no activator is configured.
+        if let Some(bank_dir) = self.target_bank_dir(bank) {
+            let written = self.write_content(&bank_dir, manifest.as_deref());
+            // Whatever it did, what the component holds may have changed.
+            self.forget_held_answer();
+            written.map_err(|e| BankError::Failed(format!("bank activation failed: {e}")))?;
         }
         // Record the activation in the boot selector (the boot authority): stage
         // + seal so the selector's PRIMARY now reflects the just-activated bank.
@@ -2672,6 +2719,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         if self.seal_row(bank)? {
             return Ok(self.reset_kind());
         }
+        self.drop_held_payloads(bank);
         // The bank is armed: the update is no longer staged or prepared, and
         // its record is no longer a fact about it. Best-effort — the bank's
         // seal and the trial state carry the update from here.
@@ -2683,7 +2731,9 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
 
     fn settle_armed(&self, bank: Bank) {
         // As at the end of `activate`: the bank is armed now that the node
-        // arming sealed its row.
+        // arming sealed its row. Until then a failed arming leaves the update
+        // prepared, its payload files included.
+        self.drop_held_payloads(bank);
         if let Err(e) = self.store_staging_record(bank, None) {
             tracing::warn!(bank = ?bank, error = %e, "staging record not removed at arming");
         }
@@ -2906,8 +2956,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn held_content(&self) -> Option<&dyn HeldContent> {
-        let held: &dyn HeldContent = self.held.as_ref()?;
-        (self.single_bank || held.switch().is_some()).then_some(held)
+        self.held.as_ref().map(|held| held as &dyn HeldContent)
     }
 
     fn held_report(&self) -> Option<Result<HeldReport, HeldContentError>> {
@@ -2923,7 +2972,16 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
     }
 
     fn own_running_bank(&self) -> Option<Result<Bank, HeldContentError>> {
-        Some(self.ask_running(self.own_switch()?))
+        if let Some(switch) = self.own_switch() {
+            return Some(self.ask_running(switch));
+        }
+        let content = self.held_content().filter(|_| !self.single_bank)?;
+        let running = content.running().transpose()?;
+        Some(running.and_then(|running| {
+            self.adopt_running(running)
+                .map_err(HeldContentError::Failed)?;
+            Ok(running)
+        }))
     }
 
     fn keep_manifest(&self, bank: Bank, manifest: &[u8]) -> Result<(), BankError> {
@@ -2966,7 +3024,7 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         !self.single_bank
             && self.images_dir.is_some()
             && self.hsm_crypto.is_some()
-            && self.own_switch().is_none()
+            && self.held_content().is_none()
     }
 
     /// Sign `identity` over the active bank's installed inventory, at its
