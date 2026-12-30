@@ -2255,7 +2255,10 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
             (Some(coord), Some(vector)) if !self.config.single_bank && !self.owns_switch() => {
                 self.arm_node(coord, &vector).await
             }
-            _ => self.finalize_local().await,
+            _ => {
+                self.ready_to_arm()?;
+                self.finalize_local().await
+            }
         }
     }
 
@@ -2870,18 +2873,24 @@ impl<D: BlockDevice + Send + 'static> DiagnosticBackend for ComponentBackend<D> 
                 None
             };
             // The armed bank. A component the manager switches reports the one
-            // it still runs as `active` until the restart.
-            let armed = self.bank_provider.active_bank();
-            let active = match banks.inactive {
-                Some(other) if self.manager_switched() && other.bank == armed => other,
-                _ => banks.active,
+            // it still runs as `active` until the restart: never that one's
+            // update for the armed one's.
+            let armed = if self.manager_switched() {
+                let bank = self.bank_provider.active_bank();
+                [Some(banks.active), banks.inactive]
+                    .into_iter()
+                    .flatten()
+                    .find(|b| b.bank == bank)
+            } else {
+                Some(banks.active)
             };
-            if let (Some(state), Some(id)) = (state, active.update_id) {
+            let id = armed.as_ref().and_then(|b| b.update_id.clone());
+            if let (Some(state), Some(armed), Some(id)) = (state, armed, id) {
                 held.push(HeldUpdate {
                     id,
-                    bank: letter(active.bank),
+                    bank: letter(armed.bank),
                     state,
-                    parts: active
+                    parts: armed
                         .images
                         .into_iter()
                         .map(|(name, img)| HeldPart {

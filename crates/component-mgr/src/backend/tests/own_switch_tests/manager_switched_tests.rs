@@ -5,7 +5,12 @@
 // switch is the node restart.
 // ===========================================================================
 use super::*;
-use machine_mgr::SharedSystemBankState;
+use machine_mgr::node_update::NodeCoordinator;
+use machine_mgr::system_bank_state::Reason;
+use machine_mgr::{
+    FileSelectorStore, InMemorySelectorStore, SharedSystemBankState, SignerMode, SwitchableSigner,
+    SystemBankManager,
+};
 
 /// What the component says when it is asked which bank it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +19,21 @@ enum Says {
     Runs,
     /// Nothing about it.
     Nothing,
+    /// The bank it runs, and nothing of what the banks hold.
+    BankOnly,
 }
+
+/// Where the power goes during an execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Before the content is written.
+    Content,
+    /// The manifest is stored, the row not sealed.
+    Stored,
+}
+
+/// The cut, that it was reached, and until when it is held.
+type ArmedCut = (Cut, mpsc::Sender<()>, mpsc::Receiver<()>);
 
 /// [`Device`] without a switch of its own.
 struct Managed {
@@ -23,21 +42,57 @@ struct Managed {
     vector: Mutex<Option<SharedSystemBankState>>,
     /// The vector's row for it, at each `store_manifest`.
     row_at_store: Mutex<Vec<Option<Bank>>>,
+    /// An execute that gets there says so, and goes no further until the
+    /// other end is dropped.
+    cut: Mutex<Option<ArmedCut>>,
+    /// Goes away once a manifest is stored.
+    signer: Mutex<Option<SwitchableSigner>>,
 }
 
 impl Managed {
     fn new(idle: &[(&str, &[u8])]) -> Arc<Self> {
+        Self::over(Device::new(idle))
+    }
+
+    fn over(device: Arc<Device>) -> Arc<Self> {
         Arc::new(Self {
-            device: Device::new(idle),
+            device,
             says: Mutex::new(Says::Runs),
             vector: Mutex::new(None),
             row_at_store: Mutex::new(Vec::new()),
+            cut: Mutex::new(None),
+            signer: Mutex::new(None),
         })
+    }
+
+    fn at(&self, here: Cut) {
+        let cut = self.cut.lock().unwrap().take_if(|(at, ..)| *at == here);
+        if let Some((_, reached, released)) = cut {
+            reached.send(()).unwrap();
+            let _ = released.recv();
+        }
+    }
+
+    /// Execute `b`'s update up to `cut`. It stays there while what this
+    /// returns is kept.
+    fn execute_cut_at(&self, b: Backend, cut: Cut) -> mpsc::Sender<()> {
+        let (reached, was_reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *self.cut.lock().unwrap() = Some((cut, reached, released));
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _ = rt.block_on(b.finalize_flash());
+        });
+        was_reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        release
     }
 }
 
 impl BankActivator for Managed {
     fn activate(&self, dir: &Path) -> Result<(), BankActivatorError> {
+        self.at(Cut::Content);
         self.device.activate(dir)
     }
     fn reset_kind(&self) -> ResetKind {
@@ -53,6 +108,9 @@ impl HeldContent for Managed {
         self.device.holds(part)
     }
     fn report(&self) -> Result<HeldReport, HeldContentError> {
+        if *self.says.lock().unwrap() == Says::BankOnly {
+            return Err(HeldContentError::Unavailable("no report".into()));
+        }
         self.device.report()
     }
     fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
@@ -60,11 +118,16 @@ impl HeldContent for Managed {
             let row = vector.read().unwrap().active_bank("nad");
             self.row_at_store.lock().unwrap().push(row);
         }
-        self.device.store_manifest(manifest)
+        self.device.store_manifest(manifest)?;
+        if let Some(signer) = &*self.signer.lock().unwrap() {
+            signer.set(SignerMode::Unavailable);
+        }
+        self.at(Cut::Stored);
+        Ok(())
     }
     fn running(&self) -> Result<Option<Bank>, HeldContentError> {
         let running = OwnSwitch::running(&*self.device)?;
-        Ok((*self.says.lock().unwrap() == Says::Runs).then_some(running))
+        Ok((*self.says.lock().unwrap() != Says::Nothing).then_some(running))
     }
 }
 
@@ -74,6 +137,7 @@ fn start(node: &mut Node, boot: &str) {
     let mut nv = node.nv.lock().unwrap();
     let vector = node.selector.read().unwrap();
     crate::ota::settle_ended_trial(&mut nv, SET, &vector, "nad").unwrap();
+    crate::ota::settle_trial_without_row(&mut nv, SET, &vector, "nad").unwrap();
     crate::ota::settle_rollback_restart(&mut nv, SET, &vector, Some(boot)).unwrap();
 }
 
@@ -150,7 +214,11 @@ async fn both_in_trial(tag: &str) -> (Node, Arc<Managed>, Backend, Backend) {
     let vm1 = prepare_vm1(&node).await;
     prepare(&b).await;
     vm1.finalize_flash().await.unwrap();
-    assert_eq!(vector_row(&node), (Some(Bank::B), None), "armed by vm1");
+    assert_eq!(
+        vector_row(&node),
+        (Some(Bank::B), Some(Bank::A)),
+        "armed by vm1"
+    );
     drop((b, vm1));
 
     start(&mut node, "boot-2");
@@ -185,7 +253,7 @@ async fn an_update_is_armed_in_the_vector_and_committed_after_the_node_restart()
         [PAIR[0], PAIR[1], "rootfs"]
     );
     assert!(managed.device.calls().is_empty(), "it is not switched");
-    assert_eq!(vector_row(&node), (Some(Bank::B), None));
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
     assert_eq!(row(&node), (Bank::B, false));
     assert_eq!(bank_files(&node, "bank_b"), PAIR, "the payload is gone");
     assert_eq!(b.bank_provider().staging_record(Bank::B).unwrap(), None);
@@ -264,13 +332,13 @@ async fn a_manifest_that_is_not_stored_arms_nothing() {
     let b = managed_nad(&node, &managed, "boot-1");
     let vm1 = prepare_vm1(&node).await;
     prepare(&b).await;
-    let vector = node.selector_state();
     managed.device.set_fails(Some(Fails::Store));
 
     let e = vm1.finalize_flash().await.expect_err("not stored");
 
     assert!(e.to_string().contains("manifest not stored"), "{e}");
-    assert_eq!(node.selector_state(), vector, "no vector write");
+    assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::A)));
+    assert!(!node.selector.read().unwrap().is_trial());
     assert_eq!(
         (row(&node), vm1_row(&node)),
         ((Bank::A, true), (Bank::A, true))
@@ -279,7 +347,7 @@ async fn a_manifest_that_is_not_stored_arms_nothing() {
     assert_eq!(bank_files(&node, "bank_b"), [PAIR[0], PAIR[1], "rootfs"]);
     managed.device.set_fails(None);
     vm1.finalize_flash().await.unwrap();
-    assert_eq!(vector_row(&node), (Some(Bank::B), None));
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
 }
 
 #[tokio::test]
@@ -338,7 +406,7 @@ async fn a_commit_is_refused_for_all_unless_it_reports_the_trial_bank() {
             (row(&node), vm1_row(&node)),
             ((Bank::A, true), (Bank::A, true))
         );
-        assert_eq!(vector_row(&node), (None, None), "no row again");
+        assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::A)));
     }
 }
 
@@ -360,6 +428,23 @@ async fn a_component_that_answered_the_verdict_is_not_asked_again() {
     managed.device.set_fails(Some(Fails::Running));
     let e = b.commit_flash().await.expect_err("no answer");
     assert!(matches!(e, BackendError::Busy(_)), "{e:?}");
+    assert_eq!(row(&node), (Bank::B, false));
+}
+
+/// The answer it gave a verdict that another member refused is not one for a
+/// later commit.
+#[tokio::test]
+async fn the_answer_to_a_refused_verdict_does_not_count_for_a_later_commit() {
+    let (node, managed, vm1, b) = both_in_trial("mgr-asked-refused").await;
+    *vm1.running_bank.lock().unwrap() = Bank::A;
+
+    let out = verdict(&node, &[component(&b), component(&vm1)], Verdict::Commit).await;
+
+    assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+    assert!(out.errors[0].starts_with("vm1: "), "{:?}", out.errors);
+    managed.device.set_fails(Some(Fails::Running));
+    let e = b.commit_flash().await.expect_err("asked again");
+    assert!(e.to_string().contains("no answer"), "{e}");
     assert_eq!(row(&node), (Bank::B, false));
 }
 
@@ -388,7 +473,9 @@ async fn an_upload_is_refused_when_it_does_not_run_the_committed_bank() {
     for e in [upload, session] {
         let e = e.to_string();
         assert!(
-            e.contains("'nad'") && e.contains("runs bank A") && e.contains("committed bank B"),
+            e.contains("'nad' runs bank A")
+                && e.contains("row for it says bank B")
+                && e.contains("restart starts bank B"),
             "{e}"
         );
     }
@@ -401,6 +488,13 @@ async fn an_upload_is_refused_when_it_does_not_run_the_committed_bank() {
     let e = b.start_flash().await.expect_err("no answer");
     assert!(matches!(e, BackendError::Transport(_)), "{e:?}");
     managed.device.set_fails(None);
+
+    // One that answers without a bank is not waited for.
+    *managed.says.lock().unwrap() = Says::Nothing;
+    let e = b.start_flash().await.expect_err("does not say");
+    assert!(matches!(e, BackendError::InvalidRequest(_)), "{e:?}");
+    assert!(e.to_string().contains("cannot be updated"), "{e}");
+    *managed.says.lock().unwrap() = Says::Runs;
     b.start_flash().await.unwrap();
 }
 
@@ -418,8 +512,8 @@ async fn an_execute_is_refused_when_it_runs_the_target_bank() {
 }
 
 /// Its bank before any update of this node is the one it reports. Nothing is
-/// written to the vector for that; its first update adds the row, and a
-/// rollback of that takes it away.
+/// written to the vector for that; its first update commits a row naming that
+/// bank, and a rollback of the update returns to it.
 #[tokio::test]
 async fn a_component_without_a_row_is_adopted_from_its_report() {
     let mut node = node("mgr-adopt");
@@ -440,7 +534,7 @@ async fn a_component_without_a_row_is_adopted_from_its_report() {
     push_manifest(&b, "u-first", manifest_for("nad", &[OLD])).await;
     assert_eq!(b.staged_needs(), Some(vec![]), "bank A holds it");
     b.finalize_flash().await.unwrap();
-    assert_eq!(vector_row(&node), (Some(Bank::A), None));
+    assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::B)));
     assert_eq!(row(&node), (Bank::A, false));
     drop(b);
 
@@ -449,7 +543,7 @@ async fn a_component_without_a_row_is_adopted_from_its_report() {
     let b = managed_nad(&node, &managed, "boot-2");
     let out = verdict(&node, &[component(&b)], Verdict::Rollback).await;
     assert!(out.errors.is_empty(), "{:?}", out.errors);
-    assert_eq!(vector_row(&node), (None, None), "no row again");
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::B)));
     assert_eq!(row(&node), (Bank::B, true));
 
     // It still runs the bank that was rolled back: not adopted, by a poll or
@@ -461,9 +555,9 @@ async fn a_component_without_a_row_is_adopted_from_its_report() {
     start(&mut node, "boot-3");
     let b = managed_nad(&node, &managed, "boot-3");
     let e = b.start_flash().await.expect_err("runs A").to_string();
-    assert!(e.contains("runs bank A") && e.contains("committed bank B"));
+    assert!(e.contains("runs bank A") && e.contains("restart starts bank B"));
     assert_eq!(row(&node), (Bank::B, true));
-    assert_eq!(vector_row(&node), (None, None));
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::B)));
 
     // Back on the adopted bank it takes updates again.
     managed.device.run(Bank::B);
@@ -508,28 +602,237 @@ async fn a_component_is_adopted_with_its_first_answer() {
     assert_eq!(b.bank_provider().target_bank(), Bank::B);
 }
 
-/// The boot stage ends its first trial: no row again, and NV follows at the
-/// start.
+/// `node`, whose first update of the component was cut, starts in `boot`: NV
+/// and the row are on the bank it had, and it takes updates.
+async fn assert_first_trial_over(node: &mut Node, managed: &Arc<Managed>, boot: &str) {
+    start(node, boot);
+    let b = managed_nad(node, managed, boot);
+    assert_eq!(row(node), (Bank::A, true));
+    assert_eq!(vector_row(node), (Some(Bank::A), Some(Bank::A)));
+    let banks = b.bank_provider().banks().unwrap();
+    assert!(!banks.in_trial && !banks.pending_reset);
+    assert_eq!(banks.active.bank, Bank::A);
+    b.start_flash().await.unwrap();
+}
+
+/// Cut with NV in trial and the row not sealed: the start ends the trial, on
+/// the row the update committed first.
 #[tokio::test]
-async fn a_first_trial_the_boot_stage_ends_leaves_no_row() {
-    let mut node = node("mgr-boot-stage");
+async fn a_first_trial_cut_before_its_seal_is_over_at_the_next_start() {
+    for (tag, cut) in [
+        ("mgr-cut-content", Cut::Content),
+        ("mgr-cut-stored", Cut::Stored),
+    ] {
+        let mut node = node(tag);
+        let managed = Managed::new(&[KERNEL]);
+        let b = managed_nad(&node, &managed, "boot-1");
+        prepare(&b).await;
+        let _down = managed.execute_cut_at(b, cut);
+        assert_eq!(row(&node), (Bank::B, false), "{cut:?}");
+        // The process after the cut has no call into the component under way.
+        let managed = Managed::over(managed.device.clone());
+
+        assert_first_trial_over(&mut node, &managed, "boot-2").await;
+    }
+}
+
+/// The boot stage ends its first trial, also one cut after the seal and
+/// before the restart was recorded as owed.
+#[tokio::test]
+async fn a_first_trial_the_boot_stage_ends_is_over_at_the_next_start() {
+    for (tag, owed) in [("mgr-boot-stage", true), ("mgr-boot-stage-cut", false)] {
+        let mut node = node(tag);
+        let managed = Managed::new(&[KERNEL]);
+        let b = managed_nad(&node, &managed, "boot-1");
+        prepare(&b).await;
+        b.finalize_flash().await.unwrap();
+        b.set_reboot_owed(owed).unwrap();
+        drop(b);
+        let ended = node.selector.write().unwrap().rollback(Reason::BootStage);
+        ended.unwrap();
+        assert_eq!(row(&node), (Bank::B, false));
+
+        assert_first_trial_over(&mut node, &managed, "boot-2").await;
+    }
+}
+
+/// A rollback verdict of its first trial cut between the vector and NV.
+#[tokio::test]
+async fn a_rollback_of_a_first_trial_cut_before_nv_is_finished_at_the_next_start() {
+    let mut node = node("mgr-cut-rollback");
     let managed = Managed::new(&[KERNEL]);
     let b = managed_nad(&node, &managed, "boot-1");
     prepare(&b).await;
     b.finalize_flash().await.unwrap();
     drop(b);
-    node.selector
-        .write()
-        .unwrap()
-        .rollback(machine_mgr::system_bank_state::Reason::BootStage)
+    start(&mut node, "boot-2");
+    let ended = node.selector.write().unwrap().rollback(Reason::Verdict);
+    ended.unwrap();
+    assert_eq!(row(&node), (Bank::B, false));
+
+    assert_first_trial_over(&mut node, &managed, "boot-3").await;
+}
+
+/// The only member of a vector never written before: a rollback verdict of its
+/// first trial has a committed copy to return to.
+#[tokio::test]
+async fn a_first_trial_of_the_only_member_can_be_rolled_back() {
+    let mut node = Node::new("mgr-only");
+    node.store = InMemorySelectorStore::new();
+    start(&mut node, "boot-1");
+    assert!(node.selector.read().unwrap().is_empty());
+    let managed = Managed::new(&[KERNEL]);
+    let b = managed_nad(&node, &managed, "boot-1");
+    prepare(&b).await;
+    b.finalize_flash().await.unwrap();
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
+    drop(b);
+    start(&mut node, "boot-2");
+    managed.device.run(Bank::B);
+    let b = managed_nad(&node, &managed, "boot-2");
+
+    let out = verdict(&node, &[component(&b)], Verdict::Rollback).await;
+
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.acted, ["nad"]);
+    assert_eq!(row(&node), (Bank::A, true));
+    assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::A)));
+}
+
+/// NV in trial with no row, as a version that committed none could leave it:
+/// the start ends the trial, and the component takes updates.
+#[tokio::test]
+async fn an_nv_trial_without_a_row_is_over_at_the_next_start() {
+    let mut node = node("mgr-no-row");
+    let managed = Managed::new(&[KERNEL]);
+    let b = managed_nad(&node, &managed, "boot-1");
+    let meta = crate::ota::ImageMeta {
+        fw_secver: SECVER,
+        ..Default::default()
+    };
+    crate::ota::install_precomputed(&mut node.nv.lock().unwrap(), SET, [0; 32], 0, &meta, false)
         .unwrap();
+    b.set_reboot_owed(true).unwrap();
+    drop(b);
+    assert_eq!(row(&node), (Bank::B, false));
 
     start(&mut node, "boot-2");
     let b = managed_nad(&node, &managed, "boot-2");
 
-    assert_eq!(vector_row(&node), (None, None));
     assert_eq!(row(&node), (Bank::A, true));
+    assert_eq!(vector_row(&node), (None, None), "no vector write");
+    let session = node.nv.lock().unwrap().read_update_session().unwrap();
+    assert!(!session.owes(SET));
     b.start_flash().await.unwrap();
+}
+
+/// No committed row can be written: nothing is armed, neither it nor the
+/// member whose execute it was.
+#[tokio::test]
+async fn an_update_without_a_row_to_return_to_is_refused_before_anything_is_written() {
+    let node = node("mgr-no-floor");
+    let managed = Managed::new(&[KERNEL]);
+    let b = managed_nad(&node, &managed, "boot-1");
+    let vm1 = prepare_vm1(&node).await;
+    prepare(&b).await;
+    {
+        let mut vector = node.selector.write().unwrap();
+        vector.stage("vm2", Bank::B, BTreeMap::new());
+        vector.seal(None).unwrap();
+    }
+    let (vector, nv) = (node.selector_state(), node.nv_bytes());
+
+    for execute in [&vm1, &b] {
+        let e = execute.finalize_flash().await.expect_err("a trial stands");
+
+        let e = e.to_string();
+        assert!(e.contains("'nad'") && e.contains("trial stands"), "{e}");
+        assert_eq!(
+            (node.selector_state(), node.nv_bytes()),
+            (vector.clone(), nv.clone())
+        );
+        assert_eq!(b.member_state(), MemberState::Prepared);
+        assert_eq!(vm1.member_state(), MemberState::Prepared);
+    }
+    assert!(managed.device.0.lock().unwrap().steps.is_empty());
+}
+
+/// The seal fails after the manifest was stored: NV goes back, and the update
+/// stays prepared with its payload, so the execute can be repeated.
+#[tokio::test]
+async fn a_seal_that_fails_after_the_manifest_is_stored_leaves_the_update_prepared() {
+    let mut node = node("mgr-seal-fails");
+    let signer = SwitchableSigner::new();
+    let store = FileSelectorStore::new(node.images().join("vector"), Box::new(signer.clone()));
+    let vector = SystemBankManager::load(Box::new(store)).unwrap();
+    node.selector = Arc::new(std::sync::RwLock::new(vector));
+    node.coord = Arc::new(
+        NodeCoordinator::new()
+            .with_node_boot_id("boot-1")
+            .with_system_bank(node.selector.clone()),
+    );
+    let managed = Managed::new(&[KERNEL]);
+    let b = managed_nad(&node, &managed, "boot-1");
+    prepare(&b).await;
+    *managed.signer.lock().unwrap() = Some(signer.clone());
+
+    let e = b.finalize_flash().await.expect_err("not sealed");
+
+    assert!(e.to_string().contains("not sealed"), "{e}");
+    assert_eq!(
+        managed.device.0.lock().unwrap().steps,
+        ["activate", "store"]
+    );
+    assert_eq!(row(&node), (Bank::A, true));
+    assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::A)));
+    assert_eq!(b.member_state(), MemberState::Prepared);
+    assert_eq!(bank_files(&node, "bank_b"), [PAIR[0], PAIR[1], "rootfs"]);
+    assert!(kept_manifest(&node).exists());
+
+    *managed.signer.lock().unwrap() = None;
+    signer.set(SignerMode::Ok);
+    b.finalize_flash().await.unwrap();
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
+    assert_eq!(bank_files(&node, "bank_b"), PAIR);
+}
+
+/// Armed and not restarted, it says which bank it runs and not what the banks
+/// hold: the armed update is listed, not the one it still runs.
+#[tokio::test]
+async fn a_failed_report_does_not_list_the_running_update_as_the_armed_one() {
+    let (node, managed, b) = committed_on_b("mgr-no-report").await;
+    push_manifest(&b, "u-next", manifest_for("nad", &[OLD])).await;
+    b.finalize_flash().await.unwrap();
+    *managed.says.lock().unwrap() = Says::BankOnly;
+    assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::B)));
+
+    let banks = b.bank_provider().banks().unwrap();
+    assert_eq!(banks.active.bank, Bank::B);
+    assert!(banks.active.images.is_empty(), "no report");
+    let held = b.held_updates().await.unwrap();
+
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].id.as_str(), held[0].bank.as_str()),
+        ("u-next", "A")
+    );
+    assert!(held[0].parts.is_empty());
+}
+
+/// A manifest without parts, of an ordinary A/B member: not prepared by it.
+#[tokio::test]
+async fn an_ordinary_member_whose_manifest_has_no_parts_is_open() {
+    let node = node("mgr-no-parts");
+    let vm1 = node.backend(slots::VM1, "vm1", SECVER, "2.0");
+    push_manifest(&vm1, "u-vm1", manifest_for("vm1", VM1_UPDATE)).await;
+    // As the manifest upload leaves a manifest without parts.
+    match vm1.flash_session.lock().unwrap().as_mut().unwrap() {
+        FlashSessionState::AwaitingPayload { parts, .. } => parts.clear(),
+        _ => panic!("no payload awaited"),
+    }
+    vm1.flash_transfer.lock().unwrap().as_mut().unwrap().state = FlashState::AwaitingActivation;
+
+    assert_eq!(vm1.member_state(), MemberState::Open);
 }
 
 /// Neither copies files between its bank dirs nor stages in place: they hold
@@ -610,17 +913,16 @@ async fn an_execute_after_a_process_restart_needs_the_manifest_again() {
     drop(b);
     start(&mut node, "boot-1");
     let b = managed_nad(&node, &managed, "boot-1");
-    let vector = node.selector_state();
 
     assert_eq!(b.staged_needs(), Some(vec!["manifest".into()]));
     let e = b.finalize_flash().await.expect_err("no install");
 
     assert!(e.to_string().contains("send the manifest again"), "{e}");
-    assert_eq!(node.selector_state(), vector, "no vector write");
+    assert_eq!(vector_row(&node), (Some(Bank::A), Some(Bank::A)));
     push_manifest(&b, "u-nad", manifest_for("nad", &[KERNEL, ROOTFS])).await;
     assert_eq!(b.staged_needs(), Some(vec![]), "no part is sent again");
     b.finalize_flash().await.unwrap();
-    assert_eq!(vector_row(&node), (Some(Bank::B), None));
+    assert_eq!(vector_row(&node), (Some(Bank::B), Some(Bank::A)));
 }
 
 /// Cut after the vector's seal and before the staged files went: the next

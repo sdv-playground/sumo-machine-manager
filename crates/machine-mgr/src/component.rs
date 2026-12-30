@@ -195,6 +195,11 @@ pub trait Component: Send + Sync {
         }
     }
 
+    /// The node verdict that called [`Self::preflight_commit`] has ended,
+    /// whatever its outcome: forget what the preflight kept for its commit.
+    /// Default: nothing kept.
+    fn end_preflight(&self) {}
+
     /// Post-reboot (or post-finalize for single-bank): raise the security
     /// version floor and mark this install permanent. The orchestrator calls
     /// this after verifying the new code is healthy.

@@ -67,6 +67,10 @@ pub enum MemberState {
 pub struct ArmingMember {
     /// Where the component stands.
     pub state: Arc<dyn Fn() -> MemberState + Send + Sync>,
+    /// What must hold before any member is armed, while the vector can still
+    /// be sealed and committed on its own: a component the manager switches
+    /// gets its committed row here. `Err` refuses the arming, nothing armed.
+    pub ready: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     /// Run the component's own execute work: install, activate (its row is
     /// staged on the held vector), armed state. `Err` names the failure.
     pub arm: Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>,
@@ -770,6 +774,7 @@ mod tests {
     fn member(state: MemberState) -> ArmingMember {
         ArmingMember {
             state: Arc::new(move || state),
+            ready: Arc::new(|| Ok(())),
             arm: Arc::new(|| Box::pin(async { Ok(()) })),
             undo: Arc::new(|| Box::pin(async {})),
             settle: Arc::new(|| {}),

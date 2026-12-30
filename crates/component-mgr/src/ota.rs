@@ -433,21 +433,48 @@ pub fn follow_running_bank<D: BlockDevice>(
 /// First adoption of a component the manager switches that holds its content
 /// itself and has no boot-vector row yet: the bank it reports it runs becomes
 /// NV's committed bank ([`follow_running_bank`]). `Ok(false)`, nothing
-/// written, when NV names it already, in trial, and when an update of this
-/// node was installed into that bank (its fw meta has a `gen`): without a row
-/// that is a first trial that was rolled back, which the component still runs.
+/// written, when NV names it already and in trial.
 pub fn adopt_reported_bank<D: BlockDevice>(
     nv: &mut NvStore<D>,
     set: BankSet,
     running: Bank,
 ) -> Result<bool, OtaError> {
     let state = nv.read_boot_state().ok_or(OtaError::NoBootState)?;
-    if !state.banks[set.as_index()].committed
-        || nv.read_fw_meta(set, running).is_some_and(|m| m.gen > 0)
-    {
+    if !state.banks[set.as_index()].committed {
         return Ok(false);
     }
     follow_running_bank(nv, set, running)
+}
+
+/// Start-up repair of a component the manager switches that has no boot-vector
+/// row while NV holds a trial of it: the NV row is rolled back
+/// ([`rollback`]), and the restart it may owe with it. An update commits a row
+/// before it puts NV in trial, so no trial of this version leaves that state;
+/// a record written before it did can, and nothing else would end it. Never
+/// for any other component: a missing row says nothing about its trial
+/// ([`settle_ended_trial`]).
+///
+/// Returns the committed bank NV now holds, `Ok(None)` when nothing applied
+/// and nothing was written. A start-up step, run after [`settle_ended_trial`]
+/// and like it before the backend and the provider are constructed.
+pub fn settle_trial_without_row<D: BlockDevice>(
+    nv: &mut NvStore<D>,
+    set: BankSet,
+    selector: &machine_mgr::system_bank_state::SystemBankManager,
+    component_id: &str,
+) -> Result<Option<Bank>, OtaError> {
+    let in_trial = nv
+        .read_boot_state()
+        .is_some_and(|s| !s.banks[set.as_index()].committed);
+    if !in_trial || selector.active_bank(component_id).is_some() {
+        return Ok(None);
+    }
+    let bank = rollback(nv, set)?;
+    if let Some(mut session) = nv.read_update_session().filter(|s| s.owes(set)) {
+        session.set_owed(set, false);
+        nv.write_update_session(&mut session)?;
+    }
+    Ok(Some(bank))
 }
 
 /// Start-up repair of an NV row whose trial ended outside this provider.

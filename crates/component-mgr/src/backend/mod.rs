@@ -303,7 +303,8 @@ pub struct ComponentBackend<D: BlockDevice + Send + 'static> {
     activation_running: AtomicBool,
     /// The last [`Self::preflight_commit`] had a component the manager
     /// switches report that it runs its trial bank; the commit that follows
-    /// does not ask again. Cleared by it and by a rollback.
+    /// does not ask again. Cleared by it, by a rollback, and when the node
+    /// verdict that asked ends ([`Self::end_preflight`]).
     runs_trial: AtomicBool,
 }
 

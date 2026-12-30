@@ -469,10 +469,12 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
                     sealed: false,
                 }
             };
-            idle.map(|bank| BankContents {
-                images: bank.images,
-                ..recorded
-            })
+            // The bank the row names is reported even when the component says
+            // nothing about it: the armed update is there, not in `active`.
+            let armed = self.manager_switched() && self.selected_bank() == Some(other);
+            idle.map(|bank| bank.images)
+                .or_else(|| armed.then(BTreeMap::new))
+                .map(|images| BankContents { images, ..recorded })
         } else if self.single_bank {
             None
         } else {
@@ -619,7 +621,7 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
             component = %self.component_id,
             bank = ?bank,
             generation = g.generation(),
-            "boot-vector row pinned to the bank's manifest"
+            "boot-vector row pinned and committed"
         );
         Ok(Pinned::Done)
     }
@@ -2736,6 +2738,31 @@ impl<D: BlockDevice + Send + 'static> BankProvider for IvdBankProvider<D> {
         self.drop_held_payloads(bank);
         if let Err(e) = self.store_staging_record(bank, None) {
             tracing::warn!(bank = ?bank, error = %e, "staging record not removed at arming");
+        }
+    }
+
+    fn ensure_committed_row(&self) -> Result<(), BankError> {
+        let Some(sel) = self.selector.as_ref().filter(|_| self.manager_switched()) else {
+            return Ok(());
+        };
+        let has_row = sel
+            .read()
+            .expect("selector poisoned")
+            .committed_entry(&self.component_id)
+            .is_some();
+        if has_row {
+            return Ok(());
+        }
+        let bank = match self.nv_row() {
+            Some((bank, true)) => bank,
+            Some((_, false)) => return Err(BankError::Failed("NV holds a trial of it".into())),
+            None => return Err(BankError::Failed(ota::OtaError::NoBootState.to_string())),
+        };
+        // No images, as in a row the seed writes: what that bank holds was not
+        // delivered by an update this vector armed.
+        match self.pin_row(bank, BTreeMap::new())? {
+            Pinned::Done => Ok(()),
+            Pinned::Held(why) => Err(BankError::Failed(why.into())),
         }
     }
 

@@ -114,7 +114,7 @@ fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 pub(super) struct Node {
     tmp: tempfile::TempDir,
     pub(super) nv: Arc<Mutex<NvStore<MemBlockDevice>>>,
-    store: InMemorySelectorStore,
+    pub(super) store: InMemorySelectorStore,
     pub(super) selector: SharedSystemBankState,
     pub(super) hsm: Arc<Mutex<dyn hsm::HsmProvider>>,
     pub(super) crypto: Arc<dyn hsm::HsmCryptoProvider>,
@@ -2755,6 +2755,7 @@ fn parked_member(node: &Node, id: &str) -> futures::channel::oneshot::Sender<()>
         id,
         ArmingMember {
             state: Arc::new(|| MemberState::Prepared),
+            ready: Arc::new(|| Ok(())),
             arm: Arc::new(move || {
                 let rx = rx.lock().unwrap().take();
                 Box::pin(async move {

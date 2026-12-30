@@ -231,20 +231,22 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         if !self.reports_its_bank() {
             return Ok(None);
         }
-        let running = self
-            .bank_provider
-            .own_running_bank()
-            .unwrap_or_else(|| Err(HeldContentError::Unavailable("it does not say".into())))
-            .map_err(|e| {
-                let id = &self.entity_info.id;
-                BackendError::Transport(match e {
-                    HeldContentError::Unavailable(_) => format!(
-                        "update refused: '{id}' has not answered yet which bank it runs: {e}"
-                    ),
-                    // It answered, and the answer cannot be acted on.
-                    HeldContentError::Failed(why) => format!("update refused: '{id}': {why}"),
-                })
-            })?;
+        let id = &self.entity_info.id;
+        // It answered that it does not know: asking again does not help.
+        let Some(answer) = self.bank_provider.own_running_bank() else {
+            return Err(BackendError::InvalidRequest(format!(
+                "update refused: '{id}' does not say which bank it runs; it cannot be updated"
+            )));
+        };
+        let running = answer.map_err(|e| {
+            BackendError::Transport(match e {
+                HeldContentError::Unavailable(_) => {
+                    format!("update refused: '{id}' has not answered yet which bank it runs: {e}")
+                }
+                // It answered, and the answer cannot be acted on.
+                HeldContentError::Failed(why) => format!("update refused: '{id}': {why}"),
+            })
+        })?;
         if let Ok(nv) = self.nv.lock() {
             self.follow_settled_trial_locked(&nv);
         }
@@ -258,6 +260,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     /// one than what is served, serve that. Not in trial, where NV names the
     /// new bank before the component has switched to it. Any other component:
     /// nothing.
+    ///
+    /// Reads the boot vector under the NV lock its caller holds: where both
+    /// are held, NV is taken first, as the provider's commit takes them.
     pub(super) fn follow_settled_trial_locked(&self, nv: &NvStore<D>) {
         let follows = self.owns_switch()
             || self.manager_switched() && self.bank_provider.selected_bank().is_none();
@@ -325,10 +330,10 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         let target = self.bank_provider.target_bank();
         if running == target {
             return Err(BackendError::InvalidRequest(format!(
-                "update refused: '{}' reports it runs bank {running:?}, the node committed bank \
-                 {:?} — restart the node so that it runs that one, then send the update",
+                "update refused: '{}' runs bank {running:?}, the node's row for it says bank \
+                 {row:?} — a node restart starts bank {row:?}",
                 self.entity_info.id,
-                target.other()
+                row = target.other()
             )));
         }
         Ok(())
@@ -721,6 +726,12 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         self.runs_trial.store(false, Ordering::SeqCst);
         self.preflight_commit_local()?;
         self.ensure_runs_trial()
+    }
+
+    /// The node verdict that ran [`Self::preflight_commit`] has ended: its
+    /// answer is not one for a later commit.
+    pub(crate) fn end_preflight(&self) {
+        self.runs_trial.store(false, Ordering::SeqCst);
     }
 
     /// A component the manager switches and in trial must report that it runs

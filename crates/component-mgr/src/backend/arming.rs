@@ -99,7 +99,9 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
             // Complete with parts the component holds itself, whose payloads it
             // still takes until an execute.
             FlashSessionState::AwaitingPayload { parts, present, .. }
-                if transfer == Some(FlashState::AwaitingActivation)
+                if self.manager_switched()
+                    && transfer == Some(FlashState::AwaitingActivation)
+                    && !parts.is_empty()
                     && absent_parts(parts, present).is_empty() =>
             {
                 MemberState::Prepared
@@ -118,12 +120,17 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         D: Sync,
     {
         let weak = Arc::downgrade(self);
-        let (state, arm, undo, settle) = (weak.clone(), weak.clone(), weak.clone(), weak);
+        let (state, ready) = (weak.clone(), weak.clone());
+        let (arm, undo, settle) = (weak.clone(), weak.clone(), weak);
         ArmingMember {
             state: Arc::new(move || {
                 state
                     .upgrade()
                     .map_or(MemberState::None, |b| b.member_state())
+            }),
+            ready: Arc::new(move || match ready.upgrade() {
+                Some(b) => b.ready_to_arm().map_err(|e| e.to_string()),
+                None => Err("component dropped".into()),
             }),
             arm: Arc::new(move || {
                 let b = arm.upgrade();
@@ -180,13 +187,35 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         Ok(others)
     }
 
+    /// Before this component's update is installed, and before a node arming
+    /// holds the vector's seal: a component the manager switches runs the bank
+    /// NV holds as committed, and has a committed boot-vector row naming it
+    /// (`BankProvider::ensure_committed_row`), so a trial that ends, however
+    /// it ends, ends on that row. An error refuses the update with NV and the
+    /// other rows as they were. Any other component: nothing.
+    pub(super) fn ready_to_arm(&self) -> BackendResult<()> {
+        if !self.manager_switched() {
+            return Ok(());
+        }
+        self.ensure_target_is_idle()?;
+        self.bank_provider.ensure_committed_row().map_err(|e| {
+            BackendError::Internal(format!(
+                "update refused: '{}' has no committed boot-vector row to roll back to, and none \
+                 was committed: {e}",
+                self.entity_info.id
+            ))
+        })
+    }
+
     /// Arm the node: this component, then every other prepared member in
     /// registry order, each running its own execute work while the shared
     /// vector holds its seal; then the one seal with every member's row, and
-    /// the members settle. Refused, nothing changed, while another member is
-    /// still open. The first failure — a member's or the seal's — undoes
-    /// every member processed, in reverse, and discards the staged rows:
-    /// nothing is armed, every member reads prepared again.
+    /// the members settle. Refused, nothing armed, while another member is
+    /// still open or a member is not ready
+    /// ([`ready_to_arm`](Self::ready_to_arm)). The first failure — a member's
+    /// or the seal's — undoes every member processed, in reverse, and
+    /// discards the staged rows: nothing is armed, every member reads
+    /// prepared again.
     pub(super) async fn arm_node(
         &self,
         coord: &Arc<NodeCoordinator>,
@@ -194,6 +223,12 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
     ) -> BackendResult<()> {
         let me = &self.entity_info.id;
         let others = self.prepared_siblings(coord)?;
+        self.ready_to_arm()?;
+        for (id, member) in &others {
+            (member.ready)().map_err(|e| {
+                BackendError::Internal(format!("node arming failed at {id}: {e} — nothing armed"))
+            })?;
+        }
 
         let window = ArmingWindow::open(coord, vector);
         if let Err(e) = self.finalize_local().await {

@@ -729,12 +729,15 @@ fn check_slot_in_range<D: BlockDevice>(
 /// ([`component_mgr::ota::settle_rollback_restart`]). Runs before the
 /// backend and the provider are constructed: both seed their running-bank view
 /// from NV. Only with a boot selector, and never for a single-bank component;
-/// a failure is logged and the build goes on.
+/// a failure is logged and the build goes on. For a component the manager
+/// switches (`manager_switched`) also the NV trial it has no row for
+/// ([`component_mgr::ota::settle_trial_without_row`]).
 fn settle_ended_trial<D: BlockDevice>(
     deps: &FactoryDeps<D>,
     component_id: &str,
     bank_set: BankSet,
     single_bank: bool,
+    manager_switched: bool,
 ) {
     let Some(selector) = deps.boot_selector.as_ref() else {
         return;
@@ -745,7 +748,17 @@ fn settle_ended_trial<D: BlockDevice>(
     // NV first, then the selector — the order the provider's commit takes them in.
     let mut nv = deps.nv.lock().unwrap();
     let selector = selector.read().expect("selector poisoned");
-    match component_mgr::ota::settle_ended_trial(&mut nv, bank_set, &selector, component_id) {
+    let settled =
+        match component_mgr::ota::settle_ended_trial(&mut nv, bank_set, &selector, component_id) {
+            Ok(None) if manager_switched => component_mgr::ota::settle_trial_without_row(
+                &mut nv,
+                bank_set,
+                &selector,
+                component_id,
+            ),
+            settled => settled,
+        };
+    match settled {
         Ok(Some(bank)) => tracing::warn!(
             component = %component_id,
             bank = ?bank,
@@ -800,7 +813,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
 
     match spec.component_type.as_str() {
         "app" => {
-            settle_ended_trial(deps, &spec.id, bank_set, false);
+            settle_ended_trial(deps, &spec.id, bank_set, false, false);
             let base_path = spec
                 .base_path
                 .clone()
@@ -930,21 +943,31 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
             // component with rollback, or misconfigured. One with two banks
             // that holds its content and does not is switched by its row of
             // the boot vector.
-            let switches = deps
+            let holder = deps
                 .bank_activators
                 .get(&spec.id)
-                .filter(|_| spec.updates && !deps.partition_parts.contains_key(&spec.id))
+                .filter(|_| spec.updates && !deps.partition_parts.contains_key(&spec.id));
+            let switches = holder
                 .and_then(|a| a.held_content())
                 .map(|content| content.switch().is_some());
             let owns_switch = switches == Some(true);
-            if switches == Some(false)
-                && !spec.single_bank
-                && (!spec.rollback || deps.boot_selector.is_none())
-            {
+            let manager_switched = switches == Some(false) && !spec.single_bank;
+            if manager_switched && (!spec.rollback || deps.boot_selector.is_none()) {
                 return Err(format!(
                     "component '{}' holds its content itself and is switched by the manager (its \
                      activator's held content has no switch) — with two banks it needs a boot \
                      selector and rollback (rollback: true)",
+                    spec.id
+                ));
+            }
+            if manager_switched
+                && holder
+                    .is_some_and(|a| a.reset_kind() != machine_mgr::ResetKind::RequiresEcuReset)
+            {
+                return Err(format!(
+                    "component '{}' holds its content itself and is switched by the manager (its \
+                     activator's held content has no switch) — the node restart is its switch, so \
+                     its activator's reset kind must be RequiresEcuReset",
                     spec.id
                 ));
             }
@@ -960,7 +983,7 @@ pub fn build_component<D: BlockDevice + Send + Sync + 'static>(
             // one that switches itself is settled by its provider, against the
             // bank it runs: the boot vector knows nothing of it.
             if spec.updates && !owns_switch {
-                settle_ended_trial(deps, &spec.id, bank_set, spec.single_bank);
+                settle_ended_trial(deps, &spec.id, bank_set, spec.single_bank, manager_switched);
             }
             let comp_config = ComponentConfig {
                 entity_type: spec
@@ -1421,11 +1444,14 @@ mod tests {
 
     /// A component that holds its content and is switched by the manager; it
     /// runs the bank given.
-    struct ManagerSwitched(Bank);
+    struct ManagerSwitched(Bank, machine_mgr::ResetKind);
 
     impl machine_mgr::BankActivator for ManagerSwitched {
         fn activate(&self, _: &std::path::Path) -> Result<(), machine_mgr::BankActivatorError> {
             Ok(())
+        }
+        fn reset_kind(&self) -> machine_mgr::ResetKind {
+            self.1
         }
         fn held_content(&self) -> Option<&dyn machine_mgr::HeldContent> {
             Some(self)
@@ -1444,11 +1470,53 @@ mod tests {
         }
     }
 
+    /// NV in trial on B with no boot-vector row, as an update of a version that
+    /// wrote none could leave it: the start ends the trial, for this component
+    /// and no other.
+    #[test]
+    fn the_factory_ends_an_nv_trial_without_a_row_of_a_component_the_manager_switches() {
+        use machine_mgr::ResetKind::RequiresEcuReset;
+        let mut deps = ended_trial_deps();
+        build_component(&spec_on_slot("other", 4), &deps).unwrap();
+        assert_eq!(slot_4_row(&deps), (Bank::B, false), "an ordinary one");
+
+        deps.bank_activators.insert(
+            "nad".into(),
+            Arc::new(ManagerSwitched(Bank::A, RequiresEcuReset)),
+        );
+        let built = build_component(&spec_on_slot("nad", 4), &deps).unwrap();
+        assert_eq!(slot_4_row(&deps), (Bank::A, true));
+        assert_eq!(running_bank_tag(&built), b'A');
+    }
+
+    /// The node restart is its switch.
+    #[test]
+    fn a_component_the_manager_switches_needs_the_node_restart_as_its_reset_kind() {
+        let mut deps = ended_trial_deps();
+        deps.bank_activators.insert(
+            "nad".into(),
+            Arc::new(ManagerSwitched(Bank::A, machine_mgr::ResetKind::Local)),
+        );
+        let Err(e) = build_component(&spec_on_slot("nad", 5), &deps) else {
+            panic!("built");
+        };
+        assert!(e.contains("'nad'") && e.contains("RequiresEcuReset"), "{e}");
+        // With one bank it is not switched at all.
+        let mut spec = spec_on_slot("nad", 5);
+        spec.single_bank = true;
+        assert!(build_component(&spec, &deps).is_ok());
+    }
+
     #[test]
     fn a_component_the_manager_switches_needs_a_boot_selector_and_rollback() {
         let mut deps = ended_trial_deps();
-        deps.bank_activators
-            .insert("nad".into(), Arc::new(ManagerSwitched(Bank::B)));
+        deps.bank_activators.insert(
+            "nad".into(),
+            Arc::new(ManagerSwitched(
+                Bank::B,
+                machine_mgr::ResetKind::RequiresEcuReset,
+            )),
+        );
         let built = build_component(&spec_on_slot("nad", 5), &deps).unwrap();
         assert!(built.component.manager_switched() && !built.component.owns_switch());
         assert_eq!(built.component.banks().unwrap().active.bank, Bank::B);

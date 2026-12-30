@@ -360,6 +360,10 @@ impl<D: BlockDevice + Send + Sync + 'static> Component for ComponentAdapter<D> {
         self.inner.preflight_commit().map_err(map_backend_error)
     }
 
+    fn end_preflight(&self) {
+        self.inner.end_preflight()
+    }
+
     async fn commit_install(&self, _id: &FlashId) -> MachineResult<()> {
         DiagnosticBackend::commit_flash(&*self.inner)
             .await

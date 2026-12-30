@@ -982,6 +982,8 @@ pub(crate) async fn run_verdict(
         candidates.push(comp);
     }
 
+    // What a member's preflight kept for its commit ends with this verdict.
+    let _preflights = Preflights(components);
     if let Verdict::Commit = verdict {
         if refused {
             return out;
@@ -1052,6 +1054,18 @@ pub(crate) async fn run_verdict(
         release_vector_commit(h, &mut out);
     }
     out
+}
+
+/// The preflights of one [`run_verdict`]: ended ([`Component::end_preflight`])
+/// when it is, on every path, its future dropped at an await included.
+struct Preflights<'a>(&'a [Arc<dyn Component>]);
+
+impl Drop for Preflights<'_> {
+    fn drop(&mut self) {
+        for comp in self.0 {
+            comp.end_preflight();
+        }
+    }
 }
 
 /// The vector's commit [`run_verdict`] holds while its banked members settle

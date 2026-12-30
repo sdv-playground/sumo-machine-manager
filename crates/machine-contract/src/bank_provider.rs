@@ -450,6 +450,17 @@ pub trait BankProvider: Send + Sync {
     /// arming). Default no-op (a provider that seals nothing).
     fn settle_armed(&self, _bank: Bank) {}
 
+    /// Before an update of a component the manager switches (two banks, held
+    /// content, no switch of its own) is installed: the boot vector must have
+    /// a committed row for it, which a rollback of the trial returns to. When
+    /// it has none, one is written and committed at NV's committed bank. An
+    /// error refuses the update, NV untouched. Called with no node arming
+    /// open, after the component said it runs that bank. Default no-op (no
+    /// such component); a provider that wraps another forwards it.
+    fn ensure_committed_row(&self) -> Result<(), BankError> {
+        Ok(())
+    }
+
     /// Commit the active (trial) bank to live: set committed, reset the
     /// trial-boot count, raise the anti-rollback floor.
     fn commit(&self) -> Result<(), BankError>;
