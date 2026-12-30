@@ -1506,6 +1506,127 @@ fn an_operation_and_a_question_do_not_meet_in_the_component() {
     drop(release);
 }
 
+/// A question is refused at once behind an operation that is under way, well
+/// within its limit.
+#[test]
+fn a_question_does_not_wait_for_an_operation() {
+    let node = Node::new("own-no-wait");
+    let device = Device::new(&[KERNEL]);
+    let p = Arc::new(nad_provider(&node, &device));
+    let release = device.hang("commit");
+    let commit = std::thread::spawn({
+        let p = p.clone();
+        move || {
+            HeldContent::switch(p.held_content().unwrap())
+                .unwrap()
+                .commit()
+        }
+    });
+    until_ok(|| (device.times("commit") == 1).then_some(()).ok_or("commit"));
+
+    let start = Instant::now();
+    let e = p.own_running_bank().unwrap().expect_err("refused");
+    assert!(start.elapsed() < Limits::default().status / 2, "{e}");
+    assert!(
+        e.to_string()
+            .contains("`running` not called, the component has not returned from `commit`"),
+        "{e}"
+    );
+    drop(release);
+    commit.join().unwrap().unwrap();
+}
+
+/// A `report` whose turn comes when half of its `limit` is over, behind a
+/// `holds`, and the `holds` of the next part, which waits for it. The report
+/// is not answered yet and its caller has given up.
+struct LateReport {
+    _node: Node,
+    p: Arc<IvdBankProvider<MemBlockDevice>>,
+    /// Before the report's turn came.
+    turn: Instant,
+    /// Lets the component answer the report.
+    answer: mpsc::Sender<()>,
+    /// What the `holds` after it gives.
+    next: mpsc::Receiver<Result<bool, HeldContentError>>,
+}
+
+fn ask_holds(p: &IvdBankProvider<MemBlockDevice>) -> Result<bool, HeldContentError> {
+    p.held_content().unwrap().holds(&HeldPart {
+        name: KERNEL.0.into(),
+        sha256: entry(KERNEL.1).sha256,
+        size: entry(KERNEL.1).size,
+    })
+}
+
+fn late_report(tag: &str, limit: Duration) -> LateReport {
+    let node = Node::new(tag);
+    let device = Device::new(&[KERNEL]);
+    let p = Arc::new(nad_provider(&node, &device).with_held_query_limit(limit));
+    let release = device.hang("holds");
+    let (asked, answer) = device.hold_report();
+    let first = std::thread::spawn({
+        let p = p.clone();
+        move || ask_holds(&p)
+    });
+    until_ok(|| (device.times("holds") == 1).then_some(()).ok_or("holds"));
+    let report = std::thread::spawn({
+        let p = p.clone();
+        move || p.held_content().unwrap().report()
+    });
+    std::thread::sleep(limit / 2);
+    let turn = Instant::now();
+    drop(release);
+    assert_eq!(first.join().unwrap(), Ok(true));
+    asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the report's turn");
+
+    let (given, next) = mpsc::channel();
+    std::thread::spawn({
+        let p = p.clone();
+        move || given.send(ask_holds(&p))
+    });
+    let e = report.join().unwrap().expect_err("given up").to_string();
+    assert!(e.contains("no answer to `report`"), "{e}");
+    LateReport {
+        _node: node,
+        p,
+        turn,
+        answer,
+        next,
+    }
+}
+
+/// A call given up because its turn came late is not one the component hangs
+/// in: the next waits for it, and is made when it has returned.
+#[test]
+fn a_call_given_up_for_its_late_turn_does_not_refuse_the_next() {
+    let late = late_report("own-late-turn", Duration::from_secs(2));
+    let waits = late.next.recv_timeout(Duration::from_millis(100));
+    assert_eq!(waits, Err(mpsc::RecvTimeoutError::Timeout), "not refused");
+    late.answer.send(()).unwrap();
+    let next = late.next.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(next, Ok(true));
+}
+
+/// A call that does not return: the one waiting for it is refused when it has
+/// had its whole limit in the component, not before, and a later one at once.
+#[test]
+fn a_call_that_hangs_has_its_whole_limit_before_the_next_is_refused() {
+    const LIMIT: Duration = Duration::from_secs(1);
+    const REFUSED: &str = "`holds` not called, the component has not returned from `report`";
+    let late = late_report("own-late-hang", LIMIT);
+    let next = late.next.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(late.turn.elapsed() >= LIMIT, "{:?}", late.turn.elapsed());
+    let e = next.expect_err("refused").to_string();
+    assert!(e.contains(REFUSED), "{e}");
+
+    let start = Instant::now();
+    let e = ask_holds(&late.p).expect_err("refused").to_string();
+    assert!(e.contains(REFUSED), "{e}");
+    assert!(start.elapsed() < LIMIT, "told at once");
+}
+
 /// A switch that takes long does not hold up the tokio worker its execute is
 /// on: another task of the only worker runs meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

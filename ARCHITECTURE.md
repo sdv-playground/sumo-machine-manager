@@ -771,7 +771,8 @@ what the engine was doing with an error that names the call and the limit; the c
 running, and its late answer is dropped. The wait itself is under `block_in_place`, so the other
 tasks of a multi-thread tokio runtime go on. A component has one call at a time, whichever
 provider makes it (they share the activator): the others wait their turn within their own limit,
-and are refused at once behind a call that has overrun; a question is also refused at once behind
+and are refused once the call before them has had its whole limit in the component (counted from its
+own turn, whether or not its caller still waits); a question is also refused at once behind
 `store_manifest`, `switch`, `commit` or `rollback`. The one exception: those four do not wait for a
 `running` or `report`, so a status poll that hangs holds up no update. `activate` is not limited.
 A `holds` without an answer in time refuses the manifest and leaves what was staged before as it

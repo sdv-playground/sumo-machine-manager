@@ -84,8 +84,10 @@ impl Limits {
 #[derive(Debug, Clone, Copy)]
 struct Outstanding {
     call: Call,
-    /// Its caller has given up.
-    overrun: bool,
+    /// When it has had its whole limit in the component: nothing waits for it
+    /// any longer. Its own caller may have given up before, having waited for
+    /// its turn.
+    until: Instant,
 }
 
 /// The calls one component has not returned from.
@@ -115,11 +117,10 @@ impl Calls {
         self.operation.or(question)
     }
 
-    /// Whether `call` waits its turn. Not for a call given up already, and a
-    /// question not for an operation, which may take long.
-    fn waits(&self, call: Call) -> bool {
-        self.before(call)
-            .is_some_and(|b| !b.overrun && (call.is_operation() || !b.call.is_operation()))
+    /// Until when `call` waits its turn for `before`: until that has had its
+    /// limit. `None` for a question behind an operation, which may take long.
+    fn waits(call: Call, before: Outstanding) -> Option<Instant> {
+        (call.is_operation() || !before.call.is_operation()).then_some(before.until)
     }
 }
 
@@ -212,8 +213,9 @@ impl HeldQuery {
     }
 
     /// Make `call`, which is `question`, waiting at most its limit, its turn
-    /// included. Not returned by then is `Unavailable`, and so is every call
-    /// that has to come after it until it has returned.
+    /// included. Not returned by then is `Unavailable`. A call that has to
+    /// come after it waits until it has returned or has had its whole limit in
+    /// the component; from then on it is `Unavailable` at once.
     pub(crate) fn ask<T: Send + 'static>(
         &self,
         call: Call,
@@ -233,20 +235,29 @@ impl HeldQuery {
         let left = || deadline.saturating_duration_since(Instant::now());
         let (calls, changed) = &*self.component;
         {
-            let (mut calls, _) = changed
-                .wait_timeout_while(calls.lock().expect("held calls poisoned"), left(), |c| {
-                    c.waits(call)
-                })
-                .expect("held calls poisoned");
-            if let Some(before) = calls.before(call) {
-                return not_in_time(format!(
-                    "`{name}` not called, the component has not returned from `{}`",
-                    before.call.name()
-                ));
+            let mut calls = calls.lock().expect("held calls poisoned");
+            while let Some(before) = calls.before(call) {
+                let wait = Calls::waits(call, before)
+                    .map(|until| {
+                        until
+                            .min(deadline)
+                            .saturating_duration_since(Instant::now())
+                    })
+                    .filter(|wait| !wait.is_zero());
+                let Some(wait) = wait else {
+                    return not_in_time(format!(
+                        "`{name}` not called, the component has not returned from `{}`",
+                        before.call.name()
+                    ));
+                };
+                calls = changed
+                    .wait_timeout(calls, wait)
+                    .expect("held calls poisoned")
+                    .0;
             }
             *calls.slot(call) = Some(Outstanding {
                 call,
-                overrun: false,
+                until: Instant::now() + limit,
             });
         }
         let (answer, answered) = mpsc::channel();
@@ -277,15 +288,10 @@ impl HeldQuery {
         if let Ok(given) = answered.recv_timeout(left()) {
             return given;
         }
-        let mut calls = calls.lock().expect("held calls poisoned");
+        let _calls = calls.lock().expect("held calls poisoned");
         if let Ok(given) = answered.try_recv() {
             return given;
         }
-        *calls.slot(call) = Some(Outstanding {
-            call,
-            overrun: true,
-        });
-        changed.notify_all();
         not_in_time(format!("no answer to `{name}` within {limit:?}"))
     }
 }
