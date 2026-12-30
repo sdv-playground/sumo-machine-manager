@@ -79,7 +79,8 @@ mod tests;
 
 pub use bank_activator::{
     BankActivator, BankActivatorError, HeldBank, HeldBanks, HeldContent, HeldContentError,
-    HeldManifest, HeldManifestState, HeldPart, HeldParts, HeldReport, OwnSwitch,
+    HeldManifest, HeldManifestState, HeldPart, HeldParts, HeldReport, OwnSwitch, HELD_HOLDS_LIMIT,
+    HELD_OPERATION_LIMIT, HELD_STATUS_LIMIT, HELD_STORE_MANIFEST_LIMIT,
 };
 pub use bank_provider::{
     BankContents, BankError, BankProvider, BankSelection, BanksReport, ComponentBanks,

@@ -107,9 +107,12 @@ what a consumer has to touch when it moves its pin.
   - a factory reset removes the `held-<bank>` markers;
   - every call into the component is made on a thread of its own and waited for a limited time:
     `report` and `running` 10 s (`IvdBankProvider::with_held_query_limit`), `holds` 120 s per
-    part, `store_manifest` 60 s, `switch`, `commit` and `rollback` 45 min. Then the operation
+    part, `store_manifest` 120 s, `switch`, `commit` and `rollback` 45 min
+    (`machine_contract::HELD_STATUS_LIMIT`, `HELD_HOLDS_LIMIT`, `HELD_STORE_MANIFEST_LIMIT`,
+    `HELD_OPERATION_LIMIT`, from which a component derives its own bounds). Then the operation
     fails, naming the call and the limit; the call may still be running. A manifest upload whose
-    `holds` is not answered in time is refused. A component is called once at a time, except that
+    `holds` is not answered in time is refused, also when the component says so itself
+    (`HeldContentError::NotInTime`). A component is called once at a time, except that
     `store_manifest`, `switch`, `commit` and `rollback` do not wait for a `report` or `running`;
   - one read of `x-update-state` is built from one answer of the component.
 - component-mgr: on `/v1`, `x-update-state`'s `banks` entry of a component with a staged update

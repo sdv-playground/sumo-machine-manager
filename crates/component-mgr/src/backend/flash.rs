@@ -433,7 +433,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
                     ));
                 }
                 Ok(false) => {}
-                Err(e) if crate::held_query::is_not_in_time(&e) => {
+                Err(e @ machine_mgr::HeldContentError::NotInTime(_)) => {
                     return Err(BackendError::Transport(format!(
                         "update refused: '{}' does not say whether it holds part '{}': {e}",
                         self.entity_info.id, part.name

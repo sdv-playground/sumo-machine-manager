@@ -367,8 +367,11 @@ impl<D: BlockDevice + Send + 'static> IvdBankProvider<D> {
     }
 
     /// How long a component that holds its content itself is waited for when
-    /// it is asked what it holds or which bank it runs. Default 10 s, which is
-    /// also what the start-up question of [`new`](Self::new) waits.
+    /// it is asked what it holds or which bank it runs. Default
+    /// [`HELD_STATUS_LIMIT`](machine_mgr::HELD_STATUS_LIMIT), which is also
+    /// what the start-up question of [`new`](Self::new) waits, and what the
+    /// component takes its own bounds from: a shorter one ends its calls
+    /// before it does.
     pub fn with_held_query_limit(mut self, limit: Duration) -> Self {
         if let Some(held) = &mut self.held {
             held.limits.status = limit;

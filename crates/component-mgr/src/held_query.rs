@@ -9,7 +9,10 @@
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use machine_mgr::{BankActivator, HeldContent, HeldContentError, HeldPart, HeldReport, OwnSwitch};
+use machine_mgr::{
+    BankActivator, HeldContent, HeldContentError, HeldPart, HeldReport, OwnSwitch,
+    HELD_HOLDS_LIMIT, HELD_OPERATION_LIMIT, HELD_STATUS_LIMIT, HELD_STORE_MANIFEST_LIMIT,
+};
 use nv_store::types::Bank;
 
 /// A call into the component.
@@ -44,27 +47,26 @@ impl Call {
     }
 }
 
-/// How long each call is waited for.
+/// How long each call is waited for: by default what the contract tells the
+/// component, whose own bounds are taken from it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
-    /// `running` and `report`, which the component answers from records.
+    /// `running` and `report`.
     pub(crate) status: Duration,
-    /// `holds`, per part: the component may hash the part on its device.
+    /// `holds`, per part.
     pub(crate) holds: Duration,
     pub(crate) store_manifest: Duration,
-    /// `switch`, `commit` and `rollback`. An upper guard, not a performance
-    /// target: each may restart the component, and revert it from outside,
-    /// which can take over half an hour.
+    /// `switch`, `commit` and `rollback`.
     pub(crate) operation: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            status: Duration::from_secs(10),
-            holds: Duration::from_secs(120),
-            store_manifest: Duration::from_secs(60),
-            operation: Duration::from_secs(45 * 60),
+            status: HELD_STATUS_LIMIT,
+            holds: HELD_HOLDS_LIMIT,
+            store_manifest: HELD_STORE_MANIFEST_LIMIT,
+            operation: HELD_OPERATION_LIMIT,
         }
     }
 }
@@ -167,21 +169,6 @@ impl<T> Drop for Returned<T> {
     }
 }
 
-/// What an error of this module, not of the component, starts with.
-const NOT_IN_TIME: &str = "not in time: ";
-
-fn not_in_time<T>(why: String) -> Result<T, HeldContentError> {
-    Err(HeldContentError::Unavailable(format!("{NOT_IN_TIME}{why}")))
-}
-
-/// Whether `e` says that the component was not waited for any longer, or not
-/// called because it has not returned from an earlier call — and not what the
-/// component itself answered. Told by its text: the contract's error has no
-/// variant for it.
-pub(crate) fn is_not_in_time(e: &HeldContentError) -> bool {
-    matches!(e, HeldContentError::Unavailable(why) if why.starts_with(NOT_IN_TIME))
-}
-
 /// Run `wait`, which blocks, without holding up the other tasks of a tokio
 /// worker it is called on. A current-thread runtime has no other worker to
 /// hand them to: there it holds them up.
@@ -213,9 +200,9 @@ impl HeldQuery {
     }
 
     /// Make `call`, which is `question`, waiting at most its limit, its turn
-    /// included. Not returned by then is `Unavailable`. A call that has to
+    /// included. Not returned by then is `NotInTime`. A call that has to
     /// come after it waits until it has returned or has had its whole limit in
-    /// the component; from then on it is `Unavailable` at once.
+    /// the component; from then on it is `NotInTime` at once.
     pub(crate) fn ask<T: Send + 'static>(
         &self,
         call: Call,
@@ -245,10 +232,10 @@ impl HeldQuery {
                     })
                     .filter(|wait| !wait.is_zero());
                 let Some(wait) = wait else {
-                    return not_in_time(format!(
+                    return Err(HeldContentError::NotInTime(format!(
                         "`{name}` not called, the component has not returned from `{}`",
                         before.call.name()
-                    ));
+                    )));
                 };
                 calls = changed
                     .wait_timeout(calls, wait)
@@ -292,7 +279,9 @@ impl HeldQuery {
         if let Ok(given) = answered.try_recv() {
             return given;
         }
-        not_in_time(format!("no answer to `{name}` within {limit:?}"))
+        Err(HeldContentError::NotInTime(format!(
+            "no answer to `{name}` within {limit:?}"
+        )))
     }
 }
 

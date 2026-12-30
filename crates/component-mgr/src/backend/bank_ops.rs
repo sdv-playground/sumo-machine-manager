@@ -240,7 +240,7 @@ impl<D: BlockDevice + Send + 'static> ComponentBackend<D> {
         };
         let running = answer.map_err(|e| {
             BackendError::Transport(match e {
-                HeldContentError::Unavailable(_) => {
+                HeldContentError::Unavailable(_) | HeldContentError::NotInTime(_) => {
                     format!("update refused: '{id}' has not answered yet which bank it runs: {e}")
                 }
                 // It answered, and the answer cannot be acted on.

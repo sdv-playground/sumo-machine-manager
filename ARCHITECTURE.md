@@ -765,8 +765,11 @@ or rollback drops the last answer without waiting, and an answer under way acros
 `banks_report` gives `banks` and the report from one answer.
 
 Every call of the engine into the component goes through `HeldQuery`, which makes it on a helper
-thread and waits a limited time: `running` and `report` 10 s (`with_held_query_limit`), `holds`
-120 s per part, `store_manifest` 60 s, `switch`, `commit` and `rollback` 45 min. An overrun fails
+thread and waits a limited time: `running` and `report` 10 s, one after the other in one question
+(`with_held_query_limit`), `holds` 120 s per part, `store_manifest` 120 s, `switch`, `commit` and
+`rollback` 45 min. The defaults are constants of the contract (`machine_contract::HELD_*_LIMIT`), so
+that a component derives its own bounds from them and ends a call itself, before the engine gives it
+up, with `HeldContentError::NotInTime`, which the engine treats as its own overrun. An overrun fails
 what the engine was doing with an error that names the call and the limit; the call may still be
 running, and its late answer is dropped. The wait itself is under `block_in_place`, so the other
 tasks of a multi-thread tokio runtime go on. A component has one call at a time, whichever
@@ -776,7 +779,7 @@ own turn, whether or not its caller still waits); a question is also refused at 
 `store_manifest`, `switch`, `commit` or `rollback`. The one exception: those four do not wait for a
 `running` or `report`, so a status poll that hangs holds up no update. `activate` is not limited.
 A `holds` without an answer in time refuses the manifest and leaves what was staged before as it
-is; an error the component itself gives still means that the payload is needed.
+is; any other error the component itself gives still means that the payload is needed.
 
 `holds` is asked again at the execute, for each part the staging record counts as `held` and before
 the NV install or the activator (`ensure_still_held`): the component's bank may have been written

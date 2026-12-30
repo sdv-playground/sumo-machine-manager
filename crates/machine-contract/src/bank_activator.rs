@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use nv_store::selector::ImageEntry;
 use nv_store::types::Bank;
@@ -100,6 +101,26 @@ pub trait BankActivator: Send + Sync {
     }
 }
 
+/// How long the engine waits for a status question: [`HeldContent::running`],
+/// and [`HeldContent::report`] together with the `running` asked right before
+/// it, one after the other.
+pub const HELD_STATUS_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long the engine waits for [`HeldContent::holds`], per part: the
+/// component may read the part back from its device and hash it.
+pub const HELD_HOLDS_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long the engine waits for [`HeldContent::store_manifest`]. As long as
+/// for `holds`: the component may hash the whole bank the manifest is of. One
+/// of about 190 MB has taken 39 s.
+pub const HELD_STORE_MANIFEST_LIMIT: Duration = HELD_HOLDS_LIMIT;
+
+/// How long the engine waits for [`OwnSwitch::switch`], [`OwnSwitch::commit`]
+/// and [`OwnSwitch::rollback`]. An upper guard, not a performance target: each
+/// may restart the component, and revert it from outside, which can take over
+/// half an hour.
+pub const HELD_OPERATION_LIMIT: Duration = Duration::from_secs(45 * 60);
+
 /// Answers for the content of a component that holds it itself. See
 /// [`BankActivator::held_content`].
 ///
@@ -115,14 +136,17 @@ pub trait BankActivator: Send + Sync {
 /// The engine makes every call of this trait and of [`OwnSwitch`] on a thread
 /// of its own and waits a limited time, stated at each. A call not back by
 /// then has failed for the engine, and may still be running: nothing stops
-/// it. Until it has returned no other call is made, except that
-/// `store_manifest`, `switch`, `commit` and `rollback` may come while a
-/// `running` or `report` is out. A late answer is dropped.
+/// it. A component that bounds its calls takes its bounds from these constants
+/// and stays below them: it then ends a call itself, with
+/// [`HeldContentError::NotInTime`]. Until a call has returned no other is
+/// made, except that `store_manifest`, `switch`, `commit` and `rollback` may
+/// come while a `running` or `report` is out. A late answer is dropped.
 pub trait HeldContent: Send + Sync {
     /// Whether an activation that names `part` can succeed without its payload
     /// being delivered. Asked once per undelivered part when a manifest
     /// arrives. An error reads as "not held": the client must deliver. Limit:
-    /// 120 s per part; without an answer by then the manifest is refused.
+    /// [`HELD_HOLDS_LIMIT`] per part; without an answer by then, or with
+    /// [`HeldContentError::NotInTime`], the manifest is refused.
     ///
     /// Asked again for each such part at the execute, before anything is
     /// written: `false` or any error refuses the execute then.
@@ -131,7 +155,9 @@ pub trait HeldContent: Send + Sync {
     /// What the component holds now, per bank. Read by status polls (the
     /// engine caches the answer for a few seconds): it answers from records,
     /// not by reading the device, and says `Unavailable` promptly when the
-    /// component cannot be asked, during an activation included. Limit: 10 s.
+    /// component cannot be asked, during an activation included. Limit:
+    /// [`HELD_STATUS_LIMIT`], which of a two-bank component also covers the
+    /// [`Self::running`] asked right before it.
     fn report(&self) -> Result<HeldReport, HeldContentError>;
 
     /// Store the signed manifest of the update just written (the envelope the
@@ -139,7 +165,8 @@ pub trait HeldContent: Send + Sync {
     /// bank an activation writes. [`Self::report`] returns it with that bank
     /// from then on, until the bank is written again. Called after
     /// [`BankActivator::activate`] succeeded and before the switch; an error
-    /// fails the activation. Repeatable, as the activation is. Limit: 60 s.
+    /// fails the activation. Repeatable, as the activation is. Limit:
+    /// [`HELD_STORE_MANIFEST_LIMIT`].
     /// Default: not stored.
     fn store_manifest(&self, manifest: &[u8]) -> Result<(), HeldContentError> {
         let _ = manifest;
@@ -158,7 +185,8 @@ pub trait HeldContent: Send + Sync {
 
     /// The bank the component reports it runs; `None`: it does not say. Read
     /// by status polls (cached like [`Self::report`]), before an update is
-    /// staged, executed or committed, and at start. Limit: 10 s.
+    /// staged, executed or committed, and at start. Limit:
+    /// [`HELD_STATUS_LIMIT`].
     ///
     /// A manager-switched component with two banks answers it: an update is
     /// refused while it gives no answer, and a trial is committed only when it
@@ -175,7 +203,7 @@ pub trait HeldContent: Send + Sync {
 /// without the node recording it. See [`HeldContent::switch`]. A
 /// manager-switched component has none.
 ///
-/// `switch`, `commit` and `rollback` are waited for 45 min each. That is an
+/// `switch`, `commit` and `rollback` have [`HELD_OPERATION_LIMIT`] each, an
 /// upper guard, not how long they should take: keep a tighter limit of your
 /// own and return an error. One that overran may still take effect after the
 /// engine has recorded it as failed.
@@ -183,7 +211,7 @@ pub trait OwnSwitch: Send + Sync {
     /// The bank the component runs now. Read by status polls (cached like
     /// [`HeldContent::report`]), before an update is staged or committed, and
     /// at start; when it cannot be asked at start, the first answer after it
-    /// settles the trial. Limit: 10 s.
+    /// settles the trial. Limit: [`HELD_STATUS_LIMIT`].
     fn running(&self) -> Result<Bank, HeldContentError>;
 
     /// Make the component run `to`. `Ok`: it runs `to` now. `Err`: it does
@@ -321,6 +349,10 @@ pub enum HeldManifestState {
 pub enum HeldContentError {
     /// The component cannot be asked (it is down, or its link is).
     Unavailable(String),
+    /// The component was not waited for any longer, or not called because it
+    /// has not returned from an earlier call: what was asked is not known, or
+    /// may still be done.
+    NotInTime(String),
     /// The component answers, and did not do what was asked (a bank that does
     /// not come up).
     Failed(String),
@@ -330,6 +362,9 @@ impl std::fmt::Display for HeldContentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HeldContentError::Unavailable(msg) => write!(f, "component unavailable: {msg}"),
+            HeldContentError::NotInTime(msg) => {
+                write!(f, "component unavailable: not in time: {msg}")
+            }
             HeldContentError::Failed(msg) => write!(f, "component failed: {msg}"),
         }
     }

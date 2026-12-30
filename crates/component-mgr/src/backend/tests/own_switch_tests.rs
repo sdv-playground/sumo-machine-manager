@@ -35,6 +35,8 @@ type Backend = Arc<ComponentBackend<MemBlockDevice>>;
 /// The call that fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fails {
+    /// `holds`, by a time limit of the component's own.
+    HoldsInTime,
     Running,
     Switch,
     Commit,
@@ -219,6 +221,9 @@ impl HeldContent for Device {
         self.enter("holds");
         let mut s = self.0.lock().unwrap();
         s.asked_for.push(part.name.clone());
+        if s.fails == Some(Fails::HoldsInTime) {
+            return Err(HeldContentError::NotInTime("still hashing".into()));
+        }
         Ok(s.banks[index(s.running.other())]
             .get(&part.name)
             .is_some_and(|img| img.is_some_and(|i| i.sha256 == part.sha256)))
@@ -1230,7 +1235,8 @@ async fn a_staged_update_without_its_manifest_is_not_activated() {
 }
 
 fn unavailable<T: std::fmt::Debug>(answer: Result<T, HeldContentError>) -> bool {
-    matches!(answer, Err(HeldContentError::Unavailable(_)))
+    use HeldContentError::{NotInTime, Unavailable};
+    matches!(answer, Err(Unavailable(_) | NotInTime(_)))
 }
 
 /// A component that does not answer: its caller is told so when the time is
@@ -1397,7 +1403,7 @@ fn the_limits_the_calls_have() {
         limits.operation,
     ]
     .map(|d| d.as_secs());
-    assert_eq!(secs, [10, 120, 60, 45 * 60]);
+    assert_eq!(secs, [10, 120, 120, 45 * 60]);
 }
 
 /// Every call into the component that does not return is given up at its
@@ -1703,6 +1709,27 @@ async fn a_manifest_is_refused_when_holds_does_not_return() {
         .await
         .unwrap();
     assert_eq!(b.staged_needs(), Some(vec!["rootfs".into()]));
+}
+
+/// A component that gives a `holds` up itself, before the engine does: refused
+/// all the same, not taken for a part to be sent.
+#[tokio::test]
+async fn a_manifest_is_refused_when_the_component_gives_holds_up_itself() {
+    let node = Node::new("own-holds-given-up");
+    let device = Device::new(&[KERNEL]);
+    let b = nad(&node, &device);
+    device.set_fails(Some(Fails::HoldsInTime));
+
+    b.start_flash().await.unwrap();
+    let e = b
+        .receive_package_stream(stream_of(manifest_for("nad", &[KERNEL, ROOTFS])), None)
+        .await
+        .expect_err("refused");
+
+    assert!(matches!(e, BackendError::Transport(_)), "{e:?}");
+    assert!(e.to_string().contains("not in time: still hashing"), "{e}");
+    assert_eq!(device.times("holds"), 1, "one part asked about");
+    assert_eq!(b.staged_needs(), None);
 }
 
 /// Another content of the part [`ROOTFS`] is.
